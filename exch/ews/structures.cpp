@@ -2965,6 +2965,8 @@ int32_t tFreeBusyViewOptions::interval() const
 static std::string merged_freebusy(const std::vector<freebusy_event> &events,
     time_t start, time_t end, time_t step)
 {
+	if (step <= 0 || end < start)
+		throw EWSError::InvalidMergedFreeBusyInterval(E3614);
 	std::string merged((end - start + step - 1) / step, '0');
 	for (const auto &ev : events) {
 		char c = ev.busy_status == olTentative ? '1' :
@@ -5135,6 +5137,8 @@ tFolderType::tFolderType(const sShape& shape) : tBaseFolderType(shape)
 
 uint32_t tFractionalPageView::offset(uint32_t total) const
 {
+	if (Denominator <= 0)
+		return 0;
 	return static_cast<size_t>(total) * Numerator / Denominator;
 }
 

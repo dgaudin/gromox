@@ -993,6 +993,9 @@ static std::unique_ptr<OabPlugin> g_oab_plugin;
 static BOOL oab_init(const struct dlfuncs &apidata)
 {
 	LINK_HPM_API(apidata)
+	/* a null entry in dlfuncs would crash on the call below (SIGSEGV at 0x0) */
+	if (service_run_library == nullptr)
+		return false;
 	if (service_run_library({"libgxs_mysql_adaptor.so",
 	    SVC_mysql_adaptor}) != PLUGIN_LOAD_OK)
 		return false;

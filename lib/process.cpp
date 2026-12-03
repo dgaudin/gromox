@@ -1034,6 +1034,12 @@ void workqueue::mainloop()
 
 		/* Execute this task now */
 		lk.unlock();
+		if (!func) {
+			/* empty std::function would crash on the call below (SIGSEGV) */
+			mlog(LV_ERR, "%s: wq task %s has no callable", __func__, name);
+			delete_task(name);
+			continue;
+		}
 		try {
 			func(obj);
 		} catch (const std::bad_any_cast &) {

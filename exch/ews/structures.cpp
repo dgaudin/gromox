@@ -5148,8 +5148,7 @@ tFolderType::tFolderType(const sShape& shape) : tBaseFolderType(shape)
 
 uint32_t tFractionalPageView::offset(uint32_t total) const
 {
-	if (Denominator <= 0)
-		return 0;
+	/* Denominator 0 is rejected at parse time (E3629) */
 	return static_cast<size_t>(total) * Numerator / Denominator;
 }
 

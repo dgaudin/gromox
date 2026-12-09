@@ -502,9 +502,6 @@ static void walk_occdates_week(const APPOINTMENT_RECUR_PAT &apr,
 	if ((rp.pts.weekrecur & 0x7f) == 0 || rp.period == 0 ||
 	    gmtime_r(&start_unix, &tm) == nullptr)
 		return;
-	/* period == 0 would make the week loop below never advance */
-	if (rp.period == 0)
-		return;
 
 	int start_wday = tm.tm_wday;
 	int days_back = (start_wday - static_cast<int>(rp.firstdow) + 7) % 7;

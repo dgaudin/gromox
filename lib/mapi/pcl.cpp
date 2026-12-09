@@ -103,8 +103,9 @@ BINARY *PCL::serialize() const
 	tmp_bin.cb = 0;
 	tmp_bin.pb = buff;
 	for (const auto &xid : *this) {
+		/* +1 for the size byte written by pcl_push_sized_xid */
 		if (xid.size < 17 || xid.size > 24 ||
-		    std::size(buff) < tmp_bin.cb + xid.size)
+		    std::size(buff) < tmp_bin.cb + xid.size + 1u)
 			return NULL;
 		pcl_push_sized_xid(tmp_bin, xid);
 	}

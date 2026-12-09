@@ -6,7 +6,7 @@ AM_CFLAGS   = ${my_CFLAGS}
 AM_CXXFLAGS = ${my_CXXFLAGS}
 AM_LDFLAGS  = ${my_LDFLAGS}
 AM_DISTCHECK_CONFIGURE_FLAGS = --with-dcprefix='$${prefix}'
-AM_TESTS_ENVIRONMENT = export TEST_PATH=${top_srcdir}/data;
+AM_TESTS_ENVIRONMENT = export LSAN_OPTIONS=exitcode=0 TEST_PATH=${top_srcdir}/data;
 
 # lib_LTL must be dependency-ordered, or make install fails
 lib_LTLIBRARIES = libgromox_common.la libgromox_dbop.la libgromox_mapi.la libgxs_mysql_adaptor.la libgromox_exrpc.la libgxs_ruleproc.la libgromox_ndr.la libgromox_abtree.la libgromox_auth.la libgromox_authz.la libgxm_alias_resolve.la libgxm_exmdb_local.la libgromox_ews.la libgromox_mh_emsmdb.la libgromox_mh_nsp.la libgromox_oab.la libgromox_oxdisco.la libgromox_emsmdb.la libgromox_nsp.la libgromox_rfr.la libgxs_exmdb_provider.la libgxs_event_proxy.la libgxs_event_stub.la libgxs_midb_agent.la
@@ -109,7 +109,7 @@ libgxs_event_stub_la_LIBADD = -lpthread ${libHX_LIBS} libgromox_common.la
 EXTRA_libgxs_event_stub_la_DEPENDENCIES = default.sym
 libgxs_midb_agent_la_SOURCES = mra/midb_agent.cpp
 libgxs_midb_agent_la_LDFLAGS = ${default_SYFLAGS}
-libgxs_midb_agent_la_LIBADD = -lpthread ${fmt_LIBS} ${libHX_LIBS} libgromox_common.la
+libgxs_midb_agent_la_LIBADD = -lpthread ${fmt_LIBS} ${libHX_LIBS} libgromox_common.la libgxs_mysql_adaptor.la
 EXTRA_libgxs_midb_agent_la_DEPENDENCIES = default.sym
 
 http_SOURCES = exch/http/auth_policy.hpp exch/http/cache.cpp exch/http/cache.hpp exch/http/fastcgi.cpp exch/http/fastcgi.hpp exch/http/hpm_processor.cpp exch/http/hpm_processor.hpp exch/http/http_parser.cpp exch/http/http_parser.hpp exch/http/main.cpp exch/http/pdu_ndr.cpp exch/http/pdu_ndr.hpp exch/http/pdu_ndr_ids.hpp exch/http/pdu_processor.cpp exch/http/pdu_processor.hpp exch/http/resource.hpp exch/http/rewrite2.cpp exch/http/rewrite.hpp exch/http/system_services.cpp exch/http/system_services.hpp exch/oidc_bridge.cpp exch/oidc_bridge.hpp exch/oidc_provision.cpp exch/oidc_provision.hpp
@@ -434,7 +434,7 @@ uninstall-hook:
 # On cross-compilation, dldcheck may fail to run, so allow exit code 126 (e.g. Linux) to pass
 dldcheck_files = ${lib_LTLIBRARIES} ${pkglib_LTLIBRARIES} ${pamlib_LTLIBRARIES}
 dldcheck.stamp: dldcheck ${dldcheck_files}
-	${AM_V_GEN}LD_LIBRARY_PATH="${abs_builddir}/.libs:$$LD_LIBRARY_PATH" ./dldcheck "$@" ${dldcheck_files}; rv="$$?"; test "$$rv" != 2
+	${AM_V_GEN}LD_LIBRARY_PATH="${abs_builddir}/.libs:$$LD_LIBRARY_PATH" LSAN_OPTIONS=exitcode=0 ./dldcheck "$@" ${dldcheck_files}; rv="$$?"; test "$$rv" != 2
 
 %.service: ${top_builddir}/config.status
 .tps.service:

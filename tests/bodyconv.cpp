@@ -66,6 +66,11 @@ static int rp_test(const std::string &complete, const char *expout)
 static int t_rtf_reader()
 {
 	std::string uncomp;
+	std::string attrs = "{\\rtf1\\b";
+	for (size_t i = 0; i < 6000; ++i)
+		attrs += "\\i";
+	attrs += "\\b0 X}";
+	rp_assert(attrs, "X");
 
 	rp_assert(lortf_head + "\\dbch\\'89\\'bd" + lortf_foot, "何");
 	rp_assert(lortf_head + "\\ansicpg932\\dbch \x89\xbd" + lortf_foot, "何");
@@ -91,6 +96,9 @@ static int t_rtf_reader()
 		"before https://grommunio.com after");
 	rp_assert(lortf_head + "{First line with link }{\\field{\\*\\fldinst HYPERLINK \"https://grommunio.com\"}{\\fldrslt https://grommunio.com}}{ and the link goes on}{ and on! And On!}\\par\\par {more notes}" + lortf_foot,
 		"First line with link https://grommunio.com and the link goes on and on! And On!\n\nmore notes");
+
+	/* Hidden text, both directly after \v and in a nested group */
+	rp_assert(lortf_head + "A{\\v B{\\i C}}D" + lortf_foot, "AD");
 	/*
 	 * w3m is a formatter (renderer), and thus does not necessarily
 	 * preserve controlling characters verbatim. So we need to test the
@@ -106,6 +114,15 @@ static int t_rtf_reader()
 		return ret;
 	ret = rp_thtml(lortf_head + "{\\field{\\*\\fldinst {\\rtlch\\fcs1 \\af0 \\ltrch\\fcs0 \\cf0\\lang1033\\langfe1033\\langnp1033\\insrsid10112218\\charrsid10112218  HYPERLINK \"https://grommunio.com\" }}{\\fldrslt {\\rtlch\\fcs1 \\af0 \\ltrch\\fcs0 \\cs15\\ul\\cf17\\lang1033\\langfe1033\\langnp1033\\insrsid10112218\\charrsid10112218 https://grommunio.com}}}" + lortf_foot,
 		"<a href=\"https://grommunio.com\">");
+	if (ret != 0)
+		return ret;
+	/*
+	 * Charset of the enclosing font must be restored after a nested font
+	 * group. (Checked on HTML, since a line break gets emitted after the
+	 * inner group.)
+	 */
+	ret = rp_thtml("{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0\\fswiss\\fcharset0 Arial;}{\\f1\\froman\\fcharset204 Times;}}"
+	      "{\\f1 \\'c0\\'c1{\\f0 x}\\'c0\\'c1}}", "АБ</font>");
 	if (ret != 0)
 		return ret;
 	return 0;

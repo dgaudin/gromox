@@ -176,6 +176,7 @@ namespace exmdb_client_impl {
  * @maker_lock:   exclusion to wanting to increase m_active
  * @m_active:     current global connections
  * @m_maxconn:    maximum global connections
+ * @m_free_cv:    signalled when a connection goes back to a pool or closes
  */
 class locator {
 	public:
@@ -185,6 +186,7 @@ class locator {
 	void stop_async_listeners();
 	size_t bump_active_count() { return ++m_active; }
 	size_t drop_active_count();
+	void notify_conn_freed() { m_free_cv.notify_all(); }
 
 	private:
 	srv_ident try_emplace_dir(const char *, bool sharable = false);
@@ -198,7 +200,8 @@ class locator {
 	exmdb_client_remote *m_client = nullptr;
 	std::map<srv_ident, std::shared_ptr<srv_entry>> name_to_srv;
 	std::unordered_map<std::string, std::pair<srv_ident, gromox::time_point>> dir_to_srv;
-	std::mutex dts_lock, nts_lock, maker_lock;
+	std::mutex dts_lock, nts_lock, maker_lock, m_free_lock;
+	std::condition_variable m_free_cv;
 	gromox::time_point m_last_dts_purge{}, m_last_nts_purge{};
 
 	/* time after which mysql_adaptor_get_homeserver() should be called again */
@@ -207,6 +210,8 @@ class locator {
 	static constexpr std::chrono::seconds dts_purge_time{120};
 	/* time after a failed exchange until the next homeserver lookup */
 	static constexpr std::chrono::seconds dts_retry_time{5};
+	/* how long a caller waits for a free connection when at m_maxconn */
+	static constexpr std::chrono::seconds conn_wait_time{5};
 };
 
 }
@@ -531,8 +536,13 @@ void srv_conn_ref::putback()
 		m_hold.clear();
 		return;
 	}
-	std::lock_guard conn_guard(srv->conn_lock);
-	srv->conn_list.splice(srv->conn_list.end(), m_hold, m_hold.begin());
+	auto loc = conn.m_locator;
+	{
+		std::lock_guard conn_guard(srv->conn_lock);
+		srv->conn_list.splice(srv->conn_list.end(), m_hold, m_hold.begin());
+	}
+	if (loc != nullptr)
+		loc->notify_conn_freed();
 }
 
 void srv_conn_ref::splice_one_from_back(std::list<srv_conn> &pool)
@@ -735,8 +745,10 @@ size_t locator::drop_active_count()
 		if (h_old == 0)
 			return 0;
 		auto h_new = h_old - 1;
-		if (m_active.compare_exchange_weak(h_old, h_new))
+		if (m_active.compare_exchange_weak(h_old, h_new)) {
+			notify_conn_freed();
 			return h_new;
+		}
 	}
 }
 
@@ -804,22 +816,36 @@ srv_conn_ref locator::get_connection(const char *dir) try
 	auto srv = try_emplace_server(ident);
 	if (srv == nullptr)
 		return {};
-	auto cref = srv->extract_one_connection();
-	if (cref != nullptr) {
-		cref.m_pool = srv;
-		return cref;
-	}
-	{
+	auto deadline = tp_now() + conn_wait_time;
+	srv_conn_ref cref;
+	while (true) {
+		cref = srv->extract_one_connection();
+		if (cref != nullptr) {
+			cref.m_pool = srv;
+			return cref;
+		}
+		{
+			/*
+			 * Reserve the slot under the lock, but do the connect
+			 * and handshake I/O outside of it.
+			 */
+			std::lock_guard maker_hold(maker_lock);
+			if (clean_some_connection(ident)) {
+				bump_active_count();
+				break;
+			}
+		}
 		/*
-		 * Reserve the slot under the lock, but do the connect and
-		 * handshake I/O outside of it.
+		 * All connections are busy. Wait for one to come back
+		 * rather than failing the RPC. The short slices cover a
+		 * wakeup that happened before we started waiting.
 		 */
-		std::lock_guard maker_hold(maker_lock);
-		if (!clean_some_connection(ident)) {
+		if (tp_now() >= deadline) {
 			mlog(LV_ERR, "exmdb_client: reached global maximum connections (max:%zu)", m_maxconn);
 			return {};
 		}
-		bump_active_count();
+		std::unique_lock free_hold(m_free_lock);
+		m_free_cv.wait_for(free_hold, std::chrono::milliseconds(50));
 	}
 	auto cl_slot = HX::make_scope_exit([this]() { drop_active_count(); });
 	cref = srv_conn_ref{make_exmdb_connection(ident, dir, false, m_client), srv, this};

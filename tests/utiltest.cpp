@@ -608,6 +608,51 @@ static int t_base64()
 	return 0;
 }
 
+static int t_base64url()
+{
+	using namespace std::string_view_literals;
+	static constexpr std::pair<std::string_view, std::string_view> good[] = {
+		{"f"sv, "Zg"sv}, {"fo"sv, "Zm8"sv}, {"foo"sv, "Zm9v"sv},
+		{"foob"sv, "Zm9vYg"sv}, {"fooba"sv, "Zm9vYmE"sv},
+		{"foobar"sv, "Zm9vYmFy"sv},
+		{"\xfb\xff"sv, "-_8"sv}, {"\xff\xef"sv, "_-8"sv},
+		{"\x00"sv, "AA"sv}, {"\x00\x00\x00"sv, "AAAA"sv},
+	};
+	for (const auto &[bin, txt] : good) {
+		if (base64url_encode(bin) != txt)
+			return printf("TU-1 failed for %s\n", txt.data());
+		if (base64url_decode(txt) != bin)
+			return printf("TU-2 failed for %s\n", txt.data());
+	}
+	if (!base64url_encode({}).empty())
+		return printf("TU-3 failed\n");
+	std::string all(256, '\0');
+	for (size_t i = 0; i < all.size(); ++i)
+		all[i] = i;
+	for (size_t z = 1; z <= all.size(); ++z) {
+		std::string_view bin(all.data(), z);
+		auto txt = base64url_encode(bin);
+		if (txt.size() != (z * 4 + 2) / 3 ||
+		    txt.find_first_of("+/=") != txt.npos)
+			return printf("TU-4 failed at %zu\n", z);
+		if (base64url_decode(txt) != bin)
+			return printf("TU-5 failed at %zu\n", z);
+	}
+	/*
+	 * Empty input, impossible length, padding, standard alphabet,
+	 * whitespace, embedded NUL, nonzero trailing bits.
+	 */
+	static constexpr std::string_view bad[] = {
+		""sv, "Z"sv, "Zm9vY"sv, "Zg=="sv, "Zm8="sv, "+/8"sv, "-_8="sv,
+		"Zm9v\n"sv, "Zm 9v"sv, "Zm\0v"sv, "Zh"sv, "Zm9"sv, "_x"sv,
+		"__9"sv,
+	};
+	for (auto txt : bad)
+		if (!base64url_decode(txt).empty())
+			return printf("TU-6 failed for %s\n", txt.data());
+	return 0;
+}
+
 static int t_cmp_icaltime()
 {
 	ical_time a{}, b{};
@@ -920,6 +965,22 @@ static int t_fb_recur()
 		printf("fb_recur: overlapping occurrence missing\n");
 		return EXIT_FAILURE;
 	}
+	/* Touching the window start counts, touching its end does not */
+	v = fb_starts(apr, h8, h8 + 3 * day + 3600, h8 + 4 * day);
+	if (v != std::vector<time_t>{h8 + 3 * day}) {
+		printf("fb_recur: touching occurrences mishandled\n");
+		return EXIT_FAILURE;
+	}
+	v = fb_starts(apr, h8, h8 + 3 * day, h8 + 3 * day);
+	if (v != std::vector<time_t>{h8 + 3 * day}) {
+		printf("fb_recur: zero-length window mishandled\n");
+		return EXIT_FAILURE;
+	}
+	v = fb_starts(apr, h8, h8 + 3 * day, h8 + 3 * day - 1800);
+	if (!v.empty()) {
+		printf("fb_recur: inverted window mishandled\n");
+		return EXIT_FAILURE;
+	}
 
 	/* The 11-06 occurrence moved to 10:00 to 11:00 */
 	auto nov6 = rop_util_unix_to_rtime(nov2 + 4 * day);
@@ -936,6 +997,16 @@ static int t_fb_recur()
 	v = fb_starts(apr, h8, h8 + 4 * day + 9000, h8 + 4 * day + 9900);
 	if (v != std::vector<time_t>{h8 + 4 * day + 7200}) {
 		printf("fb_recur: overlapping exception missing\n");
+		return EXIT_FAILURE;
+	}
+	v = fb_starts(apr, h8, h8 + 4 * day + 10800, h8 + 4 * day + 14400);
+	if (v != std::vector<time_t>{h8 + 4 * day + 7200}) {
+		printf("fb_recur: exception ending at window start missing\n");
+		return EXIT_FAILURE;
+	}
+	v = fb_starts(apr, h8, h8 + 4 * day + 3600, h8 + 4 * day + 7200);
+	if (!v.empty()) {
+		printf("fb_recur: exception starting at window end reported\n");
 		return EXIT_FAILURE;
 	}
 	return EXIT_SUCCESS;
@@ -1242,7 +1313,7 @@ static int runner()
 
 	using fpt = decltype(&t_interval);
 	static constexpr fpt fct[] = {
-		t_extpp, t_rcpt_stream, t_convert, t_emailaddr, t_mimefield, t_base64,
+		t_extpp, t_rcpt_stream, t_convert, t_emailaddr, t_mimefield, t_base64, t_base64url,
 		t_interval, t_id1, t_id2, t_id3, t_id4, t_id5, t_id6,
 		t_id7, t_id8, t_id9, t_seq,
 		t_cmp_binary, t_cmp_guid, t_cmp_svreid, t_cmp_icaltime,

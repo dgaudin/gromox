@@ -24,6 +24,7 @@
 #include <gromox/mapi_types.hpp>
 #include <gromox/mapidefs.h>
 #include <gromox/mysql_adaptor.hpp>
+#include <gromox/namedtags.hpp>
 #include <gromox/oxcmail.hpp>
 #include <gromox/pcl.hpp>
 #include <gromox/rop_util.hpp>
@@ -33,7 +34,6 @@
 #include "exceptions.hpp"
 #include "ews.hpp"
 #include "exceptions.hpp"
-#include "namedtags.hpp"
 #include "structures.hpp"
 #include "../bounce_exch.cpp"
 
@@ -339,7 +339,7 @@ void calc_enddate(RECURRENCE_PATTERN &recur_pat, tm* tmp_tm)
 				if (gmtime_r(&enddate, tmp_tm) == nullptr)
 					throw EWSError::CalendarInvalidRecurrence(E3264);
 				if (recur_pat.pts.monthnth.recurnum == 5 &&
-				  (1 << (tmp_tm->tm_wday - j) % 7) & recur_pat.pts.monthnth.weekrecur)
+				  (1 << (tmp_tm->tm_wday - j + 7) % 7) & recur_pat.pts.monthnth.weekrecur)
 					enddate -= j * 86400;
 				else if (recur_pat.pts.monthnth.recurnum != 5 &&
 				       (1 << (tmp_tm->tm_wday + j) % 7) & recur_pat.pts.monthnth.weekrecur)
@@ -725,8 +725,9 @@ occurrenceDatesInRange(const APPOINTMENT_RECUR_PAT &apr, const TZDEF *tz,
 			occ_start = toUtc(date + apr.starttimeoffset);
 			occ_end   = toUtc(date + apr.endtimeoffset);
 		}
-		/* Overlap, matching the semantics of tCalendarView::datefilter */
-		if (occ_end >= start && occ_start <= end)
+		/* Overlap, same rule as tCalendarView::restriction */
+		if (occ_end >= start &&
+		    (occ_start < end || (start == end && occ_start == end)))
 			out.emplace_back(date);
 		return false;
 	});
@@ -3204,11 +3205,14 @@ sItem EWSContext::loadOccurrence(const std::string& dir, uint64_t fid, uint64_t 
 /**
  * @brief      Expand a recurring master into its occurrences within a window
  *
- * Produces one item per visible occurrence overlapping [start, end], each
+ * Produces one item per visible occurrence overlapping [start, end), each
  * carrying its own occurrence ItemId (resolvable via GetItem) and the
  * occurrence's own Start/End. Deleted occurrences are omitted and modified
  * ones are returned as Exception rather than Occurrence. Both are decided by
  * materializeOccurrence().
+ *
+ * Occurrences ending at start count as overlapping. A zero-length window
+ * also includes occurrences starting at end.
  *
  * @param      dir    Store directory
  * @param      fid    Folder ID
@@ -3561,7 +3565,7 @@ bool EWSContext::saveRecurBlob(const std::string &dir, uint64_t mid,
 	PROBLEM_ARRAY rproblems;
 	return m_plugin.exmdb.set_message_properties(dir.c_str(),
 	       nullptr, CP_ACP, mid, &rpropvals, &rproblems) &&
-	       rproblems.count == 0;
+	       rproblems.empty();
 }
 
 /**
@@ -7476,8 +7480,11 @@ void EWSContext::toContent(const std::string &dir, tCalendarItem &item,
 	if (item.ReminderMinutesBeforeStart)
 		reminderdelta = item.ReminderMinutesBeforeStart.value();
 	shape.write(NtReminderDelta, TAGGED_PROPVAL{PT_LONG, construct<uint32_t>(reminderdelta)});
+	/* Signed: an unsigned difference would wrap by 2^32 seconds */
+	time_t signalTime = startTime +
+		(startOffset - static_cast<int64_t>(reminderdelta)) * 60;
 	shape.write(NtReminderSignalTime, TAGGED_PROPVAL{PT_SYSTIME, construct<uint64_t>(
-		rop_util_unix_to_nttime(startTime + (startOffset - reminderdelta) * 60))});
+		rop_util_unix_to_nttime(signalTime))});
 
 	shape.write(NtPrivate, TAGGED_PROPVAL{PT_BOOLEAN, construct<uint8_t>(
 		item.Sensitivity && item.Sensitivity->index() >= 2 ? 1 : 0)});
@@ -8275,7 +8282,7 @@ void EWSContext::updated(const std::string& dir, const sFolderSpec& folder) cons
 	TPROPVAL_ARRAY proplist{std::size(props), props};
 	PROBLEM_ARRAY problems;
 	if (!m_plugin.exmdb.set_folder_properties(dir.c_str(), CP_ACP,
-	    folder.folderId, &proplist, &problems) || problems.count)
+	    folder.folderId, &proplist, &problems) || problems.size() > 0)
 		throw EWSError::FolderSave(E3173);
 }
 
@@ -8744,7 +8751,7 @@ void EWSContext::stampDelegateMessage(const std::string &dir,
 		PROBLEM_ARRAY problems;
 		updated(dir, sFolderSpec(m_auth_info.username, f));
 		if (!m_plugin.exmdb.set_folder_properties(dir.c_str(), CP_ACP, f,
-		    &fbProps, &problems) || problems.count > 0)
+		    &fbProps, &problems) || problems.size() > 0)
 			throw EWSError::InternalServerError(E3524);
 	}
 }

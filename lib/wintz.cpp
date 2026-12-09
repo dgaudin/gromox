@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: 2022-2026 grommunio GmbH
 // This file is part of Gromox.
 #define _GNU_SOURCE 1 /* strcasestr */
-#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <tinyxml2.h>
 #include <utility>
 #include <unordered_map>
@@ -19,7 +19,8 @@
 
 using namespace gromox;
 
-static std::atomic<unsigned int> wintz_loaded;
+static std::once_flag wintz_once;
+static errno_t wintz_load_err{0};
 static gromox::archive tzd_archive;
 static std::unordered_map<std::string, std::string> iana_to_wzone;
 static std::unordered_map<std::string, std::string> wzone_to_tzdef;
@@ -68,6 +69,7 @@ static errno_t wintz_load_namemap(const archive &arc)
 			continue;
 		std::string ovs = oval, ivs = ival;
 		HX_strlower(ivs.data());
+		/* Follow filename shortening logic from getzones.cpp */
 		auto p = strcasestr(ovs.c_str(), " Standard Time");
 		if (p != nullptr)
 			ovs.erase(p - ovs.c_str(), 14);
@@ -99,23 +101,31 @@ static void wintz_load_links()
 	}
 }
 
-static errno_t wintz_load_once()
+static errno_t wintz_load_tables()
 {
-	unsigned int exp = 0;
-	if (!wintz_loaded.compare_exchange_strong(exp, 1))
-		return 0;
 	static constexpr char pak[] = PKGDATADIR "/timezone.pak";
 	auto err = tzd_archive.open(pak);
-	if (err != 0) {
-		if (errno == ENOENT)
-			return 0;
-		mlog(LV_ERR, "Could not read %s: %s", pak, strerror(errno));
-		return errno;
+	if (err == ENOENT) {
+		return 0;
+	} else if (err != 0) {
+		mlog(LV_ERR, "%s: Could not read %s: %s", __func__, pak, strerror(err));
+		return err;
 	}
 	err = wintz_load_namemap(tzd_archive);
 	if (err == 0)
 		wintz_load_links();
 	return err;
+}
+
+/*
+ * The tables are read without a lock, so a caller that comes while another
+ * thread loads has to wait for the complete tables. All callers get the
+ * result of the one load.
+ */
+static errno_t wintz_load_once()
+{
+	std::call_once(wintz_once, [] { wintz_load_err = wintz_load_tables(); });
+	return wintz_load_err;
 }
 
 namespace gromox {
@@ -125,6 +135,7 @@ const std::string_view *wintz_to_tzdef(const char *izone)
 	if (wintz_load_once() != 0)
 		return nullptr;
 	std::string name = izone;
+	/* A tzd blob encodes both ST and DT */
 	if (class_match_suffix(izone, " Standard Time") == 0 ||
 	    class_match_suffix(izone, " Daylight Time") == 0)
 		name.erase(name.size() - 14);

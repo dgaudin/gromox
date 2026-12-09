@@ -24,12 +24,12 @@
 #include <gromox/mapitags.hpp>
 #include <gromox/mapidefs.h>
 #include <gromox/mysql_adaptor.hpp>
+#include <gromox/namedtags.hpp>
 #include <gromox/propval.hpp>
 #include <gromox/rop_util.hpp>
 #include <gromox/usercvt.hpp>
 #include <gromox/util.hpp>
 #include "exceptions.hpp"
-#include "namedtags.hpp"
 #include "requests.hpp"
 
 DECLARE_HPM_API(gromox::EWS, extern);
@@ -680,11 +680,13 @@ static void findpeople_search_contacts(const EWSContext &ctx,
 	eid_t contactsFid(1, PRIVATE_FID_CONTACTS);
 	if (!ctx.plugin().exmdb.load_content_table(dir.c_str(), CP_ACP,
 	    contactsFid, nullptr, TABLE_FLAG_NONOTIFICATIONS, &restriction,
-	    nullptr, &tableId, &rowCount) || rowCount == 0)
+	    nullptr, &tableId, &rowCount))
 		return;
 	auto cl_tbl = HX::make_scope_exit([&]() {
 		ctx.plugin().exmdb.unload_table(dir.c_str(), tableId);
 	});
+	if (rowCount == 0)
+		return;
 
 	static constexpr uint32_t maxResults = 50;
 	std::array<proptag_t, 4> cols = {PR_DISPLAY_NAME, emailTags[0], emailTags[1], emailTags[2]};
@@ -4192,7 +4194,7 @@ void process(mSetUserOofSettingsRequest &&request, XMLElement *response, const E
 
 	ctx.normalize(request.Mailbox);
 	if (strcasecmp(request.Mailbox.Address.c_str(), ctx.auth_info().username)) {
-		mGetUserOofSettingsResponse data;
+		mSetUserOofSettingsResponse data;
 		data.ResponseMessage = mResponseMessageType(EWSError::AccessDenied(E3012));
 		data.serialize(response);
 		return;
@@ -5664,7 +5666,7 @@ void process(mUpdateItemRequest &&request, XMLElement *response, const EWSContex
 			    !ctx.plugin().exmdb.set_message_properties(dir.c_str(),
 			    username, CP_ACP, mid.messageId(), &props, &problems))
 				throw EWSError::ItemSave(E3418);
-			msg.ConflictResults.Count = problems.count;
+			msg.ConflictResults.Count = problems.size();
 			ctx.plugin().unloadMessageInstance(dir, mid.messageId());
 			if (shape.requiredAttendees || shape.optionalAttendees ||
 			    shape.resourceAttendees) {

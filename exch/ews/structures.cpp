@@ -24,6 +24,7 @@
 #include <gromox/ical.hpp>
 #include <gromox/mapi_types.hpp>
 #include <gromox/mysql_adaptor.hpp>
+#include <gromox/namedtags.hpp>
 #include <gromox/oxcmail.hpp>
 #include <gromox/rop_util.hpp>
 #include <gromox/util.hpp>
@@ -31,7 +32,6 @@
 #include <gromox/usercvt.hpp>
 #include "ews.hpp"
 #include "structures.hpp"
-#include "namedtags.hpp"
 
 using namespace gromox::EWS;
 using namespace gromox::EWS::Exceptions;
@@ -944,7 +944,8 @@ void sCalendarMeetingRequestCommon::loadConflicts(const char *user,
     time_t end)
 {
 	std::vector<freebusy_event> events;
-	if (get_freebusy(user, dir, org, start, end, events) != ecSuccess)
+	/* + 1 to also get the meetings starting at end */
+	if (get_freebusy(user, dir, org, start, end + 1, events) != ecSuccess)
 		return;
 	std::string self;
 	if (goid != nullptr)
@@ -2700,14 +2701,16 @@ void tCalendarItem::setDatetimeFields(sShape& shape)
 	}
 
 	/* Only rewrite what the client set, not a deleted field */
+	/* Minutes to NT ticks in 64 bits: 32 are full after 214 seconds */
+	static constexpr int64_t ticks_per_minute = 600000000;
 	if (startTime.has_value()) {
-		auto start = EWSContext::construct<uint64_t>(*startTime + startOffset * 600000000);
+		auto start = EWSContext::construct<uint64_t>(*startTime + startOffset * ticks_per_minute);
 		shape.write(NtCommonStart, TAGGED_PROPVAL{PT_SYSTIME, start});
 		shape.write(NtAppointmentStartWhole, TAGGED_PROPVAL{PT_SYSTIME, start});
 		shape.write(TAGGED_PROPVAL{PR_START_DATE, start});
 	}
 	if (endTime.has_value()) {
-		auto end = EWSContext::construct<uint64_t>(*endTime + endOffset * 600000000);
+		auto end = EWSContext::construct<uint64_t>(*endTime + endOffset * ticks_per_minute);
 		shape.write(NtCommonEnd, TAGGED_PROPVAL{PT_SYSTIME, end});
 		shape.write(NtAppointmentEndWhole, TAGGED_PROPVAL{PT_SYSTIME, end});
 		shape.write(TAGGED_PROPVAL{PR_END_DATE, end});
@@ -2808,21 +2811,23 @@ tCalendarEvent::tCalendarEvent(const freebusy_event& fb_event,
  * @brief      Cerate restriction to filter by date
  *
  * @param      time      Timestamp to filter by
- * @param      isStart   Whether timestamp marks beginning of the time range
+ * @param      op        relop::ge for the beginning of the time range,
+ *                       relop::lt or relop::le for its end
  * @param      getId     Function to retrieve named property IDs
  *
  * @return     Pointer to restriction or nullptr if no condition is set
  */
-RESTRICTION* tCalendarView::datefilter(const sTimePoint& time, bool isStart, const sGetNameId& getId)
+RESTRICTION* tCalendarView::datefilter(const sTimePoint& time, enum relop op, const sGetNameId& getId)
 {
 	static const PROPERTY_NAME startName = {MNID_ID, PSETID_Appointment, PidLidAppointmentStartWhole, nullptr},
 		endName = {MNID_ID, PSETID_Appointment, PidLidAppointmentEndWhole, nullptr};
-	// Counterintuitive: isStart == true -> check if end of event is after start, invert for isStart == false
-	const PROPERTY_NAME &tagName = isStart ? endName : startName;
+	// Counterintuitive: the window start is tested against the end of
+	// the event and vice versa
+	const PROPERTY_NAME &tagName = op == relop::ge ? endName : startName;
 	RESTRICTION* res = EWSContext::construct<RESTRICTION>();
 	res->rt = mapi_rtype::property;
 	res->prop = EWSContext::construct<RESTRICTION_PROPERTY>();
-	res->prop->relop = isStart ? relop::ge : relop::le;
+	res->prop->relop = op;
 	res->prop->proptag = res->prop->propval.proptag = PROP_TAG(PT_SYSTIME, getId(tagName));
 	res->prop->propval.pvalue = EWSContext::construct<uint64_t>(time.toNT());
 	return res;
@@ -2928,8 +2933,12 @@ RESTRICTION* tCalendarView::recurfilter(const sGetNameId& getId) const
 
 RESTRICTION* tCalendarView::restriction(const sGetNameId& getId) const
 {
-	auto startRes = StartDate ? datefilter(*StartDate, true, getId) : nullptr;
-	auto endRes = EndDate ? datefilter(*EndDate, false, getId) : nullptr;
+	/* EndDate is exclusive, except in a zero-length view */
+	auto end_op = relop::lt;
+	if (StartDate && EndDate && StartDate->toNT() == EndDate->toNT())
+		end_op = relop::le;
+	auto startRes = StartDate ? datefilter(*StartDate, relop::ge, getId) : nullptr;
+	auto endRes = EndDate ? datefilter(*EndDate, end_op, getId) : nullptr;
 	return tRestriction::any(tRestriction::all(startRes, endRes), recurfilter(getId));
 }
 
@@ -3520,10 +3529,12 @@ void tContact::genFields(sShape& shape)
 		const auto *addrVal = addrTag ? shape.writes(addrTag) : nullptr;
 		if (!addrVal)
 			continue;
+		/* Writes can invalidate pointers like addrVal */
+		auto addr = addrVal->pvalue;
 		if ((tag = shape.tag(ec.type)) && !shape.writes(tag))
 			shape.write(TAGGED_PROPVAL{tag, deconst("SMTP")});
 		if ((tag = shape.tag(ec.disp)) && !shape.writes(tag))
-			shape.write(TAGGED_PROPVAL{tag, addrVal->pvalue});
+			shape.write(TAGGED_PROPVAL{tag, addr});
 	}
 }
 

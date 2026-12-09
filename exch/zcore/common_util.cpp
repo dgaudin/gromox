@@ -293,32 +293,6 @@ void cu_reduce_proptags(PROPTAG_ARRAY *pproptags_minuend,
 	}
 }
 
-BOOL common_util_essdn_to_uid(const char *pessdn, int *puid)
-{
-	char tmp_essdn[1024];
-	auto tmp_len = gx_snprintf(tmp_essdn, std::size(tmp_essdn),
-	               "/o=%s/" EAG_RCPTS "/cn=", g_org_name);
-	if (strncasecmp(pessdn, tmp_essdn, tmp_len) != 0 ||
-	    pessdn[tmp_len+16] != '-')
-		return FALSE;
-	*puid = eight_LE_hexchars_to_int(&pessdn[tmp_len+8]);
-	return TRUE;
-}
-
-BOOL common_util_essdn_to_ids(const char *pessdn,
-	int *pdomain_id, int *puser_id)
-{
-	char tmp_essdn[1024];
-	auto tmp_len = gx_snprintf(tmp_essdn, std::size(tmp_essdn),
-	               "/o=%s/" EAG_RCPTS "/cn=", g_org_name);
-	if (strncasecmp(pessdn, tmp_essdn, tmp_len) != 0 ||
-	    pessdn[tmp_len+16] != '-')
-		return FALSE;
-	*pdomain_id = eight_LE_hexchars_to_int(&pessdn[tmp_len]);
-	*puser_id   = eight_LE_hexchars_to_int(&pessdn[tmp_len+8]);
-	return TRUE;	
-}
-
 void common_util_init(const char *org_name,
     unsigned int max_rcpt, size_t max_mail_len,
     unsigned int max_rule_len, std::string &&smtp_url)
@@ -1368,8 +1342,7 @@ void common_util_notify_receipt(store_object &store, unsigned int type,
 static MOVECOPY_ACTION *cu_cvt_from_zmovecopy(const store_object &store,
     const ZMOVECOPY_ACTION &src)
 {
-	int db_id;
-	int user_id;
+	int user_id = 0, db_id;
 	BOOL b_private;
 	SVREID *psvreid;
 	EXT_PULL ext_pull;
@@ -1391,7 +1364,9 @@ static MOVECOPY_ACTION *cu_cvt_from_zmovecopy(const store_object &store,
 		dst->pfolder_eid = deconst(&src.folder_eid);
 		return dst;
 	}
-	if (!common_util_essdn_to_uid(pstore_entryid->pmailbox_dn, &user_id))
+	auto err = cvt_essdn_to_ids(pstore_entryid->pmailbox_dn, g_org_name,
+	           mysql_adaptor_userid_to_name, &user_id, nullptr);
+	if (err != ecSuccess)
 		return NULL;	
 	if (!store.b_private || user_id != store.account_id) {
 		dst->same_store = 0;
@@ -1483,8 +1458,7 @@ BINARY *cu_to_store_entryid(const store_object &store)
 	if (pbin == nullptr)
 		return NULL;
 	/*
-	 * The anecdotal DN length limit in MSAD & OpenLDAP is 255. MS-OXOAB
-	 * v15 §2.7 says ESSDNs are limited to 256.
+	 * DN length limits are explained in glossary.rst.
 	 *
 	 * 60 bytes leading part (MS-OXCDATA v19 §2.2.4.3), 254 bytes
 	 * servername/FQDN (always ASCII AFAICT), \0, 256 bytes ESSDN (always

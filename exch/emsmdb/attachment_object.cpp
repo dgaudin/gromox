@@ -322,10 +322,7 @@ ec_error_t attachment_object::set_props(const TPROPVAL_ARRAY *ppropvals,
 {
 	auto pattachment = this;
 	
-	pproblems->count = 0;
-	pproblems->pproblem = cu_alloc<PROPERTY_PROBLEM>(ppropvals->count);
-	if (pproblems->pproblem == nullptr)
-		return ecServerOOM;
+	pproblems->clear();
 	TPROPVAL_ARRAY tmp_propvals = {0, cu_alloc<TAGGED_PROPVAL>(ppropvals->count)};
 	if (tmp_propvals.ppropval == nullptr)
 		return ecServerOOM;
@@ -347,7 +344,7 @@ ec_error_t attachment_object::set_props(const TPROPVAL_ARRAY *ppropvals,
 	if (!exmdb_client->set_instance_properties(pattachment->pparent->plogon->get_dir(),
 	    pattachment->instance_id, &tmp_propvals, &tmp_problems))
 		return ecRpcFailed;
-	if (0 == tmp_problems.count) {
+	if (tmp_problems.empty()) {
 		pattachment->b_touched = TRUE;
 		return ecSuccess;
 	}
@@ -370,10 +367,7 @@ ec_error_t attachment_object::remove_props(proptag_cspan pproptags,
 {
 	auto pattachment = this;
 	
-	pproblems->count = 0;
-	pproblems->pproblem = cu_alloc<PROPERTY_PROBLEM>(pproptags.size());
-	if (pproblems->pproblem == nullptr)
-		return ecServerOOM;
+	pproblems->clear();
 	PROPTAG_ARRAY tmp_proptags = {0, cu_alloc<proptag_t>(pproptags.size())};
 	if (tmp_proptags.pproptag == nullptr)
 		return ecServerOOM;
@@ -395,7 +389,7 @@ ec_error_t attachment_object::remove_props(proptag_cspan pproptags,
 	if (!exmdb_client->remove_instance_properties(pattachment->pparent->plogon->get_dir(),
 	    pattachment->instance_id, tmp_proptags, &tmp_problems))
 		return ecRpcFailed;
-	if (0 == tmp_problems.count) {
+	if (tmp_problems.empty()) {
 		pattachment->b_touched = TRUE;
 		return ecSuccess;
 	}

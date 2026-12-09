@@ -57,103 +57,117 @@ static bool msgclass_needs_rtf(const TPROPVAL_ARRAY &props)
 	return cls != nullptr && class_match_prefix(cls, "IPM.Task") == 0;
 }
 
+static bool smb_set_html(TPROPVAL_ARRAY &props, std::string_view data)
+{
+	if (data.size() > UINT32_MAX)
+		return false;
+	BINARY hb{};
+	hb.cb = data.size();
+	hb.pc = hb.cb != 0 ? deconst(data.data()) : nullptr;
+	return props.set(PR_HTML, &hb) == ecSuccess;
+}
+
+static bool smb_set_plain(TPROPVAL_ARRAY &props, const char *data)
+{
+	return data != nullptr && props.set(PR_BODY, data) == ecSuccess;
+}
+
+static bool smb_set_rtfc(TPROPVAL_ARRAY &props, std::string_view enc)
+{
+	if (enc.size() > UINT32_MAX)
+		return false;
+	BINARY bin{};
+	bin.cb = enc.size();
+	bin.pc = bin.cb != 0 ? deconst(enc.data()) : nullptr;
+	return props.set(PR_RTF_COMPRESSED, &bin) == ecSuccess;
+}
+
+static bool smb_ensure_utf8_cpid(cpid_t &cpid, TPROPVAL_ARRAY &props)
+{
+	cpid = CP_UTF8;
+	return props.set(PR_INTERNET_CPID, &cpid) == ecSuccess;
+}
+
+static bool smb_distribute(instance_node *pinstance, TPROPVAL_ARRAY &props, cpid_t cpid)
+{
+	bool body_updated  = pinstance->change_mask & CHANGE_MASK_BODY;
+	bool html_updated  = pinstance->change_mask & CHANGE_MASK_HTML;
+	bool rtf_updated   = pinstance->change_mask & CHANGE_MASK_RTF;
+	/* plain: UTF-8 guaranteed */
+	const char *plain  = body_updated ? props.get<const char>(PR_BODY) : nullptr;
+	/* html: cpid applies */
+	const BINARY *html = html_updated ? props.get<const BINARY>(PR_HTML) : nullptr;
+	const BINARY *rtfc = rtf_updated  ? props.get<const BINARY>(PR_RTF_COMPRESSED) : nullptr;
+
+	if (!rtf_updated && !msgclass_needs_rtf(props)) {
+		/* RTF needs updating. Deleting it entirely is good enough an update, though! */
+		props.erase(PR_RTF_COMPRESSED);
+	} else if (!rtf_updated) {
+		/* RTF needs updating from one of the other formats */
+		std::string newdoc;
+		if (html_updated && html != nullptr) {
+			if (html_to_rtf(*html, cpid, newdoc) == ecSuccess &&
+			    rtfcp_encode(newdoc, newdoc) == ecSuccess &&
+			    !smb_set_rtfc(props, newdoc))
+				return false;
+		} else if (body_updated && plain != nullptr) {
+			if (plain_to_html(plain, newdoc) == ecSuccess &&
+			    html_to_rtf(newdoc, CP_UTF8, newdoc) == ecSuccess &&
+			    rtfcp_encode(newdoc, newdoc) == ecSuccess &&
+			    !smb_set_rtfc(props, newdoc))
+				return false;
+		}
+	}
+	if (!html_updated) {
+		/* HTML needs updating from one of the others */
+		std::string newdoc;
+		if (rtf_updated && rtfc != nullptr) {
+			if (rtfcp_uncompress(*rtfc, newdoc) == ecSuccess &&
+			    rtf_to_html(newdoc, "utf-8", newdoc, nullptr) == ecSuccess &&
+			    smb_ensure_utf8_cpid(cpid, props) &&
+			    !smb_set_html(props, newdoc))
+				return false;
+		} else if (body_updated && plain != nullptr) {
+			if (plain_to_html(plain, newdoc) == ecSuccess &&
+			    smb_ensure_utf8_cpid(cpid, props) &&
+			    !smb_set_html(props, newdoc))
+				return false;
+		}
+	}
+	if (!body_updated) {
+		/* Plaintext needs updating from one of the others */
+		std::string newdoc;
+		if (rtf_updated && rtfc != nullptr) {
+			if (rtfcp_uncompress(*rtfc, newdoc) == ecSuccess &&
+			    rtf_to_html(newdoc, "utf-8", newdoc, nullptr) == ecSuccess &&
+			    html_to_plain(newdoc, CP_UTF8, newdoc) >= 0 &&
+			    !smb_set_plain(props, newdoc.c_str()))
+				return false;
+		} else if (html_updated && html != nullptr) {
+			auto new_cpid = static_cast<cpid_t>(html_to_plain(*html, cpid, newdoc));
+			if (new_cpid == CP_UTF8 && !smb_set_plain(props, newdoc.c_str())) {
+				return false;
+			} else if (new_cpid >= 0) {
+				auto cset = cpid_to_cset(new_cpid);
+				if (cset == nullptr)
+					cset = "windows-1252";
+				newdoc = iconvtext(newdoc, cset, "utf-8");
+				if (!smb_set_plain(props, newdoc.c_str()))
+					return false;
+			}
+		}
+	}
+	return true;
+}
+
 static BOOL sync_message_body_formats(instance_node *pinstance,
     TPROPVAL_ARRAY &props)
 {
 	const uint32_t *cpraw = props.get<const uint32_t>(PR_INTERNET_CPID);
 	cpid_t cpid = cpraw != nullptr ? static_cast<cpid_t>(*cpraw) : pinstance->cpid;
 
-	auto ensure_utf8_cpid = [&]() -> bool {
-		cpid = CP_UTF8;
-		return props.set(PR_INTERNET_CPID, &cpid) == ecSuccess;
-	};
-	auto set_html = [&](std::string_view data) -> bool {
-		if (data.size() > UINT32_MAX)
-			return false;
-		BINARY hb{};
-		hb.cb = data.size();
-		hb.pc = hb.cb != 0 ? deconst(data.data()) : nullptr;
-		return props.set(PR_HTML, &hb) == ecSuccess;
-	};
-	auto set_plain = [&](const char *data) -> bool {
-		return data != nullptr && props.set(PR_BODY, data) == ecSuccess;
-	};
-	auto set_rtfc = [&](std::string_view enc) -> bool {
-		if (enc.size() > UINT32_MAX)
-			return false;
-		BINARY bin{};
-		bin.cb = enc.size();
-		bin.pc = bin.cb != 0 ? deconst(enc.data()) : nullptr;
-		return props.set(PR_RTF_COMPRESSED, &bin) == ecSuccess;
-	};
-
-	if (pinstance->change_mask != 0) { /* any part was updated */
-		bool body_updated  = pinstance->change_mask & CHANGE_MASK_BODY;
-		bool html_updated  = pinstance->change_mask & CHANGE_MASK_HTML;
-		bool rtf_updated   = pinstance->change_mask & CHANGE_MASK_RTF;
-		/* plain: UTF-8 guaranteed */
-		const char *plain  = body_updated ? props.get<const char>(PR_BODY) : nullptr;
-		/* html: cpid applies */
-		const BINARY *html = html_updated ? props.get<const BINARY>(PR_HTML) : nullptr;
-		const BINARY *rtfc = rtf_updated  ? props.get<const BINARY>(PR_RTF_COMPRESSED) : nullptr;
-
-		if (!rtf_updated && !msgclass_needs_rtf(props)) {
-			/* RTF needs updating. Deleting it entirely is good enough an update, though! */
-			props.erase(PR_RTF_COMPRESSED);
-		} else if (!rtf_updated) {
-			/* RTF needs updating from one of the other formats */
-			std::string newdoc;
-			if (html_updated && html != nullptr) {
-				if (html_to_rtf(*html, cpid, newdoc) == ecSuccess &&
-				    rtfcp_encode(newdoc, newdoc) == ecSuccess &&
-				    !set_rtfc(newdoc))
-					return false;
-			} else if (body_updated && plain != nullptr) {
-				if (plain_to_html(plain, newdoc) == ecSuccess &&
-				    html_to_rtf(newdoc, CP_UTF8, newdoc) == ecSuccess &&
-				    rtfcp_encode(newdoc, newdoc) == ecSuccess &&
-				    !set_rtfc(newdoc))
-					return false;
-			}
-		}
-		if (!html_updated) {
-			/* HTML needs updating from one of the others */
-			std::string newdoc;
-			if (rtf_updated && rtfc != nullptr) {
-				if (rtfcp_uncompress(*rtfc, newdoc) == ecSuccess &&
-				    rtf_to_html(newdoc, "utf-8", newdoc, nullptr) == ecSuccess &&
-				    ensure_utf8_cpid() && !set_html(newdoc))
-					return false;
-			} else if (body_updated && plain != nullptr) {
-				if (plain_to_html(plain, newdoc) == ecSuccess &&
-				    ensure_utf8_cpid() && !set_html(newdoc))
-					return false;
-			}
-		}
-		if (!body_updated) {
-			/* Plaintext needs updating from one of the others */
-			std::string newdoc;
-			if (rtf_updated && rtfc != nullptr) {
-				if (rtfcp_uncompress(*rtfc, newdoc) == ecSuccess &&
-				    rtf_to_html(newdoc, "utf-8", newdoc, nullptr) == ecSuccess &&
-				    html_to_plain(newdoc, CP_UTF8, newdoc) >= 0 &&
-				    !set_plain(newdoc.c_str()))
-					return false;
-			} else if (html_updated && html != nullptr) {
-				auto new_cpid = static_cast<cpid_t>(html_to_plain(*html, cpid, newdoc));
-				if (new_cpid == CP_UTF8 && !set_plain(newdoc.c_str())) {
-					return false;
-				} else if (new_cpid >= 0) {
-					auto cset = cpid_to_cset(new_cpid);
-					if (cset == nullptr)
-						cset = "windows-1252";
-					newdoc = iconvtext(newdoc, cset, "utf-8");
-					if (!set_plain(newdoc.c_str()))
-						return false;
-				}
-			}
-		}
-	}
+	if (!smb_distribute(pinstance, props, cpid))
+		return false;
 	uint8_t in_sync = props.has(PR_BODY) && props.has(PR_RTF_COMPRESSED);
 	props.set(PR_RTF_IN_SYNC, &in_sync);
 	pinstance->change_mask = 0;
@@ -1081,8 +1095,7 @@ static BOOL instance_identify_message(MESSAGE_CONTENT *pmsgctnt)
 /* pproptags is for returning successful proptags */
 BOOL exmdb_server::write_message_instance(const char *dir,
 	uint32_t instance_id, const MESSAGE_CONTENT *pmsgctnt,
-	BOOL b_force, PROPTAG_ARRAY *pproptags,
-	PROBLEM_ARRAY *pproblems)
+    BOOL b_force, PROPTAG_ARRAY *pproptags, PROBLEM_ARRAY *pproblems) try
 {
 	TARRAY_SET *prcpts;
 	
@@ -1094,10 +1107,7 @@ BOOL exmdb_server::write_message_instance(const char *dir,
 	auto pinstance = dbase->get_instance(instance_id);
 	if (pinstance == nullptr || pinstance->type != instance_type::message)
 		return FALSE;
-	pproblems->count = 0;
-	pproblems->pproblem = cu_alloc<PROPERTY_PROBLEM>(pmsgctnt->proplist.count + 2);
-	if (pproblems->pproblem == nullptr)
-		return FALSE;
+	pproblems->clear();
 	pproptags->count = 0;
 	pproptags->pproptag = cu_alloc<proptag_t>(pmsgctnt->proplist.count + 8);
 	if (pproptags->pproptag == nullptr)
@@ -1212,6 +1222,9 @@ BOOL exmdb_server::write_message_instance(const char *dir,
 		pproptags->emplace_back(PR_MESSAGE_ATTACHMENTS);
 	}
 	return TRUE;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __PRETTY_FUNCTION__);
+	return false;
 }
 
 BOOL exmdb_server::load_attachment_instance(const char *dir,
@@ -1335,8 +1348,8 @@ BOOL exmdb_server::read_attachment_instance(const char *dir,
 }
 
 BOOL exmdb_server::write_attachment_instance(const char *dir,
-	uint32_t instance_id, const ATTACHMENT_CONTENT *pattctnt,
-	BOOL b_force, PROBLEM_ARRAY *pproblems)
+    uint32_t instance_id, const attachment_content *pattctnt, BOOL b_force,
+    PROBLEM_ARRAY *pproblems) try
 {
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
@@ -1346,10 +1359,7 @@ BOOL exmdb_server::write_attachment_instance(const char *dir,
 	auto pinstance = dbase->get_instance_c(instance_id);
 	if (pinstance == nullptr || pinstance->type != instance_type::attachment)
 		return FALSE;
-	pproblems->count = 0;
-	pproblems->pproblem = cu_alloc<PROPERTY_PROBLEM>(pattctnt->proplist.count + 1);
-	if (pproblems->pproblem == nullptr)
-		return FALSE;
+	pproblems->clear();
 	auto pproplist = &static_cast<ATTACHMENT_CONTENT *>(pinstance->pcontent)->proplist;
 	for (unsigned int i = 0; i < pattctnt->proplist.count; ++i) {
 		auto proptag = pattctnt->proplist.ppropval[i].proptag;
@@ -1402,6 +1412,9 @@ BOOL exmdb_server::write_attachment_instance(const char *dir,
 		static_cast<ATTACHMENT_CONTENT *>(pinstance->pcontent)->set_embedded_internal(pmsgctnt);
 	}
 	return TRUE;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __PRETTY_FUNCTION__);
+	return false;
 }
 
 BOOL exmdb_server::delete_message_instance_attachment(const char *dir,
@@ -1508,7 +1521,8 @@ BOOL exmdb_server::flush_instance(const char *dir, uint32_t instance_id,
 		return TRUE;
 	}
 	auto ict = static_cast<MESSAGE_CONTENT *>(pinstance->pcontent);
-	if (!sync_message_body_formats(pinstance, ict->proplist))
+	if (pinstance->change_mask != 0 &&
+	    !sync_message_body_formats(pinstance, ict->proplist))
 		return FALSE;
 	if (0 != pinstance->parent_id) {
 		auto pinstance1 = dbase->get_instance_c(pinstance->parent_id);
@@ -1520,6 +1534,12 @@ BOOL exmdb_server::flush_instance(const char *dir, uint32_t instance_id,
 		static_cast<ATTACHMENT_CONTENT *>(pinstance1->pcontent)->set_embedded_internal(pmsgctnt);
 		*pe_result = ecSuccess;
 		return TRUE;
+	}
+	if (pinstance->b_new && !ict->proplist.has(PR_MESSAGE_DELIVERY_TIME)) {
+		auto now = rop_util_current_nttime();
+		auto err = ict->proplist.set(PR_MESSAGE_DELIVERY_TIME, &now);
+		if (err != ecSuccess)
+			return FALSE;
 	}
 	auto pmsgctnt = ict->dup();
 	if (pmsgctnt == nullptr)
@@ -2305,12 +2325,9 @@ static BOOL xns_set_msg_subj(TPROPVAL_ARRAY &msgprop,
 }
 
 static BOOL set_xns_props_msg(instance_node *pinstance,
-    const TPROPVAL_ARRAY *pproperties, PROBLEM_ARRAY *pproblems)
+    const TPROPVAL_ARRAY *pproperties, PROBLEM_ARRAY *pproblems) try
 {
-	pproblems->count = 0;
-	pproblems->pproblem = cu_alloc<PROPERTY_PROBLEM>(pproperties->count);
-	if (pproblems->pproblem == nullptr)
-		return FALSE;
+	pproblems->clear();
 	auto pmsgctnt = static_cast<MESSAGE_CONTENT *>(pinstance->pcontent);
 	for (size_t i = 0; i < pproperties->count; ++i) {
 		auto tag = pproperties->ppropval[i].proptag;
@@ -2462,15 +2479,15 @@ static BOOL set_xns_props_msg(instance_node *pinstance,
 			return FALSE;
 	}
 	return TRUE;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __func__);
+	return false;
 }
 
 static BOOL set_xns_props_atx(instance_node *pinstance,
-    const TPROPVAL_ARRAY *pproperties, PROBLEM_ARRAY *pproblems)
+    const TPROPVAL_ARRAY *pproperties, PROBLEM_ARRAY *pproblems) try
 {
-	pproblems->count = 0;
-	pproblems->pproblem = cu_alloc<PROPERTY_PROBLEM>(pproperties->count);
-	if (pproblems->pproblem == nullptr)
-		return FALSE;
+	pproblems->clear();
 	auto pattachment = static_cast<ATTACHMENT_CONTENT *>(pinstance->pcontent);
 	for (size_t i = 0; i < pproperties->count; ++i) {
 		TAGGED_PROPVAL propval;
@@ -2527,6 +2544,9 @@ static BOOL set_xns_props_atx(instance_node *pinstance,
 			return FALSE;
 	}
 	return TRUE;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __func__);
+	return false;
 }
 
 BOOL exmdb_server::set_instance_properties(const char *dir,
@@ -2545,8 +2565,7 @@ BOOL exmdb_server::set_instance_properties(const char *dir,
 	return set_xns_props_atx(ins, props, prob);
 }
 
-static bool rip_message(MESSAGE_CONTENT *pmsgctnt,
-    proptag_cspan pproptags, PROBLEM_ARRAY *pproblems)
+static bool rip_message(message_content *pmsgctnt, proptag_cspan pproptags)
 {
 	for (const auto tag : pproptags) {
 		switch (tag) {
@@ -2599,8 +2618,7 @@ static bool rip_message(MESSAGE_CONTENT *pmsgctnt,
 	return TRUE;
 }
 
-static bool rip_attachment(ATTACHMENT_CONTENT *pattachment,
-    proptag_cspan pproptags, PROBLEM_ARRAY *pproblems)
+static bool rip_attachment(attachment_content *pattachment, proptag_cspan pproptags)
 {
 	for (const auto tag : pproptags) {
 		switch (tag) {
@@ -2642,10 +2660,10 @@ BOOL exmdb_server::remove_instance_properties(const char *dir,
 	auto pinstance = dbase->get_instance_c(instance_id);
 	if (pinstance == nullptr)
 		return FALSE;
-	pproblems->count = 0;
+	pproblems->clear();
 	auto ret = pinstance->type == instance_type::message ?
-	           rip_message(static_cast<MESSAGE_CONTENT *>(pinstance->pcontent), pproptags, pproblems) :
-	           rip_attachment(static_cast<ATTACHMENT_CONTENT *>(pinstance->pcontent), pproptags, pproblems);
+	           rip_message(static_cast<MESSAGE_CONTENT *>(pinstance->pcontent), pproptags) :
+	           rip_attachment(static_cast<ATTACHMENT_CONTENT *>(pinstance->pcontent), pproptags);
 	return ret ? TRUE : false;
 }
 

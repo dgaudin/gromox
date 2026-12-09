@@ -213,22 +213,15 @@ struct GX_EXPORT PROPROW_SET {
 struct GX_EXPORT PROPERTY_PROBLEM {
 	uint16_t index = 0;
 	gromox::proptag_t proptag{};
-	uint32_t err = 0;
+	ec_error_t err{};
 
-	inline bool operator<(const PROPERTY_PROBLEM &o) const { return index < o.index; }
+	inline auto operator<=>(const PROPERTY_PROBLEM &o) const { return index <=> o.index; }
 };
 
-struct GX_EXPORT PROBLEM_ARRAY {
-	uint16_t count = 0;
-	PROPERTY_PROBLEM *pproblem = nullptr;
-
-	I_BEGIN_END(pproblem, count);
+struct GX_EXPORT PROBLEM_ARRAY : public std::vector<PROPERTY_PROBLEM> {
 	bool have_index(unsigned int) const;
 	PROBLEM_ARRAY &operator+=(PROBLEM_ARRAY &&);
-	inline void emplace_back(unsigned int i, gromox::proptag_t tag, uint32_t err) {
-		pproblem[count++] = PROPERTY_PROBLEM{static_cast<uint16_t>(i), tag, err};
-	}
-	void transform(const std::vector<uint16_t> &);
+	void transform(std::span<const uint16_t>);
 	size_t indexof(gromox::proptag_t) const;
 	inline bool has(gromox::proptag_t t) const { return indexof(t) != npos; }
 	static constexpr size_t npos = -1;
@@ -763,7 +756,7 @@ static_assert(static_cast<unsigned int>(ALLOCATED_EID_RANGE) > static_cast<unsig
 
 using GET_PROPIDS = std::function<BOOL(const PROPNAME_ARRAY *, PROPID_ARRAY *)>;
 /* if it returns TRUE, PROPERTY_NAME must be available */
-using GET_PROPNAME = std::function<BOOL (uint16_t, PROPERTY_NAME **)>;
+using GET_PROPNAME = std::function<BOOL(gromox::propid_t, PROPERTY_NAME **)>;
 using GET_USER_IDS = bool (*)(const char *, unsigned int *, unsigned int *, enum display_type *);
 using GET_DOMAIN_IDS = bool (*)(const char *, unsigned int *, unsigned int *);
 using GET_USERNAME = ec_error_t (*)(unsigned int, std::string &);

@@ -241,7 +241,7 @@ static void *zcorezs_scanwork(void *param)
 			auto psink_node = &holder.front();
 			/* implied ~sink_node at end of scope */
 			BINARY tmp_bin{};
-			if (rpc_ext_push_response(&response, &tmp_bin) != pack_result::ok)
+			if (rpc_ext_push_response(response, &tmp_bin) != pack_result::ok)
 				continue;
 
 			struct pollfd fdpoll = {psink_node->clifd.get(), POLLOUT | POLLWRBAND};
@@ -497,7 +497,7 @@ void zs_notification_proc(const char *dir, BOOL b_table, uint32_t notify_id,
 
 			struct pollfd fdpoll = {psink_node->clifd.get(), POLLOUT | POLLWRBAND};
 			BINARY tmp_bin{};
-			if (rpc_ext_push_response(&response, &tmp_bin) != pack_result::ok) {
+			if (rpc_ext_push_response(response, &tmp_bin) != pack_result::ok) {
 				auto tmp_byte = zcore_response::push_error;
 				if (poll(&fdpoll, 1, SOCKET_TIMEOUT_MS) == 1 &&
 				    HXio_fullwrite(psink_node->clifd.get(), &tmp_byte, 1) != 1)
@@ -721,11 +721,12 @@ ec_error_t zs_getsendpermissions(GUID hsession, BINARY entryid,
 	if (pinfo == nullptr)
 		return ecError;
 	int user_id = 0;
-	if (!common_util_essdn_to_uid(store_entryid.pmailbox_dn, &user_id))
-		return ecNotFound;
-
+	auto err = cvt_essdn_to_ids(store_entryid.pmailbox_dn, g_org_name,
+	           mysql_adaptor_userid_to_name, &user_id, nullptr);
+	if (err != ecSuccess)
+		return err;
 	std::string username;
-	auto err = mysql_adaptor_userid_to_name(user_id, username);
+	err = mysql_adaptor_userid_to_name(user_id, username);
 	if (err != ecSuccess)
 		return err;
 	auto grant = cu_get_delegate_perm_AA(pinfo->get_username(),
@@ -1077,7 +1078,7 @@ ec_error_t zs_openabentry(GUID hsession,
 static ec_error_t zs_openab_emsab(USER_INFO_REF &&pinfo, BINARY entryid,
     int base_id, zs_objtype *pmapi_type, uint32_t *phobject)
 {
-	int user_id, domain_id;
+	int user_id = 0, domain_id = 0;
 	std::string essdn_s;
 	uint32_t address_type;
 
@@ -1152,8 +1153,12 @@ static ec_error_t zs_openab_emsab(USER_INFO_REF &&pinfo, BINARY entryid,
 		*pmapi_type = zs_objtype::abcont;
 		*phobject = pinfo->ptree->add_object_handle(ROOT_HANDLE, {*pmapi_type, std::move(contobj)});
 	} else if (address_type == DT_DISTLIST || address_type == DT_MAILUSER || address_type == DT_REMOTE_MAILUSER) {
-		if (!common_util_essdn_to_ids(essdn, &domain_id, &user_id))
+		auto err = cvt_essdn_to_ids(essdn, g_org_name,
+		           mysql_adaptor_userid_to_name, &user_id, &domain_id);
+		if (err == ecUnknownUser)
 			return ecNotFound;
+		else if (err != ecSuccess)
+			return err;
 		if (domain_id != pinfo->domain_id &&
 		    !mysql_adaptor_check_same_org(domain_id, pinfo->domain_id))
 			base_id = -domain_id;
@@ -1372,7 +1377,7 @@ ec_error_t zs_loadstoretable(GUID hsession, uint32_t *phobject)
 
 ec_error_t zs_openstore(GUID hsession, BINARY entryid, uint32_t *phobject)
 {
-	int user_id;
+	int user_id = 0;
 	EXT_PULL ext_pull;
 	STORE_ENTRYID store_entryid = {};
 	
@@ -1404,11 +1409,15 @@ ec_error_t zs_openstore(GUID hsession, BINARY entryid, uint32_t *phobject)
 		*phobject = pinfo->ptree->get_store_handle(false, pinfo->domain_id);
 		return zh_error(*phobject);
 	}
-	if (!common_util_essdn_to_uid(store_entryid.pmailbox_dn, &user_id))
+	auto err = cvt_essdn_to_ids(store_entryid.pmailbox_dn, g_org_name,
+	           mysql_adaptor_userid_to_name, &user_id, nullptr);
+	if (err == ecUnknownUser)
 		return ecNotFound;
+	else if (err != ecSuccess)
+		return err;
 	if (pinfo->user_id == user_id) {
 		*phobject = pinfo->ptree->get_store_handle(TRUE, user_id);
-		auto err = zh_error(*phobject);
+		err = zh_error(*phobject);
 		if (zh_is_error(err))
 			mlog(LV_DEBUG, "zs_openstore: get_store_handle.1 %u: %s",
 				user_id, mapi_strerror(err));
@@ -1418,7 +1427,7 @@ ec_error_t zs_openstore(GUID hsession, BINARY entryid, uint32_t *phobject)
 		return err;
 	}
 	std::string username;
-	auto err = mysql_adaptor_userid_to_name(user_id, username);
+	err = mysql_adaptor_userid_to_name(user_id, username);
 	if (err != ecSuccess) {
 		mlog(LV_DEBUG, "zs_openstore: resolving user id %d: %s",
 			user_id, mapi_strerror(err));
@@ -3114,6 +3123,11 @@ ec_error_t zs_getreceivefolder(GUID hsession,
 	return ecSuccess;
 }
 
+/**
+ * @flags:	MODRECIP_MODIFY replaces the rows matching PR_ROWID and adds
+ * 		the others. If the list is empty or a row lacks PR_ROWID, the
+ * 		whole table is replaced.
+ */
 ec_error_t zs_modifyrecipients(GUID hsession,
 	uint32_t hmessage, uint32_t flags, const TARRAY_SET *prcpt_list)
 {
@@ -3138,11 +3152,7 @@ ec_error_t zs_modifyrecipients(GUID hsession,
 		return ecNullObject;
 	if (mapi_type != zs_objtype::message)
 		return ecNotSupported;
-	if (MODRECIP_MODIFY == flags) {
-		auto err = pmessage->empty_rcpts();
-		if (err != ecSuccess)
-			return err;
-	} else if (MODRECIP_REMOVE == flags) {
+	if (MODRECIP_REMOVE == flags) {
 		for (size_t i = 0; i < prcpt_list->count; ++i) {
 			prcpt = prcpt_list->pparray[i];
 			b_found = FALSE;
@@ -3159,15 +3169,26 @@ ec_error_t zs_modifyrecipients(GUID hsession,
 		}
 		return pmessage->set_rcpts(prcpt_list);
 	}
+	bool by_rowid = prcpt_list->count > 0;
+	for (const auto &row : *prcpt_list) {
+		if (!row.has(PR_ENTRYID) && !row.has(PR_EMAIL_ADDRESS) &&
+		    !row.has(PR_SMTP_ADDRESS))
+			return ecInvalidParam;
+		if (!row.has(PR_ROWID))
+			by_rowid = false;
+	}
+	if (flags == MODRECIP_MODIFY) {
+		if (by_rowid)
+			return pmessage->set_rcpts(prcpt_list);
+		auto err = pmessage->empty_rcpts();
+		if (err != ecSuccess)
+			return err;
+	}
 	auto err = pmessage->get_rowid_begin(&last_rowid);
 	if (err != ecSuccess)
 		return err;
 
 	for (size_t i = 0; i < prcpt_list->count; ++i, ++last_rowid) {
-		if (!prcpt_list->pparray[i]->has(PR_ENTRYID) &&
-		    !prcpt_list->pparray[i]->has(PR_EMAIL_ADDRESS) &&
-		    !prcpt_list->pparray[i]->has(PR_SMTP_ADDRESS))
-			return ecInvalidParam;
 		auto prowid = prcpt_list->pparray[i]->get<uint32_t>(PR_ROWID);
 		if (NULL != prowid) {
 			if (*prowid < last_rowid)
@@ -5170,7 +5191,7 @@ ec_error_t zs_link_messages(GUID hsession, BINARY search_entryid,
 	auto handle = info->ptree->get_store_handle(b_private, account_id);
 	if (zh_is_error(handle))
 		return zh_error(handle);
-	if (info->user_id < 0)
+	if (info->user_id <= 0)
 		return ecAccessDenied;
 
 	zs_objtype mapi_type{};

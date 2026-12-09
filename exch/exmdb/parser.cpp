@@ -399,7 +399,7 @@ static bool handoff_just_one(const char *rq_dir)
 	return rq_dir != nullptr && strcmp(rq_dir, allow_dir) == 0;
 }
 
-static int rqi_connect(parser_params &param, const exreq_connect &q,
+static int rqi_connect(parser_params &param, const exreq_connect::view_t &q,
     std::string_view input_buf, std::string &output_buf)
 {
 	auto &conn = *param.conn;
@@ -431,7 +431,7 @@ static int rqi_connect(parser_params &param, const exreq_connect &q,
 	return 0;
 }
 
-static int rqi_listen(parser_params &param, const exreq_listen_notification &q,
+static int rqi_listen(parser_params &param, const exreq_listen_notification::view_t &q,
     std::string_view input_buf) try
 {
 	auto &conn = *param.conn;
@@ -515,7 +515,7 @@ static int rqi_handle_buffer(parser_params &param, std::string_view input_buf,
 		return rqi_terminate(conn, exmdb_response::misconfig_prefix);
 	if (!exmdb_parser_dispatch(request.get(), response))
 		return rqi_terminate(conn, exmdb_response::dispatch_error);
-	if (exmdb_ext_push_response(response.get(), output_buf) != pack_result::success)
+	if (exmdb_ext_push_response(*response, output_buf) != pack_result::success)
 		return rqi_terminate(conn, exmdb_response::push_error);
 	return 0;
 }
@@ -652,15 +652,6 @@ std::shared_ptr<router_connection> exmdb_parser_get_router(const char *remote_id
 	          	return r->remote_id == remote_id;
 	          });
 	return it != g_router_list.end() ? *it : nullptr;
-}
-
-void exmdb_parser_insert_router(std::shared_ptr<router_connection> &&pconnection)
-{
-	std::lock_guard rhold(g_router_lock);
-	try {
-		g_router_list.insert(std::move(pconnection));
-	} catch (const std::bad_alloc &) {
-	}
 }
 
 BOOL exmdb_parser_erase_router(const std::shared_ptr<router_connection> &pconnection)

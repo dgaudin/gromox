@@ -1303,21 +1303,23 @@ static pack_result ext_buffer_pull_property_problem(EXT_PULL *pext, PROPERTY_PRO
 {
 	TRY(pext->g_uint16(&r->index));
 	TRY(pext->g_uint32(&r->proptag));
-	return pext->g_uint32(&r->err);
+	uint32_t v = 0;
+	TRY(pext->g_uint32(&v));
+	r->err = static_cast<ec_error_t>(v);
+	return pack_result::ok;
 }
 
-pack_result EXT_PULL::g_problem_a(PROBLEM_ARRAY *r)
+pack_result EXT_PULL::g_problem_a(PROBLEM_ARRAY *r) try
 {
-	TRY(g_uint16(&r->count));
-	CLAMP16(r->count);
-	r->pproblem = anew<PROPERTY_PROBLEM>(r->count);
-	if (r->pproblem == nullptr) {
-		r->count = 0;
-		return pack_result::alloc;
-	}
-	for (size_t i = 0; i < r->count; ++i)
-		TRY(ext_buffer_pull_property_problem(this, &r->pproblem[i]));
+	uint16_t count = 0;
+	TRY(g_uint16(&count));
+	CLAMP16(count);
+	r->resize(count);
+	for (uint16_t i = 0; i < count; ++i)
+		TRY(ext_buffer_pull_property_problem(this, &(*r)[i]));
 	return pack_result::ok;
+} catch (const std::bad_alloc &) {
+	return pack_result::alloc;
 }
 
 /* Works for GIDs and XIDs */

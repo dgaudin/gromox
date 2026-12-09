@@ -181,6 +181,7 @@ class locator {
 	public:
 	locator(size_t maxconn, exmdb_client_remote *client) : m_maxconn(maxconn), m_client(client) {}
 	srv_conn_ref get_connection(const char *dir);
+	void expire_dir(const char *dir, const srv_ident &, srv_entry *);
 	void stop_async_listeners();
 	size_t bump_active_count() { return ++m_active; }
 	size_t drop_active_count();
@@ -204,6 +205,8 @@ class locator {
 	static constexpr std::chrono::seconds dts_refresh_time{60};
 	/* time after which a dir_to_srv entry may be removed entirely */
 	static constexpr std::chrono::seconds dts_purge_time{120};
+	/* time after a failed exchange until the next homeserver lookup */
+	static constexpr std::chrono::seconds dts_retry_time{5};
 };
 
 }
@@ -247,19 +250,19 @@ static wrapfd make_exmdb_connection(const srv_ident &ident, const char *dir,
 
 	BINARY bin;
 	if (b_listen) {
-		exreq_listen_notification rql;
+		exreq_listen_notification::view_t rql;
 		rql.call_id   = exmdb_callid::listen_notification;
 		rql.dir       = deconst(dir);
 		rql.remote_id = deconst(bp_client->m_client_id.c_str());
-		if (exmdb_ext_push_request(&rql, &bin) != pack_result::ok)
+		if (exmdb_ext_push_request(rql, &bin) != pack_result::ok)
 			return -1;
 	} else {
-		exreq_connect rqc;
+		exreq_connect::view_t rqc;
 		rqc.call_id   = exmdb_callid::connect;
 		rqc.dir       = deconst(dir);
 		rqc.remote_id = deconst(bp_client->m_client_id.c_str());
 		rqc.b_private = ident.type == srv_type::xprivate ? TRUE : false;
-		if (exmdb_ext_push_request(&rqc, &bin) != pack_result::ok)
+		if (exmdb_ext_push_request(rqc, &bin) != pack_result::ok)
 			return -1;
 	}
 	if (!exmdb_client_write_socket(fd.get(), bin, SOCKET_TIMEOUT * 1000)) {
@@ -691,6 +694,29 @@ srv_ident locator::try_emplace_dir(const char *dir, bool sharable)
 	return srv;
 }
 
+/**
+ * Let the cached homeserver @ident of @dir expire soon and close the idle
+ * connections of @srv.
+ */
+void locator::expire_dir(const char *dir, const srv_ident &ident,
+    srv_entry *srv)
+{
+	{
+		std::lock_guard hold(dts_lock);
+		auto iter = dir_to_srv.find(dir);
+		/* Another thread may have already put in newer info */
+		if (iter != dir_to_srv.end() && iter->second.first == ident) {
+			auto t = tp_now() - dts_refresh_time + dts_retry_time;
+			iter->second.second = std::min(iter->second.second, t);
+		}
+	}
+	if (srv == nullptr)
+		return;
+	std::list<srv_conn> graveyard;
+	std::lock_guard hold(srv->conn_lock);
+	graveyard.splice(graveyard.end(), srv->conn_list);
+}
+
 std::shared_ptr<srv_entry> locator::try_emplace_server(const srv_ident &ident)
 {
 	std::lock_guard hold(nts_lock);
@@ -797,11 +823,11 @@ srv_conn_ref locator::get_connection(const char *dir) try
 	}
 	auto cl_slot = HX::make_scope_exit([this]() { drop_active_count(); });
 	cref = srv_conn_ref{make_exmdb_connection(ident, dir, false, m_client), srv, this};
-	if (cref->m_fd.get() == -2) {
-		return {};
-	} else if (cref->m_fd.get() < 0) {
+	if (cref->m_fd.get() == -1)
 		mlog(LV_ERR, "exmdb_client: protocol error connecting to [%s]:%hu/%s",
 		        ident.host.c_str(), ident.port, dir);
+	if (cref->m_fd.get() < 0) {
+		expire_dir(dir, ident, srv.get());
 		return {};
 	}
 	cl_slot.release();
@@ -924,15 +950,24 @@ bool exmdb_client_can_use_lpc(const char *prefix, const char *ourhost,
 	return false;
 }
 
-BOOL exmdb_client_do_rpc(const exreq *rq, exresp *rsp)
+bool exmdb_client_do_rpc(const exreq &req, exresp *rsp)
 {
 	BINARY bin;
 
-	if (exmdb_ext_push_request(rq, &bin) != pack_result::ok)
+	if (exmdb_ext_push_request(req, &bin) != pack_result::ok)
 		return false;
-	auto cref = exmdb_client->locator()->get_connection(rq->dir);
-	if (cref == nullptr || !exmdb_client_write_socket(cref->m_fd.get(),
-	    bin, SOCKET_TIMEOUT * 1000)) {
+	auto loc = exmdb_client->locator();
+	auto cref = loc->get_connection(req.dir);
+	if (cref == nullptr) {
+		free(bin.pb);
+		return false;
+	}
+	auto cl_0 = HX::make_scope_exit([&]() {
+		auto srv = cref.m_pool.lock();
+		loc->expire_dir(req.dir, cref->m_ident, srv.get());
+	});
+	if (!exmdb_client_write_socket(cref->m_fd.get(), bin,
+	    SOCKET_TIMEOUT * 1000)) {
 		free(bin.pb);
 		return false;
 	}
@@ -944,6 +979,7 @@ BOOL exmdb_client_do_rpc(const exreq *rq, exresp *rsp)
 		return false;
 	if (rsp_bin.empty())
 		return false;
+	cl_0.release();
 	if (rsp_bin.size() == 1) {
 		/* Connection is still good in principle. */
 		cref.putback();
@@ -958,11 +994,11 @@ BOOL exmdb_client_do_rpc(const exreq *rq, exresp *rsp)
 		return false;
 	}
 	cref.putback();
-	rsp->call_id = rq->call_id;
+	rsp->call_id = req.call_id;
 	std::string_view rsp_sv(rsp_bin);
 	rsp_sv.remove_prefix(5);
 	auto ret = exmdb_ext_pull_response(rsp_sv, rsp);
-	return ret == pack_result::ok ? TRUE : false;
+	return ret == pack_result::ok;
 }
 
 } /* namespace gromox */

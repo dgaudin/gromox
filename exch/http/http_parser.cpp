@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <arpa/inet.h>
 #include <fmt/format.h>
 #ifdef HAVE_GSSAPI
 #	include <gssapi/gssapi.h>
@@ -183,11 +184,60 @@ class VCONN_REF {
 }
 
 std::string g_http_remote_host_hdr;
+static std::mutex g_remote_host_trusted_lock;
+static std::vector<struct in6_addr> g_remote_host_trusted;
 unsigned int g_http_debug;
 size_t g_rqbody_flush_size, g_rqbody_max_size;
 bool g_enforce_auth;
 time_duration g_http_basic_auth_validity;
 static thread_local http_context *g_context_key;
+
+/* Parse an IP address and spit it out as in6_addr. */
+static bool http_parse_addr(const char *s, struct in6_addr &a)
+{
+	if (inet_pton(AF_INET6, s, &a) == 1)
+		return true;
+	struct in_addr a4;
+	if (inet_pton(AF_INET, s, &a4) != 1)
+		return false;
+	a = {};
+	a.s6_addr[10] = a.s6_addr[11] = 0xFF;
+	memcpy(&a.s6_addr[12], &a4, sizeof(a4));
+	return true;
+}
+
+/* Replace the list of http_remote_host_trusted. On error, the old list stays. */
+bool http_parser_set_remote_host_trusted(const char *list) try
+{
+	std::vector<struct in6_addr> v;
+	for (auto &&s : gx_split_ws(list)) {
+		struct in6_addr a;
+		if (!http_parse_addr(s.c_str(), a)) {
+			mlog(LV_ERR, "http_remote_host_trusted: \"%s\" is not an IP address", s.c_str());
+			return false;
+		}
+		v.emplace_back(a);
+	}
+	std::lock_guard hold(g_remote_host_trusted_lock);
+	g_remote_host_trusted = std::move(v);
+	return true;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __func__);
+	return false;
+}
+
+static bool http_remote_host_trusted(const char *peer)
+{
+	struct in6_addr a;
+	if (!http_parse_addr(peer, a))
+		return false;
+	std::lock_guard hold(g_remote_host_trusted_lock);
+	for (const auto &t : g_remote_host_trusted)
+		if (memcmp(&t, &a, sizeof(t)) == 0)
+			return true;
+	return false;
+}
+
 static std::optional<http_parser> g_parser;
 static listener_ctx http_listen_ctx;
 
@@ -814,10 +864,33 @@ tproc_status http_parser::rdhead_mt(http_context *pcontext, char *line,
 	} else if (g_http_remote_host_hdr.size() > 0 &&
 	    strcasecmp(field_name, g_http_remote_host_hdr.c_str()) == 0) {
 		auto &cn = pcontext->connection;
-		gx_strlcpy(cn.proxy_addr, cn.client_addr, std::size(cn.proxy_addr));
-		cn.proxy_port = cn.client_port;
-		snprintf(cn.client_addr, std::size(cn.client_addr), "%.*s", static_cast<int>(tmp_len), ptoken);
-		cn.client_port = 0;
+		/*
+		 * proxy_port is 0 until the header is accepted for the first
+		 * time on this connection. Then proxy_addr keeps the socket
+		 * peer for the subsequent requests (proxies reuse connections
+		 * for different clients). gromox-http examines the peer on
+		 * each request, because SIGHUP can change the list.
+		 */
+		const char *peer = cn.proxy_port != 0 ? cn.proxy_addr : cn.client_addr;
+		if (http_remote_host_trusted(peer)) {
+			if (cn.proxy_port == 0) {
+				gx_strlcpy(cn.proxy_addr, cn.client_addr, std::size(cn.proxy_addr));
+				cn.proxy_port = cn.client_port;
+			}
+			snprintf(cn.client_addr, std::size(cn.client_addr), "%.*s", static_cast<int>(tmp_len), ptoken);
+			cn.client_port = 0;
+		} else {
+			if (cn.proxy_port != 0) {
+				/* The list does not have the peer: use the peer again */
+				gx_strlcpy(cn.client_addr, cn.proxy_addr, std::size(cn.client_addr));
+				cn.client_port = cn.proxy_port;
+				*cn.proxy_addr = '\0';
+				cn.proxy_port = 0;
+			}
+			if (g_http_debug)
+				pcontext->log(LV_DEBUG, "%s ignored: peer is not in http_remote_host_trusted",
+					g_http_remote_host_hdr.c_str());
+		}
 	} else {
 		if (strcasecmp(field_name, "Connection") == 0 &&
 		    strncasecmp(ptoken, "keep-alive", tmp_len) == 0)
@@ -1457,18 +1530,43 @@ static tproc_status htp_delegate_fcgi(http_context *pcontext)
 	return tproc_status::loop;
 }
 
+/**
+ * Drop the body bytes in stream_in of a request that is answered without a
+ * handler. Return whether the body is complete.
+ */
+static bool htp_drop_body(http_context &ctx)
+{
+	auto &rq = ctx.request;
+	auto avail = ctx.stream_in.get_total_length();
+	auto left = rq.content_len - rq.posted_size;
+	if (avail < left) {
+		rq.posted_size += avail;
+		ctx.stream_in.clear();
+		return false;
+	}
+	ctx.stream_in.fwd_read_ptr(left);
+	rq.posted_size = rq.content_len;
+	rq.b_end = true;
+	return true;
+}
+
 static tproc_status htp_delegate_cache(http_context *pcontext)
 {
 	pcontext->bytes_rw = 0;
 	pcontext->total_length = 0;
 
-	auto ret = http_write_request(pcontext);
-	if (ret != http_status::ok)
-		return http_done(pcontext, ret);
-	if (!pcontext->request.b_end)
-		return tproc_status::loop;
-	if (!mod_cache_discard_content(pcontext))
-		return http_done(pcontext, http_status::bad_gateway);
+	if (pcontext->request.b_discard && !pcontext->request.b_chunked) {
+		if (!htp_drop_body(*pcontext))
+			return tproc_status::loop;
+	} else {
+		auto ret = http_write_request(pcontext);
+		if (ret != http_status::ok)
+			return http_done(pcontext, ret);
+		if (!pcontext->request.b_end)
+			return tproc_status::loop;
+		if (!mod_cache_discard_content(pcontext))
+			return http_done(pcontext, http_status::bad_gateway);
+	}
 	pcontext->sched_stat = hsched_stat::wrrep;
 	if (http_parser_reconstruct_stream(pcontext->stream_in) < 0) {
 		mlog(LV_ERR, "E-1182: ENOMEM");
@@ -1482,7 +1580,7 @@ static tproc_status http_done_soft(http_context &ctx, enum http_status status) t
 	auto rsp = http_make_err_response(ctx, status);
 	ctx.stream_out.clear();
 	ctx.stream_out.write(rsp.c_str(), rsp.size());
-	/* Force-feed to mod_cache, which will discard rqbody */
+	ctx.request.b_discard = true;
 	return htp_delegate_cache(&ctx);
 } catch (const std::bad_alloc &) {
 	ctx.b_close = TRUE;
@@ -2034,19 +2132,23 @@ tproc_status http_parser::rdbody_nochan2(http_context *pcontext)
 	} else if (actual_read > 0) {
 		pcontext->connection.last_timestamp = current_time;
 		pcontext->stream_in.fwd_write_ptr(actual_read);
-		auto ret = http_write_request(pcontext);
-		if (ret != http_status::ok)
-			return http_done(pcontext, ret);
-		if (!pcontext->request.b_end)
-			return tproc_status::cont;
+		if (pcontext->request.b_discard && !pcontext->request.b_chunked) {
+			if (!htp_drop_body(*pcontext))
+				return tproc_status::cont;
+		} else {
+			auto ret = http_write_request(pcontext);
+			if (ret != http_status::ok)
+				return http_done(pcontext, ret);
+			if (!pcontext->request.b_end)
+				return tproc_status::cont;
+		}
 		if (hpm_processor_is_in_charge(pcontext)) {
 			if (!hpm_processor_proc(pcontext))
 				return http_done(pcontext, http_status::bad_request);
 		} else if (mod_fastcgi_is_in_charge(pcontext)) {
 			if (!mod_fastcgi_relay_content(pcontext))
 				return http_done(pcontext, http_status::bad_gateway);
-		} else if (mod_cache_is_in_charge(pcontext) ||
-		    pcontext->auth_status >= http_status::bad_request /*unwinder_in_charge*/) {
+		} else if (mod_cache_is_in_charge(pcontext)) {
 			if (!mod_cache_discard_content(pcontext))
 				return http_done(pcontext, http_status::bad_gateway);
 		}
@@ -2066,7 +2168,7 @@ tproc_status http_parser::rdbody_nochan2(http_context *pcontext)
 			return tproc_status::cont;
 		} else if (mod_cache_is_in_charge(pcontext)) {
 			return tproc_status::cont;
-		} else if (pcontext->auth_status >= http_status::bad_request /*unwinder_in_charge*/) {
+		} else if (pcontext->request.b_discard) {
 			return tproc_status::cont;
 		}
 		/* rpc_is_in_charge */

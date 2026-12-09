@@ -28,28 +28,28 @@
 using namespace std::string_literals;
 using namespace gromox;
 
-static bool propname_to_packed(const PROPERTY_NAME &n, char *dst, size_t z)
+static bool propname_to_packed(const PROPERTY_NAME &n, std::string &dst)
 {
 	char guid[GUIDSTR_SIZE];
 	n.guid.to_str(guid, std::size(guid));
 	if (n.kind == MNID_ID)
-		snprintf(dst, z, "%s:lid:%u", guid, n.lid);
+		dst = guid + ":lid:"s + std::to_string(n.lid);
 	else if (n.kind == MNID_STRING)
-		snprintf(dst, z, "%s:name:%s", guid, n.pname);
+		dst = guid + ":name:"s + n.pname;
 	else
 		return false;
-	HX_strlower(dst);
+	HX_strlower(dst.data());
 	return true;
 }
 
 static BOOL logon_object_cache_propname(logon_object *plogon,
     propid_t propid, const PROPERTY_NAME *ppropname) try
 {
-	char s[NP_STRBUF_SIZE];
-	if (!propname_to_packed(*ppropname, s, std::size(s)))
+	std::string s;
+	if (!propname_to_packed(*ppropname, s))
 		return false;
 	plogon->propid_hash.emplace(propid, *ppropname);
-	plogon->propname_hash.emplace(s, propid);
+	plogon->propname_hash.emplace(std::move(s), propid);
 	return TRUE;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __func__);
@@ -177,8 +177,8 @@ ec_error_t logon_object::get_named_propid(BOOL b_create,
 		*ppropid = ppropname->kind == MNID_ID ? ppropname->lid : 0;
 		return ecSuccess;
 	}
-	char ps[NP_STRBUF_SIZE];
-	if (!propname_to_packed(*ppropname, ps, std::size(ps))) {
+	std::string ps;
+	if (!propname_to_packed(*ppropname, ps)) {
 		*ppropid = 0;
 		return ecSuccess;
 	}
@@ -222,8 +222,8 @@ ec_error_t logon_object::get_named_propids(BOOL b_create,
 			pindex_map[i] = i;
 			continue;
 		}
-		char ps[NP_STRBUF_SIZE];
-		if (!propname_to_packed(ppropnames->ppropname[i], ps, std::size(ps))) {
+		std::string ps;
+		if (!propname_to_packed(ppropnames->ppropname[i], ps)) {
 			propids[i] = 0;
 			pindex_map[i] = i;
 			continue;
@@ -628,10 +628,7 @@ ec_error_t logon_object::set_props(const TPROPVAL_ARRAY *ppropvals,
 	auto pinfo = emsmdb_interface_get_emsmdb_info();
 	if (pinfo == nullptr)
 		return ecError;
-	pproblems->count = 0;
-	pproblems->pproblem = cu_alloc<PROPERTY_PROBLEM>(ppropvals->count);
-	if (pproblems->pproblem == nullptr)
-		return ecServerOOM;
+	pproblems->clear();
 	TPROPVAL_ARRAY tmp_propvals = {0, cu_alloc<TAGGED_PROPVAL>(ppropvals->count)};
 	if (tmp_propvals.ppropval == nullptr)
 		return ecServerOOM;
@@ -654,7 +651,7 @@ ec_error_t logon_object::set_props(const TPROPVAL_ARRAY *ppropvals,
 	if (!exmdb_client->set_store_properties(plogon->dir,
 	    pinfo->cpid, &tmp_propvals, &tmp_problems))
 		return ecRpcFailed;
-	if (tmp_problems.count == 0)
+	if (tmp_problems.empty())
 		return ecSuccess;
 	tmp_problems.transform(poriginal_indices);
 	*pproblems += std::move(tmp_problems);
@@ -665,12 +662,9 @@ ec_error_t logon_object::set_props(const TPROPVAL_ARRAY *ppropvals,
 }
 
 ec_error_t logon_object::remove_props(proptag_cspan pproptags,
-    PROBLEM_ARRAY *pproblems)
+    PROBLEM_ARRAY *pproblems) try
 {
-	pproblems->count = 0;
-	pproblems->pproblem = cu_alloc<PROPERTY_PROBLEM>(pproptags.size());
-	if (pproblems->pproblem == nullptr)
-		return ecServerOOM;
+	pproblems->clear();
 	PROPTAG_ARRAY tmp_proptags = {0, cu_alloc<proptag_t>(pproptags.size())};
 	if (tmp_proptags.pproptag == nullptr)
 		return ecServerOOM;
@@ -686,6 +680,9 @@ ec_error_t logon_object::remove_props(proptag_cspan pproptags,
 		return ecSuccess;
 	return exmdb_client->remove_store_properties(plogon->dir, tmp_proptags) ?
 	       ecSuccess : ecRpcFailed;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __PRETTY_FUNCTION__);
+	return ecServerOOM;
 }
 
 /**

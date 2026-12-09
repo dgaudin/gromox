@@ -113,6 +113,7 @@ class EWSError : public DispatchError {
 	ERR(MailRecipientNotFound) ///< Username could not be resolved internally
 	ERR(MissingRecipients) ///< Failed to send item because no recipients were specified
 	ERR(MoveCopyFailed) ///< Exmdb `movecopy_message` operation failed
+	ERR(MoveDistinguishedFolder) ///< Attempt to move a distinguished folder
 	ERR(NameResolutionNoResults) ///< Name resolution failed / no results
 	ERR(NoFreeBusyAccess) ///< Caller has no free/busy rights on the mailbox
 	ERR(NotEnoughMemory) ///< Out of memory
@@ -710,6 +711,7 @@ E(3628, "changing folder permissions requires owner rights");
 E(3629, "invalid FractionalPageView: Denominator must be positive and Numerator non-negative");
 E(3630, "NumberOfOccurrences must be positive");
 E(3631, "recurrence end date is earlier than its start date");
+E(3632, "cannot move distinguished folder");
 
 #undef E
 }

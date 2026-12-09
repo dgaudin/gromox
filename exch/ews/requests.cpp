@@ -1922,7 +1922,7 @@ void process(mDeleteFolderRequest &&request, XMLElement *response, const EWSCont
 	mDeleteFolderResponse data;
 	data.ResponseMessages.reserve(request.FolderIds.size());
 
-	for (const tFolderId &folderId : request.FolderIds) try {
+	for (const sFolderId &folderId : request.FolderIds) try {
 		sFolderSpec folder = ctx.resolveFolder(folderId);
 		if (folder.isDistinguished())
 			throw EWSError::DeleteDistinguishedFolder(E3156);
@@ -4046,10 +4046,12 @@ void process(const mBaseMoveCopyFolder &request, XMLElement *response, const EWS
 
 	sShape shape = sShape(tFolderResponseShape());
 
-	for (const tFolderId &folderId : request.FolderIds) try {
+	for (const sFolderId &folderId : request.FolderIds) try {
 		if (!dstAccess)
 			throw EWSError::AccessDenied(E3167);
 		sFolderSpec folder = ctx.resolveFolder(folderId);
+		if (!request.copy && folder.isDistinguished())
+			throw EWSError::MoveDistinguishedFolder(E3632);
 		if (folder.location != dstFolder.location)
 			/* Attempt to move to a different store */
 			throw EWSError::CrossMailboxMoveCopy(E3168);

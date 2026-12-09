@@ -646,6 +646,19 @@ parameters bridge::translate(const parameters &p, bool authorize) const
 		(get(p, "grant_type") == "refresh_token" || get(p, "redirect_uri") == broker_redirect);
 	const bool mobile_without_scope = !outlook && authorize && !profile.require_pkce && !p.count("scope");
 	const bool compatibility = native_authorize || native_token;
+	if (m_diagnostic) {
+		/* Parameter names only, never values (codes, nonce, state, hints). */
+		std::string names;
+		for (const auto &[key, val] : p) {
+			if (names.size() > 512)
+				break;
+			if (!names.empty())
+				names += ',';
+			names += key.size() <= 64 && std::all_of(key.begin(), key.end(),
+			         [](unsigned char c) { return c > 32 && c < 127; }) ? key : "(unprintable)";
+		}
+		mlog(LV_INFO, "oidc_bridge: %s parameter names: %s", authorize ? "authorize" : "token", names.c_str());
+	}
 
 	for (const auto &[key, val] : p) {
 		if (key == "tbidv2" && m_unbound && native_token) {

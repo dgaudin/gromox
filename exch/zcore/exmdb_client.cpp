@@ -26,8 +26,9 @@ int exmdb_client_run_front(const char *dir)
 }
 
 bool exmdb_client_get_named_propid(const char *dir, bool b_create,
-    const PROPERTY_NAME *ppropname, propid_t *ppropid)
+    const property_name &name, propid_t *ppropid)
 {
+	auto ppropname = &name;
 	PROPID_ARRAY tmp_propids;
 	const PROPNAME_ARRAY tmp_propnames = {1, deconst(ppropname)};
 	if (!exmdb_client->get_named_propids(dir,
@@ -116,7 +117,7 @@ BOOL exmdb_client_check_message_owner(const char *dir,
 	EXT_PULL ext_pull;
 	EMSAB_ENTRYID ab_entryid;
 	
-	if (!exmdb_client_get_message_property(dir, nullptr, CP_ACP, message_id,
+	if (!exmdb_client_get_message_property(dir, nullptr, CP_UTF8, message_id,
 	    PR_CREATOR_ENTRYID, reinterpret_cast<void **>(&pbin)))
 		return FALSE;
 	if (NULL == pbin) {

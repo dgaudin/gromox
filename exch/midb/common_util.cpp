@@ -237,16 +237,16 @@ BOOL cu_create_folder(const char *dir, int user_id,
 	return *pfolder_id != 0 ? TRUE : false;
 }
 
-BOOL cu_get_propids(const PROPNAME_ARRAY *ppropnames, PROPID_ARRAY *ppropids)
+bool cu_get_propids(const PROPNAME_ARRAY &names, PROPID_ARRAY *ppropids)
 {
 	return exmdb_client->get_named_propids(cu_get_maildir(), false,
-		ppropnames, ppropids);
+	       &names, ppropids);
 }
 
-BOOL cu_get_propids_create(const PROPNAME_ARRAY *names, PROPID_ARRAY *ids)
+bool cu_get_propids_create(const PROPNAME_ARRAY &names, PROPID_ARRAY *ids)
 {
 	return exmdb_client->get_named_propids(cu_get_maildir(),
-	       TRUE, names, ids);
+	       TRUE, &names, ids);
 }
 
 BOOL cu_get_propname(propid_t propid, PROPERTY_NAME **pppropname) try
@@ -254,7 +254,7 @@ BOOL cu_get_propname(propid_t propid, PROPERTY_NAME **pppropname) try
 	PROPNAME_ARRAY propnames;
 	
 	if (!exmdb_client->get_named_propnames(cu_get_maildir(),
-	    {propid}, &propnames) || propnames.size() != 1)
+	    {&propid, 1}, &propnames) || propnames.size() != 1)
 		return FALSE;	
 	*pppropname = propnames.ppropname;
 	return TRUE;

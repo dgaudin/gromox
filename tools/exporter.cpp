@@ -70,17 +70,17 @@ static constexpr HXoption g_options_table[] = {
 	HXOPT_TABLEEND,
 };
 
-static BOOL cu_get_propids(const PROPNAME_ARRAY *names, PROPID_ARRAY *ids)
+static bool cu_get_propids(const PROPNAME_ARRAY &names, PROPID_ARRAY *ids)
 {
 	return exmdb_client_remote::get_named_propids(g_storedir,
-	       false, names, ids);
+	       false, &names, ids);
 }
 
 static BOOL cu_get_propname(propid_t propid, PROPERTY_NAME **name) try
 {
 	PROPNAME_ARRAY names = {};
 	if (!exmdb_client_remote::get_named_propnames(g_storedir,
-	    {propid}, &names) || names.size() != 1)
+	    {&propid, 1}, &names) || names.size() != 1)
 		return false;
 	*name = &names.ppropname[0];
 	return TRUE;

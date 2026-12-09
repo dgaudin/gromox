@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <sqlite3.h>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -124,10 +125,8 @@ BOOL common_util_set_mid_string(sqlite3 *psqlite,
 	uint64_t message_id, const char *pmid_string);
 extern bool cu_msg_test_owner(const db_conn &, uint64_t msg_id, const char *username, BOOL *status);
 extern bool cu_copy_message(const db_conn &, uint64_t msg_id, uint64_t folder_id, uint64_t *dst_mid, BOOL *result, uint32_t *msg_size);
-BOOL common_util_get_named_propids(sqlite3 *psqlite,
-	BOOL b_create, const PROPNAME_ARRAY *ppropnames,
-	PROPID_ARRAY *ppropids);
-extern BOOL common_util_get_named_propnames(sqlite3 *, const PROPID_ARRAY &, PROPNAME_ARRAY *);
+extern bool common_util_get_named_propids(sqlite3 *, bool b_create, const PROPNAME_ARRAY &names, PROPID_ARRAY *idsout);
+extern BOOL common_util_get_named_propnames(sqlite3 *, std::span<const gromox::propid_t>, PROPNAME_ARRAY *);
 extern BOOL cu_is_folder_present(sqlite3 *, uint64_t folder_id, BOOL *exist);
 extern eid_t cu_resolve_folder(sqlite3 *, eid_t folder_id);
 BOOL common_util_increase_deleted_count(sqlite3 *psqlite,

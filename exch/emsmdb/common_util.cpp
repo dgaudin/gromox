@@ -1336,7 +1336,7 @@ void common_util_notify_receipt(logon_object &logon, unsigned int type,
 	auto bounce_type = type == NOTIFY_RECEIPT_READ ?
 	                   "notify_read" : "notify_non_read";
 
-	const PROPERTY_NAME acpt_lang[] = {{MNID_STRING, PS_INTERNET_HEADERS, 0, deconst("Accept-Language")}};
+	const property_name acpt_lang = {MNID_STRING, PS_INTERNET_HEADERS, 0, deconst("Accept-Language")};
 	propid_t lang_tgid = 0;
 	if (logon.get_named_propid(false, acpt_lang, &lang_tgid) != ecSuccess)
 		/* do without */;
@@ -1362,12 +1362,11 @@ static const char* common_util_get_dir()
 	return g_dir_key;
 }
 
-static BOOL common_util_get_propids(
-	const PROPNAME_ARRAY *ppropnames,
+static bool common_util_get_propids(const PROPNAME_ARRAY &names,
 	PROPID_ARRAY *ppropids)
 {
 	return exmdb_client->get_named_propids(common_util_get_dir(), false,
-	       ppropnames, ppropids);
+	       &names, ppropids);
 }
 
 static BOOL common_util_get_propname(propid_t propid, PROPERTY_NAME **pppropname) try
@@ -1375,7 +1374,7 @@ static BOOL common_util_get_propname(propid_t propid, PROPERTY_NAME **pppropname
 	PROPNAME_ARRAY propnames;
 	
 	if (!exmdb_client->get_named_propnames(common_util_get_dir(),
-	    {propid}, &propnames) || propnames.size() != 1)
+	    {&propid, 1}, &propnames) || propnames.size() != 1)
 		return FALSE;
 	*pppropname = propnames.ppropname;
 	return TRUE;

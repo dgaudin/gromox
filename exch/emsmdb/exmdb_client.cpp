@@ -61,8 +61,9 @@ int exmdb_client_shm::run()
 }
 
 BOOL exmdb_client_shm::get_named_propid(const char *dir, BOOL b_create,
-    const PROPERTY_NAME *ppropname, uint16_t *ppropid)
+    const property_name &name, uint16_t *ppropid)
 {
+	auto ppropname = &name;
 	PROPID_ARRAY tmp_propids;
 	const PROPNAME_ARRAY tmp_propnames = {1, deconst(ppropname)};
 	if (!exmdb_client->get_named_propids(dir, b_create,
@@ -77,7 +78,7 @@ BOOL exmdb_client_shm::get_named_propname(const char *dir, propid_t propid,
 {
 	PROPNAME_ARRAY tmp_propnames;
 	
-	if (!exmdb_client->get_named_propnames(dir, {propid}, &tmp_propnames) ||
+	if (!exmdb_client->get_named_propnames(dir, {&propid, 1}, &tmp_propnames) ||
 	    tmp_propnames.size() != 1)
 		return FALSE;	
 	*ppropname = *tmp_propnames.ppropname;

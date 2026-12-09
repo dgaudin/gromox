@@ -78,13 +78,13 @@ BOOL exmdb_server::get_named_propids(const char *dir,
 	if (!transact)
 		return false;
 	if (!common_util_get_named_propids(pdb->psqlite,
-	    b_create, ppropnames, ppropids))
+	    b_create, *ppropnames, ppropids))
 		return FALSE;
 	return transact.commit() == SQLITE_OK ? TRUE : false;
 }
 
 BOOL exmdb_server::get_named_propnames(const char *dir,
-    const PROPID_ARRAY &ppropids, PROPNAME_ARRAY *ppropnames)
+    std::span<const propid_t> ppropids, PROPNAME_ARRAY *ppropnames)
 {
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
@@ -492,7 +492,7 @@ BOOL exmdb_server::check_contact_address(const char *dir,
 	propname_buff[1].lid = PidLidEmail2EmailAddress;
 	propname_buff[2].lid = PidLidEmail3EmailAddress;
 	if (!common_util_get_named_propids(pdb->psqlite,
-	    false, &propnames, &propids) || propids.size() != 3)
+	    false, propnames, &propids) || propids.size() != 3)
 		return FALSE;	
 	const proptag_t proptags[] = {
 		PROP_TAG(PT_UNICODE, propids[0]),

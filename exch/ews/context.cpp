@@ -4691,10 +4691,15 @@ void EWSContext::applyRecurrence(const std::string &dir, uint64_t mid,
 		apr.recur_pat.occurrencecount = 0xA;
 		auto ed = std::get<tEndDateRecurrenceRange>(rr).EndDate;
 		auto enddate = clock::to_time_t(ed);
+		if (enddate < startdate)
+			throw EWSError::CalendarEndDateIsEarlierThanStartDate(E3631);
 		apr.recur_pat.enddate = rop_util_unix_to_rtime(enddate);
 	} else if (std::holds_alternative<tNumberedRecurrenceRange>(rr)) {
 		apr.recur_pat.endtype = IDC_RCEV_PAT_ERB_AFTERNOCCUR;
-		apr.recur_pat.occurrencecount = std::get<tNumberedRecurrenceRange>(rr).NumberOfOccurrences;
+		auto count = std::get<tNumberedRecurrenceRange>(rr).NumberOfOccurrences;
+		if (count < 1)
+			throw EWSError::CalendarInvalidRecurrence(E3630);
+		apr.recur_pat.occurrencecount = count;
 		calc_enddate(apr.recur_pat, &startdate_tm);
 	} else {
 		throw EWSError::CalendarInvalidRecurrence(E3281);
@@ -7352,10 +7357,15 @@ void EWSContext::toContent(const std::string &dir, tCalendarItem &item,
 			apr.recur_pat.occurrencecount = 0xA; // TODO count occurrences, but this field doesn't really matter
 			auto ed = std::get<tEndDateRecurrenceRange>(rr).EndDate;
 			auto enddate = clock::to_time_t(ed);
+			if (enddate < startdate)
+				throw EWSError::CalendarEndDateIsEarlierThanStartDate(E3631);
 			apr.recur_pat.enddate = rop_util_unix_to_rtime(enddate);
 		} else if (std::holds_alternative<tNumberedRecurrenceRange>(rr)) {
 			apr.recur_pat.endtype = IDC_RCEV_PAT_ERB_AFTERNOCCUR;
-			apr.recur_pat.occurrencecount = std::get<tNumberedRecurrenceRange>(rr).NumberOfOccurrences;
+			auto count = std::get<tNumberedRecurrenceRange>(rr).NumberOfOccurrences;
+			if (count < 1)
+				throw EWSError::CalendarInvalidRecurrence(E3630);
+			apr.recur_pat.occurrencecount = count;
 			calc_enddate(apr.recur_pat, &startdate_tm);
 		} else {
 			throw EWSError::CalendarInvalidRecurrence(E3372);

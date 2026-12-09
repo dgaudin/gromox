@@ -61,6 +61,25 @@ const std::string &get(const parameters &p, const char *k)
 	return i == p.end() ? empty : i->second;
 }
 
+/*
+ * Office with an on-premises AD FS authority (WWW-Authenticate issuer_kind="ADFS")
+ * asks the Windows broker for "<resource>//openid": the resource is selected
+ * through a qualified openid scope instead of the resource parameter.
+ * Returns the resource part, or an empty string.
+ */
+std::string qualified_openid_base(const std::string &scope)
+{
+	static const std::string suffix = "/openid";
+	if (scope.size() <= suffix.size() + 1 || !scope.ends_with(suffix))
+		return {};
+	auto base = scope.substr(0, scope.size() - suffix.size());
+	if (base.back() == '/')
+		base.pop_back();
+	if (base.empty() || base.back() == '/' || base.find("://") == std::string::npos)
+		return {};
+	return base;
+}
+
 std::string trim_slashes(std::string s)
 {
 	while (!s.empty() && s.back() == '/')
@@ -566,6 +585,15 @@ std::string bridge::scopes(const parameters &params, bool require_resource) cons
 			continue;
 		}
 		bool matched = false;
+		if (get(params, "client_id") == outlook_client) {
+			const auto base = qualified_openid_base(scope);
+			if (!base.empty() && (resource_allowed(base) || resource_allowed(base + "/"))) {
+				found.insert(base);
+				if (!ct_contains(translated, std::string("openid")))
+					translated.push_back("openid");
+				continue;
+			}
+		}
 		for (const auto &permission : profile.permissions) {
 			if (!resource.empty() && scope == permission) {
 				found.insert(trim_slashes(resource));
@@ -696,7 +724,14 @@ parameters bridge::translate(const parameters &p, bool authorize) const
 			 * scopes() has already validated that exactly one allowed resource
 			 * was selected and added the backing scopes.
 			 */
-			const bool classic = resource_allowed(get(p, "resource")) && !get(p, "nonce").empty();
+			bool qualified_openid = false;
+			for (const auto &scope : gx_split_ws(get(p, "scope"))) {
+				const auto base = qualified_openid_base(scope);
+				if (!base.empty() && (resource_allowed(base) || resource_allowed(base + "/")))
+					qualified_openid = true;
+			}
+			const bool classic = (resource_allowed(get(p, "resource")) || qualified_openid) &&
+				!get(p, "nonce").empty();
 			const bool msal_xplat = !p.count("resource") && p.count("wam_compat") &&
 				translated_scope.find(join(profile.scopes)) != std::string::npos;
 			if (get(p, "redirect_uri") != broker_redirect || !(classic || msal_xplat))

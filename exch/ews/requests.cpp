@@ -4037,7 +4037,6 @@ void process(const mBaseMoveCopyFolder &request, XMLElement *response, const EWS
 	std::string dir = ctx.getDir(dstFolder);
 	uint32_t accountId = ctx.getAccountId(ctx.auth_info().username, false);
 
-	/* permissions() returns a rights mask; any nonzero value used to pass */
 	bool dstAccess = ctx.permissions(dir, dstFolder.folderId) & frightsCreateSubfolder;
 
 	using MCResponse = std::variant<mCopyFolderResponse, mMoveFolderResponse>;
@@ -4080,7 +4079,6 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
 	sFolderSpec dstFolder = ctx.resolveFolder(request.ToFolderId.FolderId);
 	std::string dir = ctx.getDir(dstFolder);
 
-	/* permissions() returns a rights mask; any nonzero value used to pass */
 	bool dstAccess = ctx.permissions(dir, dstFolder.folderId) & frightsCreate;
 
 	using MCResponse = std::variant<mCopyItemResponse, mMoveItemResponse>;

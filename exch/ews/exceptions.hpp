@@ -706,6 +706,8 @@ E(3624, "PercentComplete must be between 0 and 100");
 E(3625, "IsComplete is read-only, set Status or PercentComplete instead");
 E(3626, "tasks and calendar items cannot be flagged");
 E(3627, "insufficient access rights for free/busy data");
+E(3628, "changing folder permissions requires owner rights");
+E(3629, "invalid FractionalPageView: Denominator must be positive and Numerator non-negative");
 
 #undef E
 }

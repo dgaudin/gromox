@@ -498,7 +498,9 @@ static void walk_occdates_week(const APPOINTMENT_RECUR_PAT &apr,
 	auto start_unix = rop_util_rtime_to_unix(rp.startdate);
 	struct tm tm;
 
-	if ((rp.pts.weekrecur & 0x7f) == 0 || gmtime_r(&start_unix, &tm) == nullptr)
+	/* period == 0 would keep the week loop below from ever advancing */
+	if ((rp.pts.weekrecur & 0x7f) == 0 || rp.period == 0 ||
+	    gmtime_r(&start_unix, &tm) == nullptr)
 		return;
 	/* period == 0 would make the week loop below never advance */
 	if (rp.period == 0)

@@ -4037,8 +4037,8 @@ void process(const mBaseMoveCopyFolder &request, XMLElement *response, const EWS
 	std::string dir = ctx.getDir(dstFolder);
 	uint32_t accountId = ctx.getAccountId(ctx.auth_info().username, false);
 
-	uint32_t dstRights = ctx.permissions(dir, dstFolder.folderId);
-	bool dstAccess = (dstRights & frightsCreate) != 0;
+	/* permissions() returns a rights mask; any nonzero value used to pass */
+	bool dstAccess = ctx.permissions(dir, dstFolder.folderId) & frightsCreateSubfolder;
 
 	using MCResponse = std::variant<mCopyFolderResponse, mMoveFolderResponse>;
 	auto data = request.copy ? MCResponse(std::in_place_index_t<0>{}) :
@@ -4080,8 +4080,8 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
 	sFolderSpec dstFolder = ctx.resolveFolder(request.ToFolderId.FolderId);
 	std::string dir = ctx.getDir(dstFolder);
 
-	uint32_t dstRights = ctx.permissions(dir, dstFolder.folderId);
-	bool dstAccess = (dstRights & frightsCreate) != 0;
+	/* permissions() returns a rights mask; any nonzero value used to pass */
+	bool dstAccess = ctx.permissions(dir, dstFolder.folderId) & frightsCreate;
 
 	using MCResponse = std::variant<mCopyItemResponse, mMoveItemResponse>;
 	auto data = request.copy ? MCResponse(std::in_place_index_t<0>{}) :
@@ -4856,7 +4856,7 @@ void process(mUpdateFolderRequest &&request, XMLElement *response, const EWSCont
 				std::get<tSetFolderField>(update).put(shape);
 		bool permission_change = shape.permissionSet != nullptr || shape.calendarPermissionSet != nullptr;
 		if (permission_change && !(ctx.permissions(dir, folder.folderId) & frightsOwner))
-			throw EWSError::AccessDenied(E3174);
+			throw EWSError::AccessDenied(E3628);
 		TPROPVAL_ARRAY props = shape.write();
 		PROPTAG_ARRAY tagsRm = shape.remove();
 		PROBLEM_ARRAY problems;

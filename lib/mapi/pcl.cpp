@@ -26,9 +26,6 @@ static void pcl_pull_xid(const BINARY *pbin,
 
 static void pcl_push_xid(BINARY &bin, uint8_t size, const XID &xid)
 {
-	/* size < 16 would underflow size - 16 into a huge memcpy (SIGSEGV) */
-	if (size < 17 || size > 24)
-		return;
 	FLATUID f = xid.guid;
 	memcpy(&bin.pb[bin.cb], &f, sizeof(f));
 	memcpy(&bin.pb[bin.cb+16], xid.local_id, size - 16);
@@ -106,9 +103,9 @@ BINARY *PCL::serialize() const
 	tmp_bin.cb = 0;
 	tmp_bin.pb = buff;
 	for (const auto &xid : *this) {
-		/* +1 for the size prefix written by pcl_push_sized_xid */
+		/* +1 for the size byte written by pcl_push_sized_xid */
 		if (xid.size < 17 || xid.size > 24 ||
-		    std::size(buff) < tmp_bin.cb + xid.size + 1)
+		    std::size(buff) < tmp_bin.cb + xid.size + 1u)
 			return NULL;
 		pcl_push_sized_xid(tmp_bin, xid);
 	}

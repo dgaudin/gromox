@@ -3452,7 +3452,7 @@ struct mBaseMoveCopyFolder {
 	mBaseMoveCopyFolder(const tinyxml2::XMLElement *, bool);
 
 	tTargetFolderIdType ToFolderId;
-	std::vector<tFolderId> FolderIds;
+	std::vector<sFolderId> FolderIds;
 
 	bool copy;
 };
@@ -3635,7 +3635,7 @@ struct mDeleteFolderRequest {
 
 	Enum::DisposalType DeleteType; // Attribute
 
-	std::vector<tFolderId> FolderIds;
+	std::vector<sFolderId> FolderIds;
 };
 
 /**

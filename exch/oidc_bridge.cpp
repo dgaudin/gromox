@@ -61,25 +61,6 @@ const std::string &get(const parameters &p, const char *k)
 	return i == p.end() ? empty : i->second;
 }
 
-/*
- * Office with an on-premises AD FS authority (WWW-Authenticate issuer_kind="ADFS")
- * asks the Windows broker for "<resource>//openid": the resource is selected
- * through a qualified openid scope instead of the resource parameter.
- * Returns the resource part, or an empty string.
- */
-std::string qualified_openid_base(const std::string &scope)
-{
-	static const std::string suffix = "/openid";
-	if (scope.size() <= suffix.size() + 1 || !scope.ends_with(suffix))
-		return {};
-	auto base = scope.substr(0, scope.size() - suffix.size());
-	if (base.back() == '/')
-		base.pop_back();
-	if (base.empty() || base.back() == '/' || base.find("://") == std::string::npos)
-		return {};
-	return base;
-}
-
 std::string trim_slashes(std::string s)
 {
 	while (!s.empty() && s.back() == '/')
@@ -585,16 +566,14 @@ std::string bridge::scopes(const parameters &params, bool require_resource) cons
 			continue;
 		}
 		bool matched = false;
-		if (get(params, "client_id") == outlook_client) {
-			const auto base = qualified_openid_base(scope);
-			if (!base.empty() && (resource_allowed(base) || resource_allowed(base + "/"))) {
-				found.insert(base);
-				if (!ct_contains(translated, std::string("openid")))
-					translated.push_back("openid");
-				continue;
-			}
-		}
-		for (const auto &permission : profile.permissions) {
+		/*
+		 * With an AD FS authority, the Office WAM broker selects the resource
+		 * through a qualified identity scope ("https://mail.example.com//openid").
+		 */
+		auto qualifiers = profile.permissions;
+		if (m_native && get(params, "client_id") == outlook_client)
+			qualifiers.emplace_back("openid");
+		for (const auto &permission : qualifiers) {
 			if (!resource.empty() && scope == permission) {
 				found.insert(trim_slashes(resource));
 				matched = true;
@@ -626,6 +605,19 @@ std::string bridge::scopes(const parameters &params, bool require_resource) cons
 			if (!ct_contains(translated, s))
 				translated.push_back(s);
 	return join(translated);
+}
+
+bool bridge::qualified_openid(const parameters &p) const
+{
+	for (const auto &scope : gx_split_ws(get(p, "scope")))
+		for (auto suffix : {"//openid", "/openid"}) {
+			if (scope.size() <= strlen(suffix) || !scope.ends_with(suffix))
+				continue;
+			const auto base = scope.substr(0, scope.size() - strlen(suffix));
+			if (base.back() != '/' && (resource_allowed(base) || resource_allowed(base + "/")))
+				return true;
+		}
+	return false;
 }
 
 bool bridge::native_refresh_inherits_resource(const parameters &p) const
@@ -674,8 +666,8 @@ parameters bridge::translate(const parameters &p, bool authorize) const
 		}
 		if (compatibility && (key == "msafed" || key == "inline_device_modification" ||
 		    key == "instance_aware" || key == "add_account" ||
-		    /* MSAL.xplat WAM (Windows 11 24H2+): compat level, UI hint, market */
-		    key == "wam_compat" || key == "hsu" || key == "mkt")) {
+		    /* Office WAM broker (OneAuth/MSAL 12): compatibility level and market */
+		    key == "wam_compat" || key == "mkt")) {
 			if (!ui_hint(val)) {
 				if (m_diagnostic)
 					mlog(LV_INFO, "oidc_bridge: unsupported value for Windows parameter \"%s\"", key.c_str());
@@ -718,24 +710,16 @@ parameters bridge::translate(const parameters &p, bool authorize) const
 			throw oauth_error("invalid_request", "Client authorization requires state");
 		if (native_authorize) {
 			/*
-			 * Classic WAM: resource + nonce. MSAL.xplat WAM (wam_compat=2.0) instead
-			 * selects the resource through a qualified scope such as
-			 * "https://mail.example.com//.default" and sends no nonce.
-			 * scopes() has already validated that exactly one allowed resource
-			 * was selected and added the backing scopes.
+			 * Classic broker shape: resource + nonce. Office's WAM broker with an
+			 * AD FS authority (Bearer challenge issuer_kind="ADFS") sends
+			 * wam_compat and a qualified "<resource>//openid" scope instead, with
+			 * neither resource nor nonce. Like the classic shape, it carries no
+			 * PKCE; the ID token is not bound to the request by a nonce either.
 			 */
-			bool qualified_openid = false;
-			for (const auto &scope : gx_split_ws(get(p, "scope"))) {
-				const auto base = qualified_openid_base(scope);
-				if (!base.empty() && (resource_allowed(base) || resource_allowed(base + "/")))
-					qualified_openid = true;
-			}
-			const bool classic = (resource_allowed(get(p, "resource")) || qualified_openid) &&
-				!get(p, "nonce").empty();
-			const bool msal_xplat = !p.count("resource") && p.count("wam_compat") &&
-				translated_scope.find(join(profile.scopes)) != std::string::npos;
-			if (get(p, "redirect_uri") != broker_redirect || !(classic || msal_xplat))
-				throw oauth_error("invalid_request", "Native broker code requires broker redirect, resource and nonce");
+			const bool classic = resource_allowed(get(p, "resource")) && !get(p, "nonce").empty();
+			const bool wam_adfs = !p.count("resource") && p.count("wam_compat") && qualified_openid(p);
+			if (get(p, "redirect_uri") != broker_redirect || !(classic || wam_adfs))
+				throw oauth_error("invalid_request", "Native broker code requires broker redirect and either resource with nonce or a qualified openid scope");
 		} else if (get(p, "response_type") != "code") {
 			throw oauth_error("unsupported_response_type", "Only authorization code is supported");
 		}

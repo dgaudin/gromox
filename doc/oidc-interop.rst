@@ -66,7 +66,24 @@ its exact ``ms-appx-web`` broker redirect. It sends a resource, without scope,
 state or Proof Key for Code Exchange (PKCE). This is an authorization code flow,
 not an implicit or hybrid flow. The ID token is returned by the token endpoint.
 
-``allow_native_broker_code`` admits this shape only when explicitly enabled.
+Office's current WAM broker (Microsoft 365 16.0.20625, OneAuth/MSAL 12, Windows
+11 24H2) uses a second shape once the Bearer challenge identifies the authority
+as AD FS (``issuer_kind="ADFS"``, see ``oauth2_issuer_kind``). Without that
+parameter, Office classifies the authority as Entra, uses the AAD WAM plugin
+with ``wam_compat=2.0`` and fails client-side with
+``Missing wamcompat_id_token in WAM case``. With it, Office logs
+``IsOnPremAdfs:"1"`` and sends ``wam_compat`` and ``mkt``, the scope
+``https://mail.example.com//openid offline_access openid profile``, and neither
+resource nor nonce. The qualified ``openid`` scope selects the resource the same
+way as ``//user_impersonation``. Since this shape has no nonce, the ID token is
+not bound to the request; as for the classic shape, the exact broker redirect,
+the interactive Keycloak authentication and the backing audience remain the
+controls. All Outlook-facing hosts must present the same authority (fixed
+``authority`` in oidc_bridge.json): Office keeps one AD FS account per
+authority and otherwise fails locally with
+``The passed in Authentication Parameters are invalid``.
+
+``allow_native_broker_code`` admits these shapes only when explicitly enabled.
 The resource and redirect must be configured. Omitted PKCE is accepted only when
 both challenge fields are absent. Partial, empty or malformed challenges do not
 downgrade to the unchallenged flow. A challenged grant still requires its correct

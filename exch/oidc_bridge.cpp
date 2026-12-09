@@ -645,7 +645,9 @@ parameters bridge::translate(const parameters &p, bool authorize) const
 			continue;
 		}
 		if (compatibility && (key == "msafed" || key == "inline_device_modification" ||
-		    key == "instance_aware" || key == "add_account")) {
+		    key == "instance_aware" || key == "add_account" ||
+		    /* MSAL.xplat WAM (Windows 11 24H2+): compat level, UI hint, market */
+		    key == "wam_compat" || key == "hsu" || key == "mkt")) {
 			if (!ui_hint(val)) {
 				if (m_diagnostic)
 					mlog(LV_INFO, "oidc_bridge: unsupported value for Windows parameter \"%s\"", key.c_str());
@@ -687,7 +689,17 @@ parameters bridge::translate(const parameters &p, bool authorize) const
 		if (!outlook && get(p, "state").empty())
 			throw oauth_error("invalid_request", "Client authorization requires state");
 		if (native_authorize) {
-			if (get(p, "redirect_uri") != broker_redirect || !resource_allowed(get(p, "resource")) || get(p, "nonce").empty())
+			/*
+			 * Classic WAM: resource + nonce. MSAL.xplat WAM (wam_compat=2.0) instead
+			 * selects the resource through a qualified scope such as
+			 * "https://mail.example.com//.default" and sends no nonce.
+			 * scopes() has already validated that exactly one allowed resource
+			 * was selected and added the backing scopes.
+			 */
+			const bool classic = resource_allowed(get(p, "resource")) && !get(p, "nonce").empty();
+			const bool msal_xplat = !p.count("resource") && p.count("wam_compat") &&
+				translated_scope.find(join(profile.scopes)) != std::string::npos;
+			if (get(p, "redirect_uri") != broker_redirect || !(classic || msal_xplat))
 				throw oauth_error("invalid_request", "Native broker code requires broker redirect, resource and nonce");
 		} else if (get(p, "response_type") != "code") {
 			throw oauth_error("unsupported_response_type", "Only authorization code is supported");

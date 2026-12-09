@@ -1355,7 +1355,11 @@ tFractionalPageView::tFractionalPageView(const tinyxml2::XMLElement *xml) :
 	tBasePagingType(xml),
 	XMLINITA(Numerator),
 	XMLINITA(Denominator)
-{}
+{
+	/* Denominator == 0 would raise SIGFPE in offset() */
+	if (Denominator <= 0 || Numerator < 0)
+		throw EWSError::SchemaValidation(E3629);
+}
 
 void tFreeBusyView::serialize(XMLElement *xml) const
 {

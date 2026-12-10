@@ -859,9 +859,13 @@ srv_conn_ref locator::get_connection(const char *dir) try
 		 * All connections are busy. Wait for one to come back
 		 * rather than failing the RPC.
 		 */
-		std::unique_lock free_hold(m_free_lock);
-		if (!m_free_cv.wait_until(free_hold, deadline,
-		    [&] { return m_free_gen != seen; })) {
+		bool freed = false;
+		if (tp_now() < deadline) {
+			std::unique_lock free_hold(m_free_lock);
+			freed = m_free_cv.wait_until(free_hold, deadline,
+			        [&] { return m_free_gen != seen; });
+		}
+		if (!freed) {
 			mlog(LV_ERR, "exmdb_client: reached global maximum connections (max:%zu)", m_maxconn);
 			return {};
 		}

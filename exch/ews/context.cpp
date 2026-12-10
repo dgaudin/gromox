@@ -7050,6 +7050,9 @@ bool EWSContext::streamEvents(const tSubscriptionId& subscriptionId) const
 message_content_ptr EWSContext::toContent(const std::string &dir,
     std::string &mimeContent) const
 {
+	/* base64_decode yields nothing for invalid input */
+	if (mimeContent.empty())
+		throw EWSError::MimeContentInvalidBase64String(E3659);
 	MAIL mail;
 	if (!mail.refonly_parse(mimeContent.data(), mimeContent.size()))
 		throw EWSError::ItemCorrupt(E3123);

@@ -113,6 +113,7 @@ class EWSError : public DispatchError {
 	ERR(ItemSave)  ///< Failed to set item properties
 	ERR(ItemSavePropertyError) ///< Properties would make the item inconsistent
 	ERR(MailRecipientNotFound) ///< Username could not be resolved internally
+	ERR(MimeContentInvalidBase64String) ///< MimeContent does not decode
 	ERR(MissingRecipients) ///< Failed to send item because no recipients were specified
 	ERR(MoveCopyFailed) ///< Exmdb `movecopy_message` operation failed
 	ERR(MoveDistinguishedFolder) ///< Attempt to move a distinguished folder
@@ -741,6 +742,7 @@ E(3655, "GetFolder batch exceeds ews_max_get_folders, send smaller ones");
 E(3656, "the id is not the one of a message");
 E(3657, "SyncState is not valid base64");
 E(3658, "SyncState cannot be decoded");
+E(3659, "MimeContent is empty or not valid base64");
 
 #undef E
 }

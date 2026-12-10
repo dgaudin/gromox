@@ -727,6 +727,15 @@ E(3641, "Snooze requires NewReminderTime");
 E(3642, "unknown reminder action");
 E(3643, "failed to update the reminder");
 E(3644, "unknown ReminderType");
+E(3645, "search folders exist in private mailboxes only");
+E(3646, "only the mailbox owner can define a search folder");
+E(3647, "SearchParameters needs at least one base folder");
+E(3648, "base folders must be in the mailbox of the search folder");
+E(3649, "SearchParameters needs a restriction");
+E(3650, "failed to set the search criteria");
+E(3651, "a search folder cannot be inside one of its base folders");
+E(3652, "too many search folders in this mailbox");
+E(3653, "a base folder of the search does not exist");
 
 #undef E
 }

@@ -1385,6 +1385,7 @@ decltype(sFolderSpec::distNameInfo) sFolderSpec::distNameInfo = {{
     {"recipientcache", PRIVATE_FID_RECIPIENT_CACHE, true},
     {"root", PRIVATE_FID_ROOT, true},
     {"scheduled", PRIVATE_FID_SCHEDULE, true},
+    {"searchfolders", PRIVATE_FID_FINDER, true},
     {"sentitems", PRIVATE_FID_SENT_ITEMS, true},
     {"serverfailures", PRIVATE_FID_SERVER_FAILURES, true},
     {"syncissues", PRIVATE_FID_SYNC_ISSUES, true},

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <climits>
 #include <list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -125,6 +126,7 @@ struct tForwardItem;
 struct tModifiedEvent;
 struct tReferenceAttachment;
 struct tSearchFolderType;
+struct tSearchParameters;
 struct tSerializableTimeZone;
 struct tSetFolderField;
 struct tSetItemField;
@@ -287,7 +289,7 @@ struct sFolderSpec {
 		bool isPrivate;
 	};
 
-	static const std::array<DistNameInfo, 24> distNameInfo;
+	static const std::array<DistNameInfo, 25> distNameInfo;
 };
 
 /**
@@ -1598,11 +1600,12 @@ struct tSearchFolderType : public tBaseFolderType {
 	static constexpr char NAME[] = "SearchFolder";
 
 	using tBaseFolderType::tBaseFolderType;
+	explicit tSearchFolderType(const tinyxml2::XMLElement *);
 
 	//void serialize(tinyxml2::XMLElement *) const;
 
-	//<xs:element name="SearchParameters" type="t:SearchParametersType" minOccurs="0" />
-
+	/* Shared, tSearchParameters needs tRestriction, defined later */
+	std::shared_ptr<tSearchParameters> SearchParameters;
 };
 
 /**
@@ -3419,6 +3422,17 @@ class tRestriction {
 
 	static void *loadConstant(const tinyxml2::XMLElement *, proptype_t);
 	static proptag_t getTag(const tinyxml2::XMLElement *, const sGetNameId &);
+};
+
+/**
+ * Types.xsd SearchParametersType
+ */
+struct tSearchParameters {
+	explicit tSearchParameters(const tinyxml2::XMLElement *);
+
+	std::optional<tRestriction> Restriction;
+	std::vector<sFolderId> BaseFolderIds;
+	std::optional<Enum::SearchFolderTraversalType> Traversal; // Attribute
 };
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////

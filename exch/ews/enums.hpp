@@ -481,6 +481,7 @@ struct Enum {
 	using ResponseTypeType = StrEnum<Unknown, Organizer, Tentative, Accept, Decline, NoResponseReceived>; ///< Types.xsd:4372
 	using RestrictionRelop = StrEnum<IsLessThan, IsLessThanOrEqualTo, IsGreaterThan, IsGreaterThanOrEqualTo, IsEqualTo, IsNotEqualTo>; ///< Helper class, index maps directly to mapi_rtype
 	using OofState = StrEnum<Disabled, Enabled, Scheduled>; ///< Types.xsd:6522
+	using SearchFolderTraversalType = StrEnum<Shallow, Deep>; ///< Types.xsd
 	using SensitivityChoicesType = StrEnum<Normal, Personal, Private, Confidential>; ///< Types.xsd:1698
 	using ServiceConfigurationType = StrEnum<MailTips, UnifiedMessagingConfiguration, ProtectionRules, PolicyNudges, SharePointURLs, OfficeIntegrationConfiguration>; ///< Types.xsd:7019
 	using SortDirectionType = StrEnum<Ascending, Descending>; ///< Types.xsd:5986, in sync with TABLE_SORT_(ASCEND|DESCEND)

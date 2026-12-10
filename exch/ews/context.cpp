@@ -958,6 +958,121 @@ char *EWSContext::cpystr(const std::string_view src)
 	return dst;
 }
 
+namespace {
+
+/* What set_search_criteria takes, worked out before the folder exists */
+struct sSearchCriteria {
+	RESTRICTION *res = nullptr;
+	std::vector<eid_t> bases;
+	uint32_t flags = 0;
+};
+
+}
+
+/**
+ * @brief      Number of search folders in a store
+ *
+ * @param      ctx   Request context
+ * @param      dir   Store directory
+ */
+static size_t countSearchFolders(const EWSContext &ctx, const std::string &dir)
+{
+	auto &exmdb = ctx.plugin().exmdb;
+	uint32_t tid = 0, count = 0;
+	if (!exmdb.load_hierarchy_table(dir.c_str(), eid_t(1, PRIVATE_FID_ROOT),
+	    nullptr, TABLE_FLAG_DEPTH, nullptr, &tid, &count))
+		throw EWSError::FolderSave(E3650);
+	auto cl_tbl = HX::make_scope_exit([&]() {
+		exmdb.unload_table(dir.c_str(), tid);
+	});
+	static constexpr proptag_t cols[] = {PR_FOLDER_TYPE};
+	TARRAY_SET rows{};
+	if (count > 0 && !exmdb.query_table(dir.c_str(), nullptr, CP_UTF8,
+	    tid, proptag_cspan{cols}, 0, count, &rows))
+		throw EWSError::FolderSave(E3650);
+	size_t n = 0;
+	for (const auto &row : rows) {
+		auto type = row.get<const uint32_t>(PR_FOLDER_TYPE);
+		if (type != nullptr && *type == FOLDER_SEARCH)
+			++n;
+	}
+	return n;
+}
+
+/**
+ * @brief      Work out the criteria of a new search folder
+ *
+ * A search folder takes the ACL of its parent but shows items of its
+ * base folders, and exmdb matches the restriction against private items
+ * as well. Only who owns the store may see all of that, so nobody else
+ * gets to define one.
+ *
+ * Every search folder is populated in the background and then
+ * re-evaluated on each change in the store, hence the limit.
+ *
+ * @param      ctx     Request context
+ * @param      dir     Store directory
+ * @param      parent  Folder the search folder is created in
+ * @param      sp      Search parameters of the request
+ *
+ * @return     Restriction, base folders and search flags
+ */
+static sSearchCriteria searchCriteria(const EWSContext &ctx,
+    const std::string &dir, const sFolderSpec &parent,
+    const tSearchParameters &sp)
+{
+	/* exmdb reloads at most 100 dynamic search folders per store */
+	static constexpr size_t max_search_folders = 64;
+	auto &exmdb = ctx.plugin().exmdb;
+	if (parent.location != sFolderSpec::PRIVATE)
+		throw EWSError::InvalidRequest(E3645);
+	if (!ctx.actsAsOwner(dir))
+		throw EWSError::AccessDenied(E3646);
+	if (sp.BaseFolderIds.empty())
+		throw EWSError::InvalidRequest(E3647);
+	sSearchCriteria sc;
+	for (const auto &id : sp.BaseFolderIds) {
+		sFolderSpec base = ctx.resolveFolder(id);
+		if (base.location != sFolderSpec::PRIVATE ||
+		    ctx.getDir(base) != dir)
+			throw EWSError::InvalidRequest(E3648);
+		/* exmdb would drop a missing base folder without a word */
+		BOOL found = false, inside = false;
+		if (!exmdb.is_folder_present(dir.c_str(), base.folderId,
+		    &found) || !exmdb.is_descendant_folder(dir.c_str(),
+		    base.folderId, parent.folderId, &inside))
+			throw EWSError::FolderSave(E3650);
+		if (!found)
+			throw EWSError::FolderNotFound(E3653);
+		if (inside)
+			throw EWSError::InvalidRequest(E3651);
+		sc.bases.emplace_back(base.folderId);
+	}
+	if (countSearchFolders(ctx, dir) >= max_search_folders)
+		throw EWSError::FolderSave(E3652);
+	/* The criteria persist, so names unknown to the store get an id */
+	auto getId = [&](const PROPERTY_NAME &name) {
+		return ctx.getNamedPropId(dir, name, true);
+	};
+	auto getEssdn = [&](const char *addr) {
+		std::string essdn;
+		if (cvt_username_to_essdn(addr,
+		    ctx.plugin().x500_org_name.c_str(),
+		    mysql_adaptor_get_user_ids, mysql_adaptor_get_domain_ids,
+		    essdn) != ecSuccess)
+			essdn.clear();
+		return essdn;
+	};
+	if (sp.Restriction)
+		sc.res = sp.Restriction->build(getId, getEssdn);
+	if (sc.res == nullptr)
+		throw EWSError::InvalidRestriction(E3649);
+	bool deep = sp.Traversal && *sp.Traversal == Enum::Deep;
+	sc.flags = RESTART_SEARCH |
+	           (deep ? RECURSIVE_SEARCH : SHALLOW_SEARCH);
+	return sc;
+}
+
 /**
  * @brief      Create new folder
  *
@@ -969,6 +1084,11 @@ char *EWSContext::cpystr(const std::string_view src)
  */
 sFolder EWSContext::create(const std::string& dir, const sFolderSpec& parent, const sFolder& folder) const
 {
+	auto sf = std::get_if<tSearchFolderType>(&folder);
+	std::optional<sSearchCriteria> criteria;
+	if (sf != nullptr && sf->SearchParameters != nullptr)
+		criteria = searchCriteria(*this, dir, parent,
+		           *sf->SearchParameters);
 	sShape shape;
 	uint64_t changeNumber;
 	if (!m_plugin.exmdb.allocate_cn(dir.c_str(), &changeNumber))
@@ -993,11 +1113,12 @@ sFolder EWSContext::create(const std::string& dir, const sFolderSpec& parent, co
 			fclass = "IPF.Appointment"; break;
 		case 2: // ContactsFolder
 			fclass = "IPF.Contact"; break;
-		case 3: // SearchFolder
-			type = FOLDER_SEARCH; break;
 		case 4: // TasksFolder
 			fclass = "IPF.Task"; break;
 		}
+	/* Whatever its class, or its criteria would land on a plain folder */
+	if (sf != nullptr)
+		type = FOLDER_SEARCH;
 	shape.write(TAGGED_PROPVAL{PR_FOLDER_TYPE, &type});
 	shape.write(TAGGED_PROPVAL{PR_CONTAINER_CLASS, deconst(fclass)});
 	if (baseFolder.DisplayName)
@@ -1032,6 +1153,25 @@ sFolder EWSContext::create(const std::string& dir, const sFolderSpec& parent, co
 		throw EWSError::FolderSave(E3322(err));
 	if (created.folderId == 0)
 		throw EWSError::FolderExists(E3323); // ??
+
+	/*
+	 * The folder got the ACL of its parent, but its content comes from
+	 * the base folders. Clear it before there is anything to see.
+	 */
+	BOOL ok = false;
+	if (criteria && (!m_plugin.exmdb.empty_folder_permission(dir.c_str(),
+	    created.folderId) ||
+	    !m_plugin.exmdb.set_search_criteria(dir.c_str(), CP_UTF8,
+	    created.folderId, criteria->flags, criteria->res,
+	    criteria->bases, &ok) || !ok)) {
+		BOOL gone = false;
+		if (!m_plugin.exmdb.delete_folder(dir.c_str(), CP_ACP,
+		    created.folderId, TRUE, &gone) || !gone)
+			mlog(LV_ERR, "ews: search folder %llxh in %s is left "
+				"without criteria", LLU{created.folderId},
+				dir.c_str());
+		throw EWSError::FolderSave(E3650);
+	}
 
 	sShape retshape = sShape(tFolderResponseShape());
 	return loadFolder(dir, created.folderId, retshape);

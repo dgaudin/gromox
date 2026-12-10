@@ -1914,6 +1914,20 @@ tSerializableTimeZoneTime::tSerializableTimeZoneTime(const tinyxml2::XMLElement 
 	XMLINIT(Year)
 {}
 
+tSearchFolderType::tSearchFolderType(const XMLElement *xml) :
+	tBaseFolderType(xml)
+{
+	auto sp = xml->FirstChildElement("SearchParameters");
+	if (sp != nullptr)
+		SearchParameters = std::make_shared<tSearchParameters>(sp);
+}
+
+tSearchParameters::tSearchParameters(const XMLElement *xml) :
+	XMLINIT(Restriction),
+	XMLINIT(BaseFolderIds),
+	XMLINITA(Traversal)
+{}
+
 tSerializableTimeZone::tSerializableTimeZone(const tinyxml2::XMLElement *xml) :
 	XMLINIT(Bias), XMLINIT(StandardTime), XMLINIT(DaylightTime)
 {}

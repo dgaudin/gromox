@@ -695,6 +695,8 @@ sAttachmentId::sAttachmentId(const void* data, uint64_t size)
 	ext_pull.init(data, size, EWSContext::alloc, 0);
 	TRY(ext_pull.g_msg_eid(this), E3146, "ErrorInvalidAttachmentId");
 	TRY(ext_pull.g_uint32(&attachment_num), E3147,"ErrorInvalidAttachmentId");
+	if (!isMessage())
+		throw EWSError::InvalidAttachmentId(E3656);
 }
 
 /**
@@ -1200,6 +1202,8 @@ sOccurrenceId::sOccurrenceId(const void* data, uint64_t size)
 	ext_pull.init(data, size, EWSContext::alloc, 0);
 	TRY(ext_pull.g_msg_eid(this), E3206, "ErrorInvalidOccurrenceId");
 	TRY(ext_pull.g_uint32(&basedate), E3207, "ErrorInvalidOccurrenceId");
+	if (!isMessage())
+		throw EWSError::InvalidId(E3656);
 	/* Ids from ModifiedOccurrences used to carry the start time */
 	basedate -= basedate % 1440;
 }
@@ -1300,6 +1304,20 @@ void sMessageEntryId::init(const void* data, uint64_t size)
 		return;
 	ext_pull.init(data, size, EWSContext::alloc, 0);
 	TRY(ext_pull.g_msg_eid(this), E3149, "ErrorInvalidId");
+	if (!isMessage())
+		throw EWSError::InvalidId(E3656);
+}
+
+/**
+ * @brief     Whether the entry id has the type of a message
+ *
+ * The parser takes any bytes. Without this, an id made up of random
+ * bytes only failed when looking up the store it pretended to be in.
+ */
+bool sMessageEntryId::isMessage() const
+{
+	return eid_type == eitLTPrivateMessage ||
+	       eid_type == eitLTPublicMessage;
 }
 
 /**

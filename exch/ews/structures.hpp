@@ -226,6 +226,7 @@ struct sMessageEntryId : public MESSAGE_ENTRYID {
 	eid_t messageId() const;
 	sMessageEntryId& messageId(eid_t);
 	bool isPrivate() const;
+	bool isMessage() const;
 
 	sBase64Binary serialize() const;
 	private:

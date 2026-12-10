@@ -2196,6 +2196,249 @@ static void unclamp_binaries(const EWSContext &ctx, const std::string &dir,
 			tp->pvalue = pv.pvalue;
 }
 
+namespace {
+
+/**
+ * @brief      Restriction builder for the QueryString subset of AQS
+ *
+ * Supports free text, the subject, body, from, to, cc, participants and
+ * hasattachment(s) properties, quoted phrases, a trailing *, a leading -
+ * or NOT, AND and OR. Terms are joined by AND, and OR chains its
+ * neighbours. An unknown prefix such as in 12:30 is plain text. Bodies
+ * are matched in PR_BODY only. Parentheses, empty values and queries
+ * longer than 1024 bytes or 32 terms are refused rather than ignored.
+ */
+struct aqs_builder {
+	using C = EWSContext;
+
+	static EWSError unsupported()
+	{
+		return EWSError::UnsupportedQueryFilter(E3634);
+	}
+
+	static RESTRICTION *node(mapi_rtype t, void *p)
+	{
+		auto r = C::construct<RESTRICTION>();
+		r->rt = t;
+		r->pres = p;
+		return r;
+	}
+
+	static RESTRICTION *list(mapi_rtype t,
+	    const std::vector<RESTRICTION *> &v)
+	{
+		if (v.size() == 1)
+			return v[0];
+		auto l = C::construct<RESTRICTION_AND_OR>();
+		l->count = v.size();
+		l->pres = C::alloc<RESTRICTION>(v.size());
+		for (size_t i = 0; i < v.size(); ++i)
+			l->pres[i] = *v[i];
+		return node(t, l);
+	}
+
+	static RESTRICTION *negate(RESTRICTION *r)
+	{
+		auto n = C::construct<RESTRICTION_NOT>();
+		n->res = *r;
+		return node(RES_NOT, n);
+	}
+
+	static RESTRICTION *text(proptag_t tag, const std::string &s)
+	{
+		auto c = C::construct<RESTRICTION_CONTENT>();
+		c->fuzzy_level = FL_SUBSTRING | FL_IGNORECASE;
+		c->proptag = tag;
+		c->propval.proptag = tag;
+		auto buf = C::alloc<char>(s.size() + 1);
+		memcpy(buf, s.c_str(), s.size() + 1);
+		c->propval.pvalue = buf;
+		return node(RES_CONTENT, c);
+	}
+
+	/* Any recipient, by address or name */
+	static RESTRICTION *recip(const std::string &s)
+	{
+		auto sub = C::construct<RESTRICTION_SUBOBJ>();
+		sub->subobject = PR_MESSAGE_RECIPIENTS;
+		sub->res = *list(RES_OR, {text(PR_SMTP_ADDRESS, s),
+		           text(PR_DISPLAY_NAME, s)});
+		return node(RES_SUBRESTRICTION, sub);
+	}
+
+	static RESTRICTION *from(const std::string &v)
+	{
+		return list(RES_OR, {text(PR_SENT_REPRESENTING_NAME, v),
+		       text(PR_SENT_REPRESENTING_SMTP_ADDRESS, v),
+		       text(PR_SENDER_NAME, v),
+		       text(PR_SENDER_SMTP_ADDRESS, v)});
+	}
+
+	static RESTRICTION *term(const std::string &field, const std::string &v)
+	{
+		if (field.empty())
+			return list(RES_OR, {text(PR_SUBJECT, v),
+			       text(PR_BODY, v), from(v),
+			       text(PR_DISPLAY_TO, v), text(PR_DISPLAY_CC, v)});
+		if (field == "subject")
+			return text(PR_SUBJECT, v);
+		if (field == "body")
+			return text(PR_BODY, v);
+		if (field == "from")
+			return from(v);
+		/*
+		 * exmdb matches each branch of a recipient subrestriction
+		 * against any recipient, so a recipient type cannot be
+		 * combined with an address. to and cc use the display lists,
+		 * participants also the addresses.
+		 */
+		if (field == "to")
+			return text(PR_DISPLAY_TO, v);
+		if (field == "cc")
+			return text(PR_DISPLAY_CC, v);
+		if (field == "participants")
+			return list(RES_OR, {from(v), recip(v)});
+		if (field == "hasattachment" || field == "hasattachments") {
+			bool want;
+			auto val = v.c_str();
+			if (strcasecmp(val, "true") == 0 || v == "1")
+				want = true;
+			else if (strcasecmp(val, "false") == 0 || v == "0")
+				want = false;
+			else
+				throw unsupported();
+			auto p = C::construct<RESTRICTION_PROPERTY>();
+			p->relop = RELOP_EQ;
+			p->proptag = PR_HASATTACH;
+			p->propval.proptag = PR_HASATTACH;
+			p->propval.pvalue = C::construct<uint8_t>(want);
+			return node(RES_PROPERTY, p);
+		}
+		throw unsupported();
+	}
+
+	static bool known(const std::string &f)
+	{
+		static constexpr const char *fields[] = {"subject", "body",
+			"from", "to", "cc", "participants", "hasattachment",
+			"hasattachments"};
+		for (auto k : fields)
+			if (f == k)
+				return true;
+		return false;
+	}
+
+	static RESTRICTION *build(const std::string &q)
+	{
+		/*
+		 * Every term costs a scan of each message, so keep queries
+		 * short, and OR chains flat to bound the restriction depth.
+		 */
+		static constexpr size_t max_len = 1024, max_terms = 32;
+		if (q.size() > max_len)
+			throw unsupported();
+		std::vector<std::vector<RESTRICTION *>> groups;
+		size_t nterms = 0;
+		bool pending_or = false, pending_not = false;
+		size_t i = 0;
+		auto skip_space = [&]() {
+			while (i < q.size() && HX_isspace(q[i]))
+				++i;
+		};
+		auto quoted = [&]() {
+			auto end = q.find('"', i + 1);
+			if (end == q.npos)
+				throw unsupported();
+			std::string v = q.substr(i + 1, end - i - 1);
+			i = end + 1;
+			return v;
+		};
+		auto bare = [&](bool stop_colon) {
+			size_t start = i;
+			for (; i < q.size(); ++i) {
+				char c = q[i];
+				if (HX_isspace(c) || c == '"' ||
+				    (stop_colon && c == ':'))
+					break;
+				if (c == '(' || c == ')')
+					throw unsupported();
+			}
+			return q.substr(start, i - start);
+		};
+		while (true) {
+			skip_space();
+			if (i >= q.size())
+				break;
+			bool neg = pending_not, was_quoted = false;
+			pending_not = false;
+			if (q[i] == '-') {
+				neg = true;
+				++i;
+			}
+			std::string field, value;
+			if (i < q.size() && q[i] == '"') {
+				value = quoted();
+				was_quoted = true;
+			} else {
+				value = bare(true);
+			}
+			if (!was_quoted && !value.empty() &&
+			    i < q.size() && q[i] == ':') {
+				std::string name = value;
+				for (auto &c : name)
+					c = HX_tolower(c);
+				++i;
+				if (known(name)) {
+					/* subject: foo is subject:foo */
+					skip_space();
+					field = std::move(name);
+					bool qt = i < q.size() && q[i] == '"';
+					value = qt ? quoted() : bare(false);
+					was_quoted = qt;
+				} else {
+					/* 12:30, http://... are plain text */
+					value += ":" + bare(false);
+				}
+			}
+			if (field.empty() && !neg && !was_quoted) {
+				if (value == "OR") {
+					if (groups.empty() || pending_or)
+						throw unsupported();
+					pending_or = true;
+					continue;
+				} else if (value == "AND") {
+					continue;
+				} else if (value == "NOT") {
+					pending_not = true;
+					continue;
+				}
+			}
+			/* A trailing * means a prefix, substrings cover it */
+			bool star = value.size() > 1 && value.back() == '*';
+			if (!was_quoted && star)
+				value.pop_back();
+			if (value.empty() || ++nterms > max_terms)
+				throw unsupported();
+			auto r = term(field, value);
+			if (neg)
+				r = negate(r);
+			if (pending_or)
+				groups.back().push_back(r);
+			else
+				groups.push_back({r});
+			pending_or = false;
+		}
+		if (pending_or || pending_not)
+			throw unsupported();
+		std::vector<RESTRICTION *> terms;
+		for (const auto &g : groups)
+			terms.push_back(list(RES_OR, g));
+		return terms.empty() ? nullptr : list(RES_AND, terms);
+	}
+};
+
+}
+
 /**
  * @brief      Process FindItem
  *
@@ -2265,7 +2508,11 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 			};
 			auto res1 = request.Restriction ? request.Restriction->build(getId, getEssdn) : nullptr;
 			auto res2 = paging ? paging->restriction(getId) : nullptr;
+			auto res3 = request.QueryString ?
+			            aqs_builder::build(*request.QueryString) :
+			            nullptr;
 			auto newRes = tRestriction::all(res1, res2);
+			newRes = tRestriction::all(newRes, res3);
 			auto newSort = request.SortOrder ? tFieldOrder::build(*request.SortOrder, getId) : nullptr;
 			SORTORDER_SET *newPrivSort;
 			split = limitQuery(shape, newRes, newSort, newPrivSort);

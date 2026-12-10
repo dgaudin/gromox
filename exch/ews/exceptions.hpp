@@ -126,6 +126,7 @@ class EWSError : public DispatchError {
 	ERR(SubscriptionAccessDenied) ///< Trying to access subscription from another user
 	ERR(TimeIntervalTooBig) ///< Free/busy window longer than allowed
 	ERR(TimeZone) ///< Invalid or missing time zone
+	ERR(UnsupportedQueryFilter) ///< QueryString uses unsupported syntax
 	ERR(ValueOutOfRange) ///< Value cannot be interpreted correctly (only applied to dates according to official documentation)
 #undef ERR
 };
@@ -714,6 +715,7 @@ E(3630, "NumberOfOccurrences must be positive");
 E(3631, "recurrence end date is earlier than its start date");
 E(3632, "cannot move distinguished folder");
 E(3633, "watermark is not valid for this subscription");
+E(3634, "unsupported QueryString syntax");
 
 #undef E
 }

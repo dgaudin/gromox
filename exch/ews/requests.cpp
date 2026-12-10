@@ -4427,7 +4427,7 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 		auto &exmdb = ctx.plugin().exmdb;
 		uint32_t tableId = 0, rowCount = 0;
 		if (!exmdb.load_content_table(dir.c_str(), CP_UTF8,
-		    rop_util_make_eid_ex(1, PRIVATE_FID_IPMSUBTREE), nullptr,
+		    eid_t(1, PRIVATE_FID_IPMSUBTREE), nullptr,
 		    TABLE_FLAG_DEPTH | TABLE_FLAG_NONOTIFICATIONS, &res,
 		    nullptr, &tableId, &rowCount))
 			throw EWSError::ItemPropertyRequestFailed(E3639);
@@ -4441,9 +4441,8 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 		uint64_t now = rop_util_current_nttime();
 		uint64_t begin = bt ? bt->toNT() : 0;
 		uint64_t end = et ? et->toNT() : UINT64_MAX;
-		uint64_t deleted = rop_util_make_eid_ex(1,
-		                   PRIVATE_FID_DELETED_ITEMS);
-		uint64_t junk = rop_util_make_eid_ex(1, PRIVATE_FID_JUNK);
+		const uint64_t deleted = eid_t(1, PRIVATE_FID_DELETED_ITEMS);
+		const uint64_t junk = eid_t(1, PRIVATE_FID_JUNK);
 		auto &rem = data.Reminders;
 		auto failed = [] {
 			return EWSError::ItemPropertyRequestFailed(E3639);
@@ -4475,7 +4474,7 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 		for (uint32_t start = 0; start < rowCount; start += chunk) {
 			TARRAY_SET rows{};
 			bool ok = exmdb.query_table(dir.c_str(), nullptr,
-			          CP_UTF8, tableId, cols, start, chunk, &rows);
+			          CP_UTF8, tableId, proptag_cspan{cols}, start, chunk, &rows);
 			if (!ok)
 				throw failed();
 			for (const auto &row : rows)
@@ -4711,7 +4710,7 @@ void process(mMarkAllItemsAsReadRequest &&request, XMLElement *response,
 		for (uint32_t start = 0; start < rowCount; start += chunk) {
 			TARRAY_SET rows{};
 			bool ok = exmdb.query_table(dir.c_str(), username,
-			          CP_ACP, tableId, cols, start, chunk, &rows);
+			          CP_ACP, tableId, proptag_cspan{cols}, start, chunk, &rows);
 			if (!ok)
 				throw failed();
 			for (const auto &row : rows)

@@ -5257,6 +5257,13 @@ void process(mResolveNamesRequest &&request, XMLElement *response, const EWSCont
 
 	const char *unres = strchr(request.UnresolvedEntry.c_str(), ':'); /* CONST-STRCHR-MARKER */
 	unres = unres ? unres + 1 : request.UnresolvedEntry.c_str();
+	/* Blank would otherwise match every entry of the address book */
+	if (unres[strspn(unres, " \t\r\n")] == '\0') {
+		auto none = EWSError::NameResolutionNoResults(E3259);
+		data.ResponseMessages.emplace_back(none);
+		data.serialize(response);
+		return;
+	}
 	request.UnresolvedEntry = gx_utf8_to_punycode(unres);
 
 	/* Try partial matching via address book tree first */

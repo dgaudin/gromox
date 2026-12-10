@@ -4944,8 +4944,17 @@ void process(mSyncFolderHierarchyRequest &&request, XMLElement *response, const 
 		request.SyncFolderId.emplace(tDistinguishedFolderId(Enum::msgfolderroot));
 
 	sSyncState syncState;
-	if (request.SyncState && !request.SyncState->empty())
-		syncState.init(*request.SyncState);
+	try {
+		if (request.SyncState && !request.SyncState->empty())
+			syncState.init(*request.SyncState);
+	} catch (const EWSError &err) {
+		mlog(LV_WARN, "ews: SyncFolderHierarchy of %s: %s",
+			ctx.auth_info().username, err.what());
+		mSyncFolderHierarchyResponse data;
+		data.ResponseMessages.emplace_back(err);
+		data.serialize(response);
+		return;
+	}
 	syncState.convert();
 
 	sFolderSpec folder = ctx.resolveFolder(request.SyncFolderId->FolderId);
@@ -5010,8 +5019,17 @@ void process(mSyncFolderItemsRequest &&request, XMLElement *response, const EWSC
 	sFolderSpec folder = ctx.resolveFolder(request.SyncFolderId.FolderId);
 
 	sSyncState syncState;
-	if (request.SyncState && !request.SyncState->empty())
-		syncState.init(*request.SyncState);
+	try {
+		if (request.SyncState && !request.SyncState->empty())
+			syncState.init(*request.SyncState);
+	} catch (const EWSError &err) {
+		mlog(LV_WARN, "ews: SyncFolderItems of %s: %s",
+			ctx.auth_info().username, err.what());
+		mSyncFolderItemsResponse data;
+		data.ResponseMessages.emplace_back(err);
+		data.serialize(response);
+		return;
+	}
 	syncState.convert();
 
 	if (!folder.target)

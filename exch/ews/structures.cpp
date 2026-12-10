@@ -2168,7 +2168,12 @@ void sSyncState::init(const std::string& data64)
 	EXT_PULL ext_pull;
 	TPROPVAL_ARRAY propvals;
 
-	std::string data = base64_decode(data64);
+	/* base64_decode would turn invalid text into an empty state */
+	std::string data(data64.size(), '\0');
+	size_t len = 0;
+	if (base64nl_decode_sized(data64, data.data(), data.size(), &len) < 0)
+		throw EWSError::InvalidSyncStateData(E3657);
+	data.resize(len);
 
 	seen.clear();
 	given.clear();
@@ -2180,7 +2185,7 @@ void sSyncState::init(const std::string& data64)
 		throw EWSError::InvalidSyncStateData(E3052);
 	ext_pull.init(data.data(), data.size(), EWSContext::alloc, EXT_FLAG_WCOUNT);
 	if (ext_pull.g_tpropval_a(&propvals) != pack_result::ok)
-		return;
+		throw EWSError::InvalidSyncStateData(E3658);
 	for (const auto &pv : propvals) {
 		switch (pv.proptag) {
 		case MetaTagIdsetGiven1:

@@ -739,6 +739,8 @@ E(3653, "a base folder of the search does not exist");
 E(3654, "at most 100 mailboxes per availability request");
 E(3655, "GetFolder batch exceeds ews_max_get_folders, send smaller ones");
 E(3656, "the id is not the one of a message");
+E(3657, "SyncState is not valid base64");
+E(3658, "SyncState cannot be decoded");
 
 #undef E
 }

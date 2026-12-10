@@ -4372,6 +4372,289 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
 }
 
 /**
+ * @brief      Process GetReminders
+ *
+ * Lists the items of the own mailbox with an active reminder, outside
+ * Deleted Items and Junk Email, at most 200 as Exchange does. A
+ * recurring series is listed once, with the reminder of its next
+ * occurrence.
+ *
+ * @param      request   Request data
+ * @param      response  XMLElement to store response in
+ * @param      ctx       Request context
+ */
+void process(mGetRemindersRequest &&request, XMLElement *response,
+    const EWSContext &ctx)
+{
+	using C = EWSContext;
+	/* MS-OXORMDR v16 §3.1.4.6.2: series without further occurrence */
+	static constexpr uint64_t noMoreSignals = 0x0CB34557A3DD4000;
+	static constexpr size_t max_items = 200;
+	static constexpr uint32_t chunk = 1000;
+	response->SetName("m:GetRemindersResponse");
+
+	mGetRemindersResponse data;
+	try {
+		std::string kind = request.ReminderType.value_or("All");
+		if (kind != "All" && kind != "Current" && kind != "Old")
+			throw EWSError::InvalidRequest(E3644);
+		const std::string dir = ctx.auth_info().maildir;
+		auto tag = [&](const PROPERTY_NAME &n, uint16_t type) {
+			return PROP_TAG(type, ctx.getNamedPropId(dir, n));
+		};
+		proptag_t setTag = tag(NtReminderSet, PT_BOOLEAN);
+		tReminder::tags t{tag(NtReminderSignalTime, PT_SYSTIME),
+			tag(NtCommonStart, PT_SYSTIME),
+			tag(NtCommonEnd, PT_SYSTIME),
+			tag(NtLocation, PT_UNICODE),
+			tag(NtGlobalObjectId, PT_BINARY),
+			tag(NtRecurring, PT_BOOLEAN),
+			tag(NtReminderDelta, PT_LONG)};
+		if (PROP_ID(setTag) == 0 || PROP_ID(t.signal) == 0) {
+			/* No item of this store ever had a reminder */
+			data.success();
+			data.serialize(response);
+			return;
+		}
+		auto isSet = C::construct<RESTRICTION_PROPERTY>();
+		isSet->relop = RELOP_EQ;
+		isSet->proptag = setTag;
+		isSet->propval.proptag = setTag;
+		isSet->propval.pvalue = C::construct<uint8_t>(1);
+		RESTRICTION res;
+		res.rt = RES_PROPERTY;
+		res.prop = isSet;
+		auto &exmdb = ctx.plugin().exmdb;
+		uint32_t tableId = 0, rowCount = 0;
+		if (!exmdb.load_content_table(dir.c_str(), CP_UTF8,
+		    rop_util_make_eid_ex(1, PRIVATE_FID_IPMSUBTREE), nullptr,
+		    TABLE_FLAG_DEPTH | TABLE_FLAG_NONOTIFICATIONS, &res,
+		    nullptr, &tableId, &rowCount))
+			throw EWSError::ItemPropertyRequestFailed(E3639);
+		auto cl_tbl = HX::make_scope_exit([&]() {
+			exmdb.unload_table(dir.c_str(), tableId);
+		});
+		const proptag_t cols[] = {PR_ENTRYID, PidTagFolderId,
+			PR_SUBJECT, PR_MESSAGE_CLASS, t.signal, t.start, t.end,
+			t.location, t.goid, t.recur, t.delta};
+		const auto &bt = request.BeginTime, &et = request.EndTime;
+		uint64_t now = rop_util_current_nttime();
+		uint64_t begin = bt ? bt->toNT() : 0;
+		uint64_t end = et ? et->toNT() : UINT64_MAX;
+		uint64_t deleted = rop_util_make_eid_ex(1,
+		                   PRIVATE_FID_DELETED_ITEMS);
+		uint64_t junk = rop_util_make_eid_ex(1, PRIVATE_FID_JUNK);
+		auto &rem = data.Reminders;
+		auto failed = [] {
+			return EWSError::ItemPropertyRequestFailed(E3639);
+		};
+		auto consider = [&](const TPROPVAL_ARRAY &row) {
+			auto fid = row.get<const uint64_t>(PidTagFolderId);
+			auto signal = row.get<const uint64_t>(t.signal);
+			auto eid = row.get<const BINARY>(PR_ENTRYID);
+			if (signal == nullptr || eid == nullptr ||
+			    *signal >= noMoreSignals)
+				return;
+			if (fid != nullptr && (*fid == deleted || *fid == junk))
+				return;
+			if (*signal < begin || *signal > end)
+				return;
+			tReminder r(row, t);
+			bool due = *signal <= now;
+			/* Without an end, as for a flag, it is never past */
+			auto recur = row.get<const uint8_t>(t.recur);
+			bool hasEnd = row.get<const uint64_t>(t.end) != nullptr ||
+			              (recur != nullptr && *recur);
+			bool past = hasEnd && r.EndDate.toNT() < now;
+			if (kind == "Current" && (!due || past))
+				return;
+			if (kind == "Old" && (!due || !past))
+				return;
+			rem.push_back(std::move(r));
+		};
+		for (uint32_t start = 0; start < rowCount; start += chunk) {
+			TARRAY_SET rows{};
+			bool ok = exmdb.query_table(dir.c_str(), nullptr,
+			          CP_UTF8, tableId, cols, start, chunk, &rows);
+			if (!ok)
+				throw failed();
+			for (const auto &row : rows)
+				consider(row);
+		}
+		std::stable_sort(rem.begin(), rem.end(),
+			[](const tReminder &a, const tReminder &b) {
+				return a.ReminderTime.toNT() <
+				       b.ReminderTime.toNT();
+			});
+		size_t max = max_items;
+		auto want = request.MaxItems;
+		if (want && *want >= 0)
+			max = std::min(max, static_cast<size_t>(*want));
+		if (rem.size() > max)
+			rem.erase(rem.begin() + max, rem.end());
+		data.success();
+	} catch (const EWSError &err) {
+		data = mGetRemindersResponse(err);
+	}
+	data.serialize(response);
+}
+
+/**
+ * @brief      Signal time of the next occurrence of a series
+ *
+ * Looks a little ahead first, the expansion of a long window
+ * materializes every occurrence in it.
+ *
+ * @param      ctx    Request context
+ * @param      dir    Store directory
+ * @param      fid    Folder ID of the series
+ * @param      mid    Message ID of the series
+ * @param      after  Occurrences must start after this (NT time)
+ * @param      delta  Reminder delta in minutes
+ *
+ * @return     Signal time, or 4501-01-01 when no occurrence is left
+ */
+static uint64_t nextSeriesSignal(const EWSContext &ctx,
+    const std::string &dir, uint64_t fid, uint64_t mid, uint64_t after,
+    int32_t delta)
+{
+	/* MS-OXORMDR v16 §3.1.4.6.2 */
+	static constexpr uint64_t noMoreSignals = 0x0CB34557A3DD4000;
+	static constexpr time_t windows[] = {62 * 86400, 5 * 366 * 86400};
+	time_t from = rop_util_nttime_to_unix(after) + 1;
+	for (auto span : windows) {
+		sShape shape{tItemResponseShape()};
+		auto items = ctx.expandOccurrences(dir, fid, mid, from,
+		             from + span, shape);
+		uint64_t best = UINT64_MAX;
+		for (const auto &item : items) {
+			auto cal = std::get_if<tCalendarItem>(&item);
+			if (cal == nullptr || !cal->Start)
+				continue;
+			uint64_t start = cal->Start->toNT();
+			/* A moved exception may come before its basedate */
+			if (start > after && start < best)
+				best = start;
+		}
+		if (best != UINT64_MAX)
+			return best - int64_t{delta} * 600000000;
+	}
+	return noMoreSignals;
+}
+
+/**
+ * @brief      Process PerformReminderAction
+ *
+ * Snooze moves the reminder to NewReminderTime. Dismiss turns the
+ * reminder off, or moves a series on to its next occurrence that has
+ * not started yet.
+ *
+ * @param      request   Request data
+ * @param      response  XMLElement to store response in
+ * @param      ctx       Request context
+ */
+void process(mPerformReminderActionRequest &&request, XMLElement *response,
+    const EWSContext &ctx)
+{
+	using C = EWSContext;
+	response->SetName("m:PerformReminderActionResponse");
+
+	mPerformReminderActionResponse data;
+	try {
+		auto &exmdb = ctx.plugin().exmdb;
+		for (const auto &action : request.ReminderItemActions) {
+			const auto &iid = action.ItemId.Id;
+			C::assertIdType(action.ItemId.type, tItemId::ID_ITEM);
+			sMessageEntryId meid(iid.data(), iid.size());
+			uint64_t mid = meid.messageId();
+			sFolderSpec folder = ctx.resolveFolder(meid);
+			std::string dir = ctx.getDir(folder);
+			/* The message must be in the folder of the rights */
+			ctx.validate(dir, meid);
+			auto rights = ctx.permissions(dir, folder.folderId);
+			if (!(rights & frightsEditAny))
+				throw EWSError::AccessDenied(E3640);
+			ctx.assertCanReadPrivate(dir, folder, rights, mid);
+			auto tag = [&](const PROPERTY_NAME &n, uint16_t type) {
+				auto pid = ctx.getNamedPropId(dir, n, true);
+				return PROP_TAG(type, pid);
+			};
+			proptag_t setTag = tag(NtReminderSet, PT_BOOLEAN);
+			proptag_t sgTag = tag(NtReminderSignalTime, PT_SYSTIME);
+			proptag_t recurTag = tag(NtRecurring, PT_BOOLEAN);
+			proptag_t deltaTag = tag(NtReminderDelta, PT_LONG);
+			const proptag_t tags[] = {sgTag, recurTag, deltaTag};
+			auto props = ctx.getItemProps(dir, mid, tags);
+			sShape shape;
+			auto setFlag = [&](uint8_t v) {
+				shape.write(TAGGED_PROPVAL{setTag,
+					C::construct<uint8_t>(v)});
+			};
+			auto setSignal = [&](uint64_t v) {
+				shape.write(TAGGED_PROPVAL{sgTag,
+					C::construct<uint64_t>(v)});
+			};
+			const auto &kind = action.ActionType;
+			if (kind == "Snooze") {
+				const auto &when = action.NewReminderTime;
+				if (!when)
+					throw EWSError::InvalidRequest(E3641);
+				setSignal(when->toNT());
+				setFlag(1);
+			} else if (kind == "Dismiss") {
+				auto recur = props.get<const uint8_t>(recurTag);
+				auto sig = props.get<const uint64_t>(sgTag);
+				int32_t d = tReminder::sane_delta(
+				            props.get<const int32_t>(deltaTag));
+				bool series = recur != nullptr && *recur &&
+				              sig != nullptr;
+				if (!series) {
+					setFlag(0);
+				} else try {
+					/*
+					 * Skip the dismissed occurrence and
+					 * any already begun, which a stale
+					 * signal would bring back one by one.
+					 */
+					uint64_t occ = *sig;
+					occ += int64_t{d} * 600000000;
+					occ = std::max(occ,
+					      rop_util_current_nttime());
+					setSignal(nextSeriesSignal(ctx, dir,
+						folder.folderId, mid, occ, d));
+				} catch (const EWSError &) {
+					/* Unreadable recurrence, stop */
+					setFlag(0);
+				}
+			} else {
+				throw EWSError::InvalidRequest(E3642);
+			}
+			ctx.updated(dir, meid, shape);
+			const TPROPVAL_ARRAY propArray = shape.write();
+			PROBLEM_ARRAY problems;
+			if (!exmdb.set_message_properties(dir.c_str(),
+			    ctx.effectiveUser(folder), CP_ACP, mid,
+			    &propArray, &problems))
+				throw EWSError::ItemSave(E3643);
+			/* Hand back the new change key */
+			static constexpr proptag_t ckTags[] = {PR_CHANGE_KEY};
+			auto ck = ctx.getItemProps(dir, mid, ckTags);
+			auto &ids = data.UpdatedItemIds;
+			auto &done = ids.emplace_back(action.ItemId);
+			if (auto bin = ck.get<const BINARY>(PR_CHANGE_KEY))
+				done.ChangeKey.emplace(bin);
+		}
+		data.success();
+	} catch (const EWSError &err) {
+		/* Report what was already written along with the error */
+		auto done = std::move(data.UpdatedItemIds);
+		data = mPerformReminderActionResponse(err);
+		data.UpdatedItemIds = std::move(done);
+	}
+	data.serialize(response);
+}
+
+/**
  * @brief      Process MarkAllItemsAsRead
  *
  * Set the read state of every item in the given folders. Items the user

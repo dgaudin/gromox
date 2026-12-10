@@ -4307,6 +4307,88 @@ struct mGetUserOofSettingsResponse {
 };
 
 /**
+ * Types.xsd ReminderType
+ */
+struct tReminder : public NS_EWS_Types {
+	static constexpr char NAME[] = "Reminder";
+
+	/* Columns a reminder is built from, resolved per store */
+	struct tags {
+		proptag_t signal, start, end, location, goid, recur, delta;
+	};
+	tReminder(const TPROPVAL_ARRAY &, const tags &);
+
+	static int32_t sane_delta(const int32_t *);
+
+	std::string Subject;
+	std::optional<std::string> Location;
+	sTimePoint ReminderTime;
+	sTimePoint StartDate;
+	sTimePoint EndDate;
+	tItemId ItemId;
+	std::string ReminderGroup;
+	std::string UID;
+
+	void serialize(tinyxml2::XMLElement *) const;
+};
+
+/**
+ * Types.xsd ReminderItemActionType
+ */
+struct tReminderItemAction {
+	static constexpr char NAME[] = "ReminderItemAction";
+
+	explicit tReminderItemAction(const tinyxml2::XMLElement *);
+
+	std::string ActionType;
+	tItemId ItemId;
+	std::optional<sTimePoint> NewReminderTime;
+};
+
+/**
+ * Messages.xsd GetRemindersType
+ */
+struct mGetRemindersRequest {
+	explicit mGetRemindersRequest(const tinyxml2::XMLElement *);
+
+	std::optional<sTimePoint> BeginTime;
+	std::optional<sTimePoint> EndTime;
+	std::optional<int32_t> MaxItems;
+	std::optional<std::string> ReminderType;
+};
+
+/**
+ * Messages.xsd GetRemindersResponseMessageType
+ */
+struct mGetRemindersResponse : public mResponseMessageType {
+	using mResponseMessageType::mResponseMessageType;
+
+	std::vector<tReminder> Reminders;
+
+	void serialize(tinyxml2::XMLElement *) const;
+};
+
+/**
+ * Messages.xsd PerformReminderActionType
+ */
+struct mPerformReminderActionRequest {
+	explicit mPerformReminderActionRequest(const tinyxml2::XMLElement *);
+
+	std::vector<tReminderItemAction> ReminderItemActions;
+};
+
+/**
+ * Messages.xsd PerformReminderActionResponseMessageType
+ */
+struct mPerformReminderActionResponse : public mResponseMessageType {
+	using mResponseMessageType::mResponseMessageType;
+
+	std::vector<tItemId> UpdatedItemIds;
+
+	void serialize(tinyxml2::XMLElement *) const;
+};
+
+/**
  * Messages.xsd:2785
  */
 struct mMarkAllItemsAsReadRequest {

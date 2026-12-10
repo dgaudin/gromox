@@ -2208,6 +2208,48 @@ void mConvertIdResponseMessage::serialize(tinyxml2::XMLElement *xml) const
 		altid->SetAttribute("xsi:type", "t:AlternateIdType");
 }
 
+void tReminder::serialize(tinyxml2::XMLElement *xml) const
+{
+	XMLDUMPT(Subject);
+	XMLDUMPT(Location);
+	XMLDUMPT(ReminderTime);
+	XMLDUMPT(StartDate);
+	XMLDUMPT(EndDate);
+	XMLDUMPT(ItemId);
+	XMLDUMPT(ReminderGroup);
+	XMLDUMPT(UID);
+}
+
+tReminderItemAction::tReminderItemAction(const tinyxml2::XMLElement *xml) :
+	XMLINIT(ActionType),
+	XMLINIT(ItemId),
+	XMLINIT(NewReminderTime)
+{}
+
+mGetRemindersRequest::mGetRemindersRequest(const tinyxml2::XMLElement *xml) :
+	XMLINIT(BeginTime),
+	XMLINIT(EndTime),
+	XMLINIT(MaxItems),
+	XMLINIT(ReminderType)
+{}
+
+void mGetRemindersResponse::serialize(tinyxml2::XMLElement *xml) const
+{
+	mResponseMessageType::serialize(xml);
+	XMLDUMPM(Reminders);
+}
+
+mPerformReminderActionRequest::mPerformReminderActionRequest(
+    const tinyxml2::XMLElement *xml) :
+	XMLINIT(ReminderItemActions)
+{}
+
+void mPerformReminderActionResponse::serialize(tinyxml2::XMLElement *xml) const
+{
+	mResponseMessageType::serialize(xml);
+	XMLDUMPM(UpdatedItemIds);
+}
+
 mMarkAllItemsAsReadRequest::mMarkAllItemsAsReadRequest(
     const tinyxml2::XMLElement *xml) :
 	XMLINIT(ReadFlag),

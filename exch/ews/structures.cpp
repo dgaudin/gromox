@@ -2394,6 +2394,72 @@ sFolder tBaseFolderType::create(const sShape& shape)
 ///////////////////////////////////////////////////////////////////////////////
 
 /**
+ * @brief      Build a reminder from a content table row
+ *
+ * Start and end fall back to the reminder time when the item has none,
+ * as for a flagged message without dates. The dates of a series are
+ * those of the occurrence the reminder is set for.
+ *
+ * @param      row   Row with PR_ENTRYID, PR_SUBJECT, PR_MESSAGE_CLASS and
+ *                   the columns named in @t
+ * @param      t     Named property tags of the store
+ */
+tReminder::tReminder(const TPROPVAL_ARRAY &row, const tags &t) :
+	ReminderTime(sTimePoint::fromNT(*row.get<const uint64_t>(t.signal))),
+	StartDate(ReminderTime), EndDate(ReminderTime),
+	ItemId(sBase64Binary(row.get<const BINARY>(PR_ENTRYID)),
+	       tItemId::ID_ITEM)
+{
+	if (auto v = row.get<const char>(PR_SUBJECT))
+		Subject = v;
+	auto loc = row.get<const char>(t.location);
+	if (loc != nullptr && *loc != '\0')
+		Location.emplace(loc);
+	auto start = row.get<const uint64_t>(t.start);
+	auto end = row.get<const uint64_t>(t.end);
+	auto recur = row.get<const uint8_t>(t.recur);
+	if (recur != nullptr && *recur) {
+		/* The master carries the dates of the first occurrence */
+		auto delta = sane_delta(row.get<const int32_t>(t.delta));
+		uint64_t occ = ReminderTime.toNT() +
+		               int64_t{delta} * 600000000;
+		StartDate = sTimePoint::fromNT(occ);
+		EndDate = StartDate;
+		if (start != nullptr && end != nullptr && *end >= *start)
+			EndDate = sTimePoint::fromNT(occ + (*end - *start));
+	} else {
+		if (start != nullptr)
+			StartDate = sTimePoint::fromNT(*start);
+		if (end != nullptr)
+			EndDate = sTimePoint::fromNT(*end);
+	}
+	auto cls = row.get<const char>(PR_MESSAGE_CLASS);
+	bool appt = class_match_prefix(cls, "IPM.Appointment") == 0 ||
+	            class_match_prefix(cls, "IPM.Schedule.Meeting") == 0;
+	ReminderGroup = appt ? "Calendar" : "Task";
+	auto goid = row.get<const BINARY>(t.goid);
+	if (goid != nullptr && goid->cb > 0)
+		UID = goid_to_uid(*goid);
+}
+
+/**
+ * @brief      Reminder delta in minutes, made usable
+ *
+ * PidLidReminderDelta may be missing, hold 0x5AE980E1 for "use the
+ * default" or carry a nonsensical value. All of these become the 15
+ * minutes Outlook uses by default.
+ *
+ * @param      d     Stored delta or nullptr
+ *
+ * @return     Delta between 0 and one year
+ */
+int32_t tReminder::sane_delta(const int32_t *d)
+{
+	static constexpr int32_t fallback = 15, max = 366 * 24 * 60;
+	return d == nullptr || *d < 0 || *d > max ? fallback : *d;
+}
+
+/**
  * @brief      Create item id from binary data
  *
  * When providing the special IdType `ID_GUESS`, attempts to guess the correct

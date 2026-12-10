@@ -98,6 +98,7 @@ class EWSError : public DispatchError {
 	ERR(InvalidPercentCompleteValue) ///< PercentComplete outside 0 to 100
 	ERR(InvalidPropertySet) ///< Property cannot be set on this item
 	ERR(InvalidRecipients) ///< Recipient list is malformed
+	ERR(InvalidRequest) ///< Request is malformed or contains invalid values
 	ERR(InvalidRestriction) ///< Restriction cannot be deserialized
 	ERR(InvalidRoutingType) ///< RoutingType holds an unrecognized value
 	ERR(InvalidSendItemSaveSettings) ///< Specifying target folder when not saving
@@ -720,6 +721,12 @@ E(3635, "push subscriptions are not supported, use pull or streaming");
 E(3636, "no permission to change the read state of the items in this folder");
 E(3637, "failed to load the items of the folder");
 E(3638, "failed to change the read state of an item");
+E(3639, "failed to load the reminders");
+E(3640, "no permission to change the reminder of this item");
+E(3641, "Snooze requires NewReminderTime");
+E(3642, "unknown reminder action");
+E(3643, "failed to update the reminder");
+E(3644, "unknown ReminderType");
 
 #undef E
 }

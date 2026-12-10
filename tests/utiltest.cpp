@@ -1302,6 +1302,8 @@ static int t_rfc822_years()
 	return EXIT_SUCCESS;
 }
 
+static int t_xml_attrs();
+
 static int runner()
 {
 	if (t_cookie_jar() != 0)

@@ -121,6 +121,8 @@ static constexpr char
 	public_folder[] = "Public Folder",
 	public_folder_email[] = "public.folder.root@";
 static constexpr size_t soap_max_entries = 100;
+/* Far above what any Autodiscover element carries */
+static constexpr size_t max_xml_attrs = 64;
 static unsigned int ok_code = 200, bad_address_code = 501;
 static constexpr char bad_address_msg[] = "Bad Address";
 static unsigned int invalid_request_code = 600;
@@ -348,7 +350,9 @@ http_status OxdiscoPlugin::proc(int ctx_id, const void *content, uint64_t len) t
 	if (auth_info.auth_status != http_status::ok)
 		return http_status::unauthorized;
 	XMLDocument doc;
-	if (doc.Parse(static_cast<const char *>(content), len) != XML_SUCCESS)
+	auto text = static_cast<const char *>(content);
+	if (!xml_attrs_within(std::string_view(text, len), max_xml_attrs) ||
+	    doc.Parse(text, len) != XML_SUCCESS)
 		return die(ctx_id, invalid_request_code, invalid_request_msg);
 
 	auto root = doc.RootElement();
@@ -1390,7 +1394,9 @@ http_status OxdiscoPlugin::resp_soap(int ctx_id, const char *actor,
     const void *content, uint64_t len) const
 {
 	XMLDocument doc;
-	if (doc.Parse(static_cast<const char *>(content), len) != XML_SUCCESS)
+	auto text = static_cast<const char *>(content);
+	if (!xml_attrs_within(std::string_view(text, len), max_xml_attrs) ||
+	    doc.Parse(text, len) != XML_SUCCESS)
 		return soap_fault(ctx_id, "The request is not well-formed XML.");
 	if (request_logging > 0)
 		mlog(LV_DEBUG, "[oxdisco] incoming: %.*s",

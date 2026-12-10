@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <gromox/defs.h>
+#include <gromox/util.hpp>
 
 #include "exceptions.hpp"
 #include "soaputil.hpp"
@@ -50,6 +51,11 @@ Envelope::Envelope(const VersionInfo &ver, bool with_decl)
  */
 Envelope::Envelope(const char* content, size_t nBytes)
 {
+	/* No EWS element comes anywhere near this many attributes */
+	static constexpr size_t max_attrs = 64;
+	if (!gromox::xml_attrs_within(std::string_view(content, nBytes),
+	    max_attrs))
+		throw SOAPError("Too many attributes");
 	if (doc.Parse(content, nBytes) != XML_SUCCESS)
 		throw SOAPError("Invalid XML");
 	XMLElement *envelope = doc.RootElement();

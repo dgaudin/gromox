@@ -9,6 +9,7 @@
 #include <ctime>
 #include <filesystem>
 #include <limits>
+#include <string>
 #include <vector>
 #include <unistd.h>
 #include <libHX/endian.h>
@@ -1320,6 +1321,7 @@ static int runner()
 		t_wildcard, t_utf8_prefix, t_eidcvt, t_cvidx, t_fwd_notif_rcpt, t_bin2cstr, t_log_escape,
 		t_string, t_midstr, t_unfold, t_time, t_tzdef, t_floating_dt, t_essdn, t_fb_recur,
 		t_res_mvprop, t_srchkey_words, t_array_growth, t_rfc822_years, t_stream_skip,
+		t_xml_attrs,
 	};
 	for (auto f : fct) {
 		auto ret = f();
@@ -1327,6 +1329,30 @@ static int runner()
 			return ret;
 	}
 	t_respool();
+	return EXIT_SUCCESS;
+}
+
+static int t_xml_attrs()
+{
+	std::string many;
+	for (unsigned int i = 0; i < 70; ++i)
+		many += " a" + std::to_string(i) + "=\"v\"";
+	assert(xml_attrs_within("<a x=\"1\" y='2'>t=u=v</a>", 2));
+	assert(!xml_attrs_within("<a x=\"1\" y='2' z=\"3\"/>", 2));
+	assert(xml_attrs_within("<a x=\"=====\" y='>='/>", 2));
+	assert(!xml_attrs_within("<e" + many + "/>", 64));
+	assert(!xml_attrs_within("<e></e" + many + ">", 64));
+	assert(xml_attrs_within("<!--" + many + "--><e/>", 64));
+	assert(xml_attrs_within("<![CDATA[<e" + many + ">]]>", 64));
+	assert(xml_attrs_within("<?xml" + many + "?><e/>", 64));
+	/* tinyxml2 does not end these where a naive scan would */
+	assert(!xml_attrs_within("<!--> <b q=\" --><e" + many + "/>", 64));
+	assert(!xml_attrs_within("<!---> <b q=\" --><e" + many + "/>", 64));
+	assert(!xml_attrs_within("<?xml > <b q=\" ?><e" + many + "/>", 64));
+	assert(!xml_attrs_within("<?> <b q=\" ?><e" + many + "/>", 64));
+	assert(xml_attrs_within("<e a=\"", 64));
+	assert(xml_attrs_within("<!--", 64));
+	assert(xml_attrs_within("", 64));
 	return EXIT_SUCCESS;
 }
 

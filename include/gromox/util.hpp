@@ -111,6 +111,7 @@ struct GX_EXPORT xpg_locale {
 extern GX_EXPORT void *zalloc(size_t);
 extern GX_EXPORT uint32_t rand();
 extern GX_EXPORT bool parse_bool(const char *s);
+extern GX_EXPORT bool xml_attrs_within(std::string_view doc, size_t max);
 extern GX_EXPORT std::optional<bool> parse_bool_strict(const char *s);
 extern GX_EXPORT std::string bin2cstr(std::string_view);
 extern GX_EXPORT std::string bin2txt(std::string_view);

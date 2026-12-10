@@ -890,6 +890,57 @@ static inline bool qp_nonprintable(unsigned char c)
 
 namespace gromox {
 
+/**
+ * Check that no element of an XML document has more than @max attributes.
+ *
+ * tinyxml2 compares every new attribute with all previous ones of its
+ * element, so parsing costs the square of their number. This scan is
+ * linear. It has to split the document like the tokenizer of tinyxml2,
+ * or attributes could hide from it: comments end at "-->" and
+ * declarations at "?>", both searched past their opening, CDATA
+ * sections end at "]]>" and anything else in "<!" at ">".
+ */
+bool xml_attrs_within(std::string_view x, size_t max)
+{
+	size_t i = 0;
+	auto skip = [&](size_t open, std::string_view term) {
+		auto e = x.find(term, i + open);
+		i = e == x.npos ? x.size() : e + term.size();
+	};
+	while ((i = x.find('<', i)) != x.npos) {
+		auto rest = x.substr(++i);
+		if (rest.starts_with("?")) {
+			skip(1, "?>");
+			continue;
+		} else if (rest.starts_with("!--")) {
+			skip(3, "-->");
+			continue;
+		} else if (rest.starts_with("![CDATA[")) {
+			skip(8, "]]>");
+			continue;
+		} else if (rest.starts_with("!")) {
+			skip(1, ">");
+			continue;
+		}
+		size_t attrs = 0;
+		char quote = '\0';
+		for (; i < x.size(); ++i) {
+			char c = x[i];
+			if (quote != '\0') {
+				if (c == quote)
+					quote = '\0';
+			} else if (c == '"' || c == '\'') {
+				quote = c;
+			} else if (c == '=' && ++attrs > max) {
+				return false;
+			} else if (c == '>') {
+				break;
+			}
+		}
+	}
+	return true;
+}
+
 void *zalloc(size_t z)
 {
 	return calloc(1, z);

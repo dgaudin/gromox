@@ -4307,6 +4307,35 @@ struct mGetUserOofSettingsResponse {
 };
 
 /**
+ * Messages.xsd:2785
+ */
+struct mMarkAllItemsAsReadRequest {
+	explicit mMarkAllItemsAsReadRequest(const tinyxml2::XMLElement *);
+
+	bool ReadFlag;
+	bool SuppressReadReceipts;
+	std::vector<sFolderId> FolderIds;
+};
+
+/**
+ * Messages.xsd:2799
+ */
+struct mMarkAllItemsAsReadResponseMessage : public mResponseMessageType {
+	static constexpr char NAME[] = "MarkAllItemsAsReadResponseMessage";
+
+	using mResponseMessageType::mResponseMessageType;
+};
+
+/**
+ * Messages.xsd:2795
+ */
+struct mMarkAllItemsAsReadResponse {
+	std::vector<mMarkAllItemsAsReadResponseMessage> ResponseMessages;
+
+	void serialize(tinyxml2::XMLElement *) const;
+};
+
+/**
  * Messages.xsd:1968
  */
 struct mMarkAsJunkRequest {

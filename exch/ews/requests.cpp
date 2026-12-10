@@ -4372,6 +4372,84 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
 }
 
 /**
+ * @brief      Process MarkAllItemsAsRead
+ *
+ * Set the read state of every item in the given folders. Items the user
+ * may not see, private items of a delegated folder, are left alone.
+ *
+ * @param      request   Request data
+ * @param      response  XMLElement to store response in
+ * @param      ctx       Request context
+ */
+void process(mMarkAllItemsAsReadRequest &&request, XMLElement *response,
+    const EWSContext &ctx)
+{
+	response->SetName("m:MarkAllItemsAsReadResponse");
+
+	mMarkAllItemsAsReadResponse data;
+	data.ResponseMessages.reserve(request.FolderIds.size());
+	auto &exmdb = ctx.plugin().exmdb;
+	bool want = request.ReadFlag;
+	for (const sFolderId &folderId : request.FolderIds) try {
+		sFolderSpec folder = ctx.resolveFolder(folderId);
+		std::string dir = ctx.getDir(folder);
+		auto rights = ctx.permissions(dir, folder.folderId);
+		if (!(rights & frightsEditAny))
+			throw EWSError::AccessDenied(E3636);
+		bool seePrivate = ctx.seesPrivateItems(dir, folder, rights);
+		const char *username = ctx.effectiveUser(folder);
+		uint32_t tableId = 0, rowCount = 0;
+		if (!exmdb.load_content_table(dir.c_str(), CP_ACP,
+		    folder.folderId, username, TABLE_FLAG_NONOTIFICATIONS,
+		    nullptr, nullptr, &tableId, &rowCount))
+			throw EWSError::ItemPropertyRequestFailed(E3637);
+		auto cl_tbl = HX::make_scope_exit([&]() {
+			exmdb.unload_table(dir.c_str(), tableId);
+		});
+		static constexpr proptag_t cols[] =
+			{PidTagMid, PR_READ, PR_SENSITIVITY};
+		static constexpr uint32_t chunk = 1000;
+		std::vector<uint64_t> todo;
+		auto failed = [] {
+			return EWSError::ItemPropertyRequestFailed(E3637);
+		};
+		auto consider = [&](const TPROPVAL_ARRAY &row) {
+			auto mid = row.get<const uint64_t>(PidTagMid);
+			auto read = row.get<const uint8_t>(PR_READ);
+			auto sens = row.get<const uint32_t>(PR_SENSITIVITY);
+			if (mid == nullptr)
+				return;
+			if (!seePrivate && sens != nullptr &&
+			    *sens == SENSITIVITY_PRIVATE)
+				return;
+			if ((read != nullptr && *read != 0) != want)
+				todo.push_back(*mid);
+		};
+		for (uint32_t start = 0; start < rowCount; start += chunk) {
+			TARRAY_SET rows{};
+			bool ok = exmdb.query_table(dir.c_str(), username,
+			          CP_ACP, tableId, cols, start, chunk, &rows);
+			if (!ok)
+				throw failed();
+			for (const auto &row : rows)
+				consider(row);
+		}
+		for (auto mid : todo) {
+			uint64_t read_cn;
+			if (!exmdb.set_message_read_state(dir.c_str(), username,
+			    mid, want, &read_cn))
+				throw EWSError::ItemSave(E3638);
+			if (want && !request.SuppressReadReceipts)
+				ctx.notifyReadReceipt(dir, mid);
+		}
+		data.ResponseMessages.emplace_back().success();
+	} catch (const EWSError &err) {
+		data.ResponseMessages.emplace_back(err);
+	}
+	data.serialize(response);
+}
+
+/**
  * @brief      Process MarkAsJunk
  *
  * Moves item(s) to or from the Junk Email folder (IsJunk selects the

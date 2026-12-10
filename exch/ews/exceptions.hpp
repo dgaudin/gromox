@@ -717,6 +717,9 @@ E(3632, "cannot move distinguished folder");
 E(3633, "watermark is not valid for this subscription");
 E(3634, "unsupported QueryString syntax");
 E(3635, "push subscriptions are not supported, use pull or streaming");
+E(3636, "no permission to change the read state of the items in this folder");
+E(3637, "failed to load the items of the folder");
+E(3638, "failed to change the read state of an item");
 
 #undef E
 }

@@ -2208,6 +2208,18 @@ void mConvertIdResponseMessage::serialize(tinyxml2::XMLElement *xml) const
 		altid->SetAttribute("xsi:type", "t:AlternateIdType");
 }
 
+mMarkAllItemsAsReadRequest::mMarkAllItemsAsReadRequest(
+    const tinyxml2::XMLElement *xml) :
+	XMLINIT(ReadFlag),
+	XMLINIT(SuppressReadReceipts),
+	XMLINIT(FolderIds)
+{}
+
+void mMarkAllItemsAsReadResponse::serialize(tinyxml2::XMLElement *xml) const
+{
+	XMLDUMPM(ResponseMessages);
+}
+
 mMarkAsJunkRequest::mMarkAsJunkRequest(const tinyxml2::XMLElement *xml) :
 	XMLINIT(ItemIds),
 	XMLINITA(IsJunk),

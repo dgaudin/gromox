@@ -195,7 +195,7 @@ class EWSPlugin {
 
 	static const std::unordered_map<std::string, Handler> requestMap;
 
-	static http_status fault(detail::ContextKey, http_status, const std::string_view);
+	http_status fault(detail::ContextKey, http_status, const std::string_view);
 
 	mutable std::mutex subscriptionLock;
 	mutable std::unordered_map<detail::ExmdbSubscriptionKey, detail::SubscriptionKey> subscriptions;

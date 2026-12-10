@@ -4372,12 +4372,60 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
 }
 
 /**
+ * @brief      Folders whose items can carry an active reminder
+ *
+ * exmdb content tables have no depth, so GetReminders walks the folders
+ * below the IPM subtree, minus Deleted Items, Junk Email and their
+ * subfolders. The hierarchy table lists parents before children.
+ *
+ * @param      ctx   Request context
+ * @param      dir   Store directory
+ *
+ * @return     Folder IDs, the IPM subtree first
+ */
+static std::vector<uint64_t> reminderFolders(const EWSContext &ctx,
+    const std::string &dir)
+{
+	auto &exmdb = ctx.plugin().exmdb;
+	uint64_t ipm = eid_t(1, PRIVATE_FID_IPMSUBTREE);
+	uint32_t tid = 0, count = 0;
+	if (!exmdb.load_hierarchy_table(dir.c_str(), ipm, nullptr,
+	    TABLE_FLAG_DEPTH, nullptr, &tid, &count))
+		throw EWSError::ItemPropertyRequestFailed(E3639);
+	auto cl_tbl = HX::make_scope_exit([&]() {
+		exmdb.unload_table(dir.c_str(), tid);
+	});
+	static constexpr proptag_t cols[] =
+		{PidTagFolderId, PidTagParentFolderId};
+	TARRAY_SET rows{};
+	if (count > 0 && !exmdb.query_table(dir.c_str(), nullptr, CP_UTF8,
+	    tid, proptag_cspan{cols}, 0, count, &rows))
+		throw EWSError::ItemPropertyRequestFailed(E3639);
+	std::unordered_set<uint64_t> skip{
+		eid_t(1, PRIVATE_FID_DELETED_ITEMS),
+		eid_t(1, PRIVATE_FID_JUNK)};
+	std::vector<uint64_t> fids{ipm};
+	for (const auto &row : rows) {
+		auto fid = row.get<const uint64_t>(PidTagFolderId);
+		auto parent = row.get<const uint64_t>(PidTagParentFolderId);
+		if (fid == nullptr)
+			continue;
+		if (skip.contains(*fid) ||
+		    (parent != nullptr && skip.contains(*parent)))
+			skip.insert(*fid);
+		else
+			fids.push_back(*fid);
+	}
+	return fids;
+}
+
+/**
  * @brief      Process GetReminders
  *
  * Lists the items of the own mailbox with an active reminder, outside
- * Deleted Items and Junk Email, at most 200 as Exchange does. A
- * recurring series is listed once, with the reminder of its next
- * occurrence.
+ * Deleted Items, Junk Email and their subfolders, at most 200 as
+ * Exchange does. A recurring series is listed once, with the reminder
+ * of its next occurrence.
  *
  * @param      request   Request data
  * @param      response  XMLElement to store response in
@@ -4425,36 +4473,23 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 		res.rt = RES_PROPERTY;
 		res.prop = isSet;
 		auto &exmdb = ctx.plugin().exmdb;
-		uint32_t tableId = 0, rowCount = 0;
-		if (!exmdb.load_content_table(dir.c_str(), CP_UTF8,
-		    eid_t(1, PRIVATE_FID_IPMSUBTREE), nullptr,
-		    TABLE_FLAG_DEPTH | TABLE_FLAG_NONOTIFICATIONS, &res,
-		    nullptr, &tableId, &rowCount))
-			throw EWSError::ItemPropertyRequestFailed(E3639);
-		auto cl_tbl = HX::make_scope_exit([&]() {
-			exmdb.unload_table(dir.c_str(), tableId);
-		});
-		const proptag_t cols[] = {PR_ENTRYID, PidTagFolderId,
-			PR_SUBJECT, PR_MESSAGE_CLASS, t.signal, t.start, t.end,
+		auto failed = [] {
+			return EWSError::ItemPropertyRequestFailed(E3639);
+		};
+		auto fids = reminderFolders(ctx, dir);
+		const proptag_t cols[] = {PR_ENTRYID, PR_SUBJECT,
+			PR_MESSAGE_CLASS, t.signal, t.start, t.end,
 			t.location, t.goid, t.recur, t.delta};
 		const auto &bt = request.BeginTime, &et = request.EndTime;
 		uint64_t now = rop_util_current_nttime();
 		uint64_t begin = bt ? bt->toNT() : 0;
 		uint64_t end = et ? et->toNT() : UINT64_MAX;
-		const uint64_t deleted = eid_t(1, PRIVATE_FID_DELETED_ITEMS);
-		const uint64_t junk = eid_t(1, PRIVATE_FID_JUNK);
 		auto &rem = data.Reminders;
-		auto failed = [] {
-			return EWSError::ItemPropertyRequestFailed(E3639);
-		};
 		auto consider = [&](const TPROPVAL_ARRAY &row) {
-			auto fid = row.get<const uint64_t>(PidTagFolderId);
 			auto signal = row.get<const uint64_t>(t.signal);
 			auto eid = row.get<const BINARY>(PR_ENTRYID);
 			if (signal == nullptr || eid == nullptr ||
 			    *signal >= noMoreSignals)
-				return;
-			if (fid != nullptr && (*fid == deleted || *fid == junk))
 				return;
 			if (*signal < begin || *signal > end)
 				return;
@@ -4462,7 +4497,8 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 			bool due = *signal <= now;
 			/* Without an end, as for a flag, it is never past */
 			auto recur = row.get<const uint8_t>(t.recur);
-			bool hasEnd = row.get<const uint64_t>(t.end) != nullptr ||
+			auto rend = row.get<const uint64_t>(t.end);
+			bool hasEnd = rend != nullptr ||
 			              (recur != nullptr && *recur);
 			bool past = hasEnd && r.EndDate.toNT() < now;
 			if (kind == "Current" && (!due || past))
@@ -4471,15 +4507,27 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 				return;
 			rem.push_back(std::move(r));
 		};
-		for (uint32_t start = 0; start < rowCount; start += chunk) {
-			TARRAY_SET rows{};
-			bool ok = exmdb.query_table(dir.c_str(), nullptr,
-			          CP_UTF8, tableId, proptag_cspan{cols}, start, chunk, &rows);
-			if (!ok)
+		auto scan = [&](uint64_t fid) {
+			uint32_t tid = 0, count = 0;
+			if (!exmdb.load_content_table(dir.c_str(), CP_UTF8, fid,
+			    nullptr, TABLE_FLAG_NONOTIFICATIONS, &res, nullptr,
+			    &tid, &count))
 				throw failed();
-			for (const auto &row : rows)
-				consider(row);
-		}
+			auto cl_tbl = HX::make_scope_exit([&]() {
+				exmdb.unload_table(dir.c_str(), tid);
+			});
+			for (uint32_t i = 0; i < count; i += chunk) {
+				TARRAY_SET rows{};
+				if (!exmdb.query_table(dir.c_str(), nullptr,
+				    CP_UTF8, tid, proptag_cspan{cols}, i, chunk,
+				    &rows))
+					throw failed();
+				for (const auto &row : rows)
+					consider(row);
+			}
+		};
+		for (auto fid : fids)
+			scan(fid);
 		std::stable_sort(rem.begin(), rem.end(),
 			[](const tReminder &a, const tReminder &b) {
 				return a.ReminderTime.toNT() <

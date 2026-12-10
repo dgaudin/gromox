@@ -104,6 +104,7 @@ class EWSError : public DispatchError {
 	ERR(InvalidSubscription) ///< Subscription expired
 	ERR(InvalidSubscriptionRequest) ///< Inconsistent subscription request
 	ERR(InvalidSyncStateData) ///< Transmitted SyncState is invalid
+	ERR(InvalidWatermark) ///< Foreign or out of range watermark
 	ERR(IrresolvableConflict) ///< UpdateItem change key is not current
 	ERR(ItemCorrupt) ///< Item could not be loaded properly
 	ERR(ItemNotFound) ///< Requested message object does not exist
@@ -712,6 +713,7 @@ E(3629, "invalid FractionalPageView: Denominator must be positive and Numerator 
 E(3630, "NumberOfOccurrences must be positive");
 E(3631, "recurrence end date is earlier than its start date");
 E(3632, "cannot move distinguished folder");
+E(3633, "watermark is not valid for this subscription");
 
 #undef E
 }

@@ -737,14 +737,17 @@ int EWSContext::notify()
 	bool moreAny = false;
 	for (const auto &subscription : nctx.nct_subs) {
 		try {
-			auto[events, more] = getEvents(subscription);
+			auto [events, more, prev] = getEvents(subscription);
 			moreAny = moreAny || more;
 			tNotification& notification = msg.Notifications.emplace_back();
 			notification.SubscriptionId = subscription;
 			notification.events = std::move(events);
 			notification.MoreEvents = more;
-			if (notification.events.empty())
-				notification.events.emplace_back(aStatusEvent());
+			if (notification.events.empty()) {
+				aStatusEvent st;
+				st.Watermark = std::move(prev);
+				notification.events.push_back(std::move(st));
+			}
 		} catch (...) {
 			msg.ErrorSubscriptionIds.emplace_back(subscription);
 		}
@@ -917,10 +920,12 @@ void EWSPlugin::event(const char* dir, BOOL, uint32_t ID, const DB_NOTIFY* notif
 	if (mgr->overflow)
 		/* Wait for the client to re-subscribe */
 		return;
-	if (max_pending_events != 0 && mgr->events.size() >= max_pending_events) {
+	if (max_pending_events != 0 &&
+	    mgr->events.size() + mgr->sent.size() >= max_pending_events) {
 		mgr->overflow = true;
 		mgr->events.clear();
-		mlog(LV_DEBUG, "[ews] %s: streaming event backlog exceeded ews_max_pending_events=%u; signalling resync",
+		mgr->sent.clear();
+		mlog(LV_DEBUG, "[ews] %s: event backlog exceeded ews_max_pending_events=%u; signalling resync",
 			mgr->username.c_str(), max_pending_events);
 		return;
 	}

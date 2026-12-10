@@ -680,9 +680,9 @@ struct tBaseItemId : public NS_EWS_Types {
  * Types.xsd:6022
  */
 struct tBaseNotificationEvent : public NS_EWS_Types {
-	//<xs:element name="Watermark" type="t:WatermarkType" minOccurs="0" />
+	std::optional<std::string> Watermark;
 
-	inline void serialize(tinyxml2::XMLElement *) const {}
+	void serialize(tinyxml2::XMLElement *) const;
 };
 
 ALIAS(tBaseNotificationEvent, StatusEvent);
@@ -1622,6 +1622,7 @@ ALIAS(tItemId, OldItemId);
 struct tBaseObjectChangedEvent : public NS_EWS_Types {
 	tBaseObjectChangedEvent(const sTimePoint&, std::variant<tFolderId, tItemId>&&, tFolderId&&);
 
+	std::optional<std::string> Watermark;
 	sTimePoint TimeStamp;
 	std::variant<tFolderId, tItemId> objectId;
 	tFolderId ParentFolderId;
@@ -3289,6 +3290,8 @@ struct tSubscriptionId {
 	gromox::time_duration timeout = std::chrono::minutes(30); ///< subscription timeout
 
 	void serialize(tinyxml2::XMLElement *) const;
+	std::string watermark(uint64_t) const;
+	uint64_t watermark_seq(const std::string &) const;
 	constexpr inline bool operator==(const tSubscriptionId &o) const { return tsub_rawkey == o.tsub_rawkey; }
 
 	private:
@@ -3302,7 +3305,7 @@ struct tNotification : public NS_EWS_Messages {
 	static constexpr char NAME[] = "Notification";
 
 	tSubscriptionId SubscriptionId;
-	//<xs:element name="PreviousWatermark" type="t:WatermarkType" minOccurs="0" />
+	std::optional<std::string> PreviousWatermark;
 	std::optional<bool> MoreEvents;
 	std::list<sNotificationEvent> events;
 
@@ -3898,7 +3901,7 @@ struct mGetEventsRequest {
 	mGetEventsRequest(const tinyxml2::XMLElement *);
 
 	tSubscriptionId SubscriptionId;
-	//<xs:element name="Watermark" type="t:WatermarkType"/>
+	std::optional<std::string> Watermark;
 };
 
 /**
@@ -4707,7 +4710,7 @@ struct mSubscribeResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "SubscribeResponseMessage";
 
 	std::optional<tSubscriptionId> SubscriptionId;
-	//<xs:element name="Watermark" type="t:WatermarkType"  minOccurs="0"/>
+	std::optional<std::string> Watermark;
 
 	void serialize(tinyxml2::XMLElement *) const;
 };

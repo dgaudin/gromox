@@ -2099,10 +2099,16 @@ std::string EWSContext::getDir(const sFolderSpec& folder) const
  * https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/getevents-operation#remarks.
  *
  * @param subscription   Subscription ID
+ * @param watermark      Watermark of a pull client, none for streaming
  *
- * @return List of events and indicator whether there are more events
+ * @throw  EWSError::InvalidWatermark   Foreign or out of range watermark
+ *
+ * @return List of events, indicator whether there are more events and
+ *         the watermark preceding the first returned event
  */
-std::pair<std::list<sNotificationEvent>, bool> EWSContext::getEvents(const tSubscriptionId& subscriptionId) const
+std::tuple<std::list<sNotificationEvent>, bool, std::string>
+EWSContext::getEvents(const tSubscriptionId &subscriptionId,
+    const std::optional<std::string> &watermark) const
 {
 	auto mgr = m_plugin.get_submgr(subscriptionId.tsub_rawkey, subscriptionId.timeout);
 	if (mgr == nullptr)
@@ -2118,15 +2124,45 @@ std::pair<std::list<sNotificationEvent>, bool> EWSContext::getEvents(const tSubs
 		 * in ErrorSubscriptionIds.
 		 */
 		throw EWSError::InvalidSubscription(E3454);
-	std::pair<std::list<sNotificationEvent>, bool> result{{}, mgr->events.size() > 50};
 	auto &evt = mgr->events;
-	if (result.second) {
-		auto it = evt.begin();
-		std::advance(it, 50);
-		result.first.splice(result.first.end(), evt, evt.begin(), it);
+	auto &sent = mgr->sent;
+	if (watermark) {
+		/*
+		 * Pull subscription: the watermark tells how far the client
+		 * got. Drop what it acknowledged and deliver the rest of the
+		 * previous batch again, in case its response was lost.
+		 */
+		uint64_t seq = subscriptionId.watermark_seq(*watermark);
+		if (seq < mgr->sent_seq || seq - mgr->sent_seq > sent.size())
+			throw EWSError::InvalidWatermark(E3633);
+		auto acked = sent.begin();
+		std::advance(acked, seq - mgr->sent_seq);
+		sent.erase(sent.begin(), acked);
+		mgr->sent_seq = seq;
+		evt.splice(evt.begin(), sent);
 	} else {
-		result.first.splice(result.first.end(), evt);
+		/* Streaming, or GetEvents without watermark: nothing is kept */
+		mgr->sent_seq += sent.size();
+		sent.clear();
 	}
+	std::tuple<std::list<sNotificationEvent>, bool, std::string> result{
+		{}, evt.size() > 50, subscriptionId.watermark(mgr->sent_seq)};
+	auto end = evt.begin();
+	std::advance(end, std::min<size_t>(evt.size(), 50));
+	auto &out = std::get<0>(result);
+	if (watermark) {
+		sent.splice(sent.end(), evt, evt.begin(), end);
+		out = sent;
+	} else {
+		out.splice(out.end(), evt, evt.begin(), end);
+	}
+	uint64_t seq = mgr->sent_seq;
+	for (auto &e : out)
+		std::visit([&](auto &ev) {
+			ev.Watermark = subscriptionId.watermark(++seq);
+		}, e);
+	if (!watermark)
+		mgr->sent_seq = seq;
 	return result;
 }
 

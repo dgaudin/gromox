@@ -2530,14 +2530,19 @@ void process(mGetEventsRequest &&request, XMLElement *response, const EWSContext
 
 	mGetEventsResponse data;
 	try {
-		auto [events, more] = ctx.getEvents(request.SubscriptionId);
+		const auto &sid = request.SubscriptionId;
+		auto [evts, more, prev] = ctx.getEvents(sid, request.Watermark);
 		mGetEventsResponseMessage& msg = data.ResponseMessages.emplace_back();
 		tNotification& notification = msg.Notification.emplace();
 		notification.SubscriptionId = std::move(request.SubscriptionId);
-		notification.events = std::move(events);
+		notification.PreviousWatermark = prev;
+		notification.events = std::move(evts);
 		notification.MoreEvents = more;
-		if (notification.events.empty())
-			notification.events.emplace_back(aStatusEvent());
+		if (notification.events.empty()) {
+			aStatusEvent status;
+			status.Watermark = std::move(prev);
+			notification.events.emplace_back(std::move(status));
+		}
 		msg.success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
@@ -4910,6 +4915,10 @@ void process(mSubscribeRequest &&request, XMLElement *response, const EWSContext
 	mSubscribeResponse data;
 	mSubscribeResponseMessage& msg = data.ResponseMessages.emplace_back();
 	msg.SubscriptionId = std::visit([&](const auto& sub){return ctx.subscribe(sub);}, request.subscription);
+	/* Pull and push subscriptions start at the first event */
+	using streaming = tStreamingSubscriptionRequest;
+	if (!std::holds_alternative<streaming>(request.subscription))
+		msg.Watermark = msg.SubscriptionId->watermark(0);
 	msg.success();
 
 	data.serialize(response);

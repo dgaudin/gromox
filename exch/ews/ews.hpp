@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <list>
 #include <optional>
+#include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -132,6 +134,10 @@ class EWSPlugin {
 		std::vector<detail::ExmdbSubscriptionKey> inner_subs; ///< Exmdb subscription keys
 		std::unordered_set<uint64_t> folders; ///< Subscribed folder GC values, empty for all
 		std::list<Structures::sNotificationEvent> events; ///< Events that occurred since last check
+		/* Last GetEvents batch, kept until the client acks it */
+		std::list<Structures::sNotificationEvent> sent;
+		/* Sequence number of the first event in sent, or in events */
+		uint64_t sent_seq = 0;
 		detail::ContextKey waitingContext = -1; ///< ID of context waiting for events
 		bool overflow = false; ///< Backlog hit ews_max_pending_events; faulted out so the client re-subscribes and resyncs
 	};
@@ -320,7 +326,9 @@ class EWSContext {
 	TAGGED_PROPVAL getFolderEntryId(const std::string&, uint64_t) const;
 	template<typename T> const T *getFolderProp(const std::string &, uint64_t, proptag_t) const;
 	TPROPVAL_ARRAY getFolderProps(const std::string&, uint64_t, proptag_cspan) const;
-	std::pair<std::list<Structures::sNotificationEvent>, bool> getEvents(const Structures::tSubscriptionId&) const;
+	std::tuple<std::list<Structures::sNotificationEvent>, bool, std::string>
+	getEvents(const Structures::tSubscriptionId &,
+	    const std::optional<std::string> & = std::nullopt) const;
 	TAGGED_PROPVAL getFolderEntryId(const Structures::sFolderSpec&) const;
 	TPROPVAL_ARRAY getFolderProps(const Structures::sFolderSpec&, const PROPTAG_ARRAY&) const;
 	TAGGED_PROPVAL getItemEntryId(const std::string&, uint64_t) const;

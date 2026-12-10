@@ -407,8 +407,14 @@ void tBaseItemId::serialize(XMLElement *xml) const
 	XMLDUMPA(ChangeKey);
 }
 
+void tBaseNotificationEvent::serialize(tinyxml2::XMLElement *xml) const
+{
+	XMLDUMPT(Watermark);
+}
+
 void tBaseObjectChangedEvent::serialize(tinyxml2::XMLElement *xml) const
 {
+	XMLDUMPT(Watermark);
 	XMLDUMPT(TimeStamp);
 	XMLDUMPT(objectId);
 	XMLDUMPT(ParentFolderId);
@@ -747,6 +753,7 @@ void tTaskRecurrence::serialize(tinyxml2::XMLElement *xml) const
 void tNotification::serialize(tinyxml2::XMLElement *xml) const
 {
 	XMLDUMPT(SubscriptionId);
+	XMLDUMPT(PreviousWatermark);
 	XMLDUMPT(MoreEvents);
 	for (const auto &event : events)
 		XMLDUMPT(event);
@@ -1997,6 +2004,53 @@ void tSubscriptionId::serialize(tinyxml2::XMLElement *xml) const
 	xml->SetText(base64_encode({reinterpret_cast<const char *>(a), sizeof(a)}).c_str());
 }
 
+/**
+ * @brief      Encode a watermark of this subscription
+ *
+ * A watermark is the subscription key followed by the sequence number of
+ * the next event, both little endian, in base64.
+ *
+ * @param      seq   Sequence number of the next event
+ *
+ * @return     Watermark string
+ */
+std::string tSubscriptionId::watermark(uint64_t seq) const
+{
+	char buf[12];
+	for (unsigned int i = 0; i < 4; ++i)
+		buf[i] = static_cast<char>(tsub_rawkey >> (8 * i));
+	for (unsigned int i = 0; i < 8; ++i)
+		buf[4+i] = static_cast<char>(seq >> (8 * i));
+	return base64_encode({buf, sizeof(buf)});
+}
+
+/**
+ * @brief      Decode a watermark of this subscription
+ *
+ * @param      wm    Watermark string
+ *
+ * @throw      EWSError::InvalidWatermark   Malformed or foreign watermark
+ *
+ * @return     Sequence number of the next event
+ */
+uint64_t tSubscriptionId::watermark_seq(const std::string &wm) const
+{
+	auto blob = base64_decode(wm);
+	if (blob.size() != 12)
+		throw EWSError::InvalidWatermark(E3633);
+	auto byte = [&](unsigned int i) {
+		return static_cast<uint64_t>(static_cast<uint8_t>(blob[i]));
+	};
+	uint64_t key = 0, seq = 0;
+	for (unsigned int i = 0; i < 4; ++i)
+		key |= byte(i) << (8 * i);
+	for (unsigned int i = 0; i < 8; ++i)
+		seq |= byte(4 + i) << (8 * i);
+	if (key != tsub_rawkey)
+		throw EWSError::InvalidWatermark(E3633);
+	return seq;
+}
+
 tSuggestionsViewOptions::tSuggestionsViewOptions(const tinyxml2::XMLElement *xml) :
 	XMLINIT(GoodThreshold),
 	XMLINIT(MaximumResultsByDay),
@@ -2360,7 +2414,8 @@ void mDeleteAttachmentResponse::serialize(XMLElement *xml) const
 }
 
 mGetEventsRequest::mGetEventsRequest(const tinyxml2::XMLElement *xml) :
-	XMLINIT(SubscriptionId)
+	XMLINIT(SubscriptionId),
+	XMLINIT(Watermark)
 {}
 
 void mGetEventsResponse::serialize(tinyxml2::XMLElement *xml) const
@@ -2895,6 +2950,7 @@ void mSubscribeResponseMessage::serialize(tinyxml2::XMLElement *xml) const
 {
 	mResponseMessageType::serialize(xml);
 	XMLDUMPM(SubscriptionId);
+	XMLDUMPM(Watermark);
 }
 
 mUnsubscribeRequest::mUnsubscribeRequest(const tinyxml2::XMLElement *xml) :

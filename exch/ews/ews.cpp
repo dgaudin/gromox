@@ -337,6 +337,13 @@ http_status EWSPlugin::fault(detail::ContextKey ctx_id, http_status code,
 	writeheader(ctx_id, code, content.length());
 	if (content.length())
 		write_response(ctx_id, content.data(), content.length());
+	/*
+	 * The response is complete. Keep retr from sending the regular
+	 * response of the context as a second HTTP response.
+	 */
+	if (ctx_id >= 0 && static_cast<size_t>(ctx_id) < contexts.size() &&
+	    contexts[ctx_id] != nullptr)
+		contexts[ctx_id]->state(EWSContext::S_DONE);
 	return code;
 }
 

@@ -23,6 +23,7 @@
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <fmt/format.h>
@@ -1042,18 +1043,34 @@ static bool db_engine_search_folder(const char *dir, cpid_t cpid,
 static bool db_engine_load_folder_descendant(const char *dir, bool b_recursive,
     uint64_t folder_id, std::vector<uint64_t> &pfolder_ids) try
 {
-	char sql_string[128];
-	
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
 		return FALSE;
-	snprintf(sql_string, std::size(sql_string), "SELECT folder_id FROM "
-	          "folders WHERE parent_id=%llu", LLU{folder_id});
-	auto pstmt = pdb->prep(sql_string);
+	/* One snapshot, so that a concurrent move cannot hide a subtree */
+	auto sql_transact = gx_sql_begin(pdb->psqlite, txn_mode::read);
+	if (!sql_transact)
+		return false;
+	auto pstmt = pdb->prep("SELECT folder_id FROM folders "
+	             "WHERE parent_id=?");
 	if (pstmt == nullptr)
 		return FALSE;
-	while (pstmt.step() == SQLITE_ROW)
-		pfolder_ids.emplace_back(pstmt.col_int64(0));
+	/* A damaged hierarchy with a cycle must not make this endless */
+	std::unordered_set<uint64_t> seen{folder_id};
+	std::vector<uint64_t> todo{folder_id};
+	while (!todo.empty()) {
+		auto parent = todo.back();
+		todo.pop_back();
+		pstmt.bind_int64(1, parent);
+		while (pstmt.step() == SQLITE_ROW) {
+			uint64_t fid = pstmt.col_int64(0);
+			if (!seen.insert(fid).second)
+				continue;
+			pfolder_ids.emplace_back(fid);
+			if (b_recursive)
+				todo.emplace_back(fid);
+		}
+		sqlite3_reset(pstmt);
+	}
 	return TRUE;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __func__);

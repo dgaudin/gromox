@@ -1218,7 +1218,8 @@ void process(mCreateFolderRequest &&request, XMLElement *response, const EWSCont
 
 	sFolderSpec parent = ctx.resolveFolder(request.ParentFolderId.FolderId);
 	std::string dir = ctx.getDir(parent);
-	bool hasAccess = ctx.permissions(dir, parent.folderId);
+	bool hasAccess = ctx.permissions(dir, parent.folderId) &
+	                 frightsCreateSubfolder;
 
 	for (const sFolder &folder : request.Folders) try {
 		if (!hasAccess)

@@ -3537,6 +3537,8 @@ struct mCopyFolderRequest : public mBaseMoveCopyFolder {
  * Messages.xsd:580
  */
 struct mCopyFolderResponseMessage : public mFolderInfoResponseMessage {
+	static constexpr char NAME[] = "CopyFolderResponseMessage";
+
 	using mFolderInfoResponseMessage::mFolderInfoResponseMessage;
 };
 
@@ -3903,6 +3905,8 @@ struct mGetEventsRequest {
  * Messages.xsd:2016
  */
 struct mGetEventsResponseMessage : public mResponseMessageType {
+	static constexpr char NAME[] = "GetEventsResponseMessage";
+
 	using mResponseMessageType::mResponseMessageType;
 
 	std::optional<tNotification> Notification; // Only optional in case of error message

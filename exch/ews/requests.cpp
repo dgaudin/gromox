@@ -4029,6 +4029,21 @@ void process(mGetUserPhotoRequest &&request, XMLElement *response, EWSContext &c
  * @param      response  XMLElement to store response in
  * @param      ctx       Request context
  */
+/**
+ * @brief      Check whether two folders live in the same store
+ *
+ * Folder ids are only unique within a store, and the location alone
+ * does not tell two private stores apart.
+ */
+static bool same_store(const sFolderSpec &a, const sFolderSpec &b)
+{
+	if (a.location != b.location ||
+	    a.target.has_value() != b.target.has_value())
+		return false;
+	return !a.target.has_value() ||
+	       strcasecmp(a.target->c_str(), b.target->c_str()) == 0;
+}
+
 void process(const mBaseMoveCopyFolder &request, XMLElement *response, const EWSContext &ctx)
 {
 	response->SetName(request.copy ? "m:CopyFolderResponse" : "m:MoveFolderResponse");
@@ -4052,8 +4067,7 @@ void process(const mBaseMoveCopyFolder &request, XMLElement *response, const EWS
 		sFolderSpec folder = ctx.resolveFolder(folderId);
 		if (!request.copy && folder.isDistinguished())
 			throw EWSError::MoveDistinguishedFolder(E3632);
-		if (folder.location != dstFolder.location)
-			/* Attempt to move to a different store */
+		if (!same_store(folder, dstFolder))
 			throw EWSError::CrossMailboxMoveCopy(E3168);
 		folder.folderId = ctx.moveCopyFolder(dir, folder, dstFolder.folderId, accountId, request.copy);
 		auto& msg = std::visit([&](auto& d) -> mFolderInfoResponseMessage&

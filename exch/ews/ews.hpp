@@ -173,6 +173,7 @@ class EWSPlugin {
 	bool lenient_change_keys = false; ///< Accept UpdateItem without the current change key
 	size_t max_user_photo_size = 5 << 20; ///< Maximum user photo file size (5 MiB)
 	uint32_t max_sync_changes = 512; ///< SyncFolderItems items per page; clamps client MaxChangesReturned, 0 = unlimited. Matches Exchange's 512 limit.
+	uint32_t max_get_folders = 1000; ///< GetFolder batch cap, 0 = unlimited
 	uint32_t max_get_items = 0; ///< Optional GetItem batch cap, 0 = unlimited (Exchange does not cap this; overflow -> ErrorServerBusy)
 	uint32_t max_pending_events = 4000; ///< Per-subscription undelivered streaming-event cap, 0 = unlimited. Backlog past this faults the subscription out so the client re-subscribes and resyncs, instead of pinning RSS.
 	gromox::time_duration streaming_subscription_timeout = std::chrono::minutes(5);

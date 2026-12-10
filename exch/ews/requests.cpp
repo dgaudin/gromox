@@ -2813,10 +2813,13 @@ void process(mGetFolderRequest &&request, XMLElement *response, const EWSContext
 	response->SetName("m:GetFolderResponse");
 
 	sShape shape(request.FolderShape);
+	uint32_t max_get = ctx.plugin().max_get_folders, gotten = 0;
 
 	mGetFolderResponse data;
 	data.ResponseMessages.reserve(request.FolderIds.size());
 	for (auto &folderId : request.FolderIds) try {
+		if (max_get != 0 && gotten++ >= max_get)
+			throw EWSError::ServerBusy(E3655);
 		sFolderSpec folder;
 		folder = ctx.resolveFolder(folderId);
 		if (!folder.target)
@@ -3654,6 +3657,10 @@ void process(mGetUserAvailabilityRequest &&request, XMLElement *response, const 
 {
 	response->SetName("m:GetUserAvailabilityResponse");
 
+	/* Every mailbox costs a free/busy query, Exchange stops at 100 */
+	static constexpr size_t max_mailboxes = 100;
+	if (request.MailboxDataArray.size() > max_mailboxes)
+		throw EWSError::InvalidRequest(E3654);
 	if (!request.FreeBusyViewOptions && !request.SuggestionsViewOptions)
 		throw EWSError::InvalidFreeBusyViewType(E3013);
 	if (!request.TimeZone) {

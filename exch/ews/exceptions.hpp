@@ -736,6 +736,8 @@ E(3650, "failed to set the search criteria");
 E(3651, "a search folder cannot be inside one of its base folders");
 E(3652, "too many search folders in this mailbox");
 E(3653, "a base folder of the search does not exist");
+E(3654, "at most 100 mailboxes per availability request");
+E(3655, "GetFolder batch exceeds ews_max_get_folders, send smaller ones");
 
 #undef E
 }

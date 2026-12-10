@@ -23,6 +23,13 @@ Default: \fIno\fP
 \fBews_log_filter\fP
 Default: \fI!\fP
 .TP
+\fBews_max_get_folders\fP
+The maximum number of folder ids that GetFolder processes in one request. The
+ids beyond it are answered with ErrorServerBusy, so that the client can send
+them again. 0 means no limit.
+.br
+Default: \fI1000\fP
+.TP
 \fBews_pretty_response\fP
 Controls whether SOAP/XML responses produced by ews(4gx) are emitted normally
 ("no") or with extra indent for debugging ("yes").

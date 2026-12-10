@@ -5160,13 +5160,20 @@ void process(mSubscribeRequest &&request, XMLElement *response, const EWSContext
 	response->SetName("m:SubscribeResponse");
 
 	mSubscribeResponse data;
-	mSubscribeResponseMessage& msg = data.ResponseMessages.emplace_back();
-	msg.SubscriptionId = std::visit([&](const auto& sub){return ctx.subscribe(sub);}, request.subscription);
-	/* Pull and push subscriptions start at the first event */
-	using streaming = tStreamingSubscriptionRequest;
-	if (!std::holds_alternative<streaming>(request.subscription))
-		msg.Watermark = msg.SubscriptionId->watermark(0);
-	msg.success();
+	try {
+		mSubscribeResponseMessage msg;
+		msg.SubscriptionId = std::visit([&](const auto &sub) {
+			return ctx.subscribe(sub);
+		}, request.subscription);
+		/* Pull subscriptions start at the first event */
+		using streaming = tStreamingSubscriptionRequest;
+		if (!std::holds_alternative<streaming>(request.subscription))
+			msg.Watermark = msg.SubscriptionId->watermark(0);
+		msg.success();
+		data.ResponseMessages.emplace_back(std::move(msg));
+	} catch (const EWSError &err) {
+		data.ResponseMessages.emplace_back(err);
+	}
 
 	data.serialize(response);
 }

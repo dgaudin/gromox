@@ -716,6 +716,7 @@ E(3631, "recurrence end date is earlier than its start date");
 E(3632, "cannot move distinguished folder");
 E(3633, "watermark is not valid for this subscription");
 E(3634, "unsupported QueryString syntax");
+E(3635, "push subscriptions are not supported, use pull or streaming");
 
 #undef E
 }

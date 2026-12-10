@@ -8403,13 +8403,13 @@ tSubscriptionId EWSContext::subscribe(const tPullSubscriptionRequest &req) const
  *
  * @return     Subscription ID
  */
-tSubscriptionId EWSContext::subscribe(const tPushSubscriptionRequest& req) const
+tSubscriptionId EWSContext::subscribe(const tPushSubscriptionRequest &) const
 {
-	bool all = req.SubscribeToAllFolders && *req.SubscribeToAllFolders;
-	if (all && req.FolderIds)
-		throw EWSError::InvalidSubscriptionRequest(E3382);
-	return subscribe(req.FolderIds ? *req.FolderIds : std::vector<sFolderId>(),
-	       req.eventMask(), all, std::chrono::minutes(req.StatusFrequency));
+	/*
+	 * gromox-http has no client to post the notifications to the URL.
+	 * Refuse instead of accepting a subscription that never delivers.
+	 */
+	throw EWSError::InvalidSubscriptionRequest(E3635);
 }
 
 /**

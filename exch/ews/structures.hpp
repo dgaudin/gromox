@@ -4709,6 +4709,8 @@ struct mSubscribeRequest {
 struct mSubscribeResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "SubscribeResponseMessage";
 
+	using mResponseMessageType::mResponseMessageType;
+
 	std::optional<tSubscriptionId> SubscriptionId;
 	std::optional<std::string> Watermark;
 

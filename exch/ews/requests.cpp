@@ -4376,8 +4376,10 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
  * @brief      Folders whose items can carry an active reminder
  *
  * exmdb content tables have no depth, so GetReminders walks the folders
- * below the IPM subtree, minus Deleted Items, Junk Email and their
- * subfolders. The hierarchy table lists parents before children.
+ * below the IPM subtree. Deleted Items, Junk Email and the folders of
+ * unsent or unsynchronized items are left out along with their
+ * subfolders, and search folders would only list items a second time.
+ * The hierarchy table lists parents before children.
  *
  * @param      ctx   Request context
  * @param      dir   Store directory
@@ -4397,24 +4399,30 @@ static std::vector<uint64_t> reminderFolders(const EWSContext &ctx,
 		exmdb.unload_table(dir.c_str(), tid);
 	});
 	static constexpr proptag_t cols[] =
-		{PidTagFolderId, PidTagParentFolderId};
+		{PidTagFolderId, PidTagParentFolderId, PR_FOLDER_TYPE};
 	TARRAY_SET rows{};
 	if (count > 0 && !exmdb.query_table(dir.c_str(), nullptr, CP_UTF8,
 	    tid, proptag_cspan{cols}, 0, count, &rows))
 		throw EWSError::ItemPropertyRequestFailed(E3639);
-	std::unordered_set<uint64_t> skip{
-		eid_t(1, PRIVATE_FID_DELETED_ITEMS),
-		eid_t(1, PRIVATE_FID_JUNK)};
+	std::unordered_set<uint64_t> skip;
+	for (auto f : {PRIVATE_FID_DELETED_ITEMS, PRIVATE_FID_JUNK,
+	     PRIVATE_FID_DRAFT, PRIVATE_FID_OUTBOX, PRIVATE_FID_CONFLICTS,
+	     PRIVATE_FID_SYNC_ISSUES, PRIVATE_FID_LOCAL_FAILURES,
+	     PRIVATE_FID_SERVER_FAILURES}) {
+		uint64_t id = eid_t(1, f);
+		skip.insert(id);
+	}
 	std::vector<uint64_t> fids{ipm};
 	for (const auto &row : rows) {
 		auto fid = row.get<const uint64_t>(PidTagFolderId);
 		auto parent = row.get<const uint64_t>(PidTagParentFolderId);
+		auto type = row.get<const uint32_t>(PR_FOLDER_TYPE);
 		if (fid == nullptr)
 			continue;
 		if (skip.contains(*fid) ||
 		    (parent != nullptr && skip.contains(*parent)))
 			skip.insert(*fid);
-		else
+		else if (type == nullptr || *type != FOLDER_SEARCH)
 			fids.push_back(*fid);
 	}
 	return fids;
@@ -4493,6 +4501,10 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 			    *signal >= noMoreSignals)
 				return;
 			if (*signal < begin || *signal > end)
+				return;
+			/* The calendar item of a meeting message reminds */
+			auto cls = row.get<const char>(PR_MESSAGE_CLASS);
+			if (class_match_prefix(cls, "IPM.Schedule") == 0)
 				return;
 			tReminder r(row, t);
 			bool due = *signal <= now;

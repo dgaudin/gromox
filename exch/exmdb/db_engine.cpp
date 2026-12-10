@@ -144,7 +144,7 @@ static void db_engine_load_dynamic_list(db_base *dbase, sqlite3* psqlite) try
 			continue;
 		pdynamic->prestriction = tmp_restriction.dup();
 		if (pdynamic->prestriction == nullptr)
-			break;
+			continue;
 		if (!cu_load_search_scopes(psqlite,
 		    pdynamic->folder_id, dn.scope_list))
 			continue;
@@ -1062,7 +1062,8 @@ static bool db_engine_load_folder_descendant(const char *dir, bool b_recursive,
 
 POPULATING_NODE::~POPULATING_NODE()
 {
-	restriction_free(prestriction);
+	if (prestriction != nullptr)
+		restriction_free(prestriction);
 }
 
 /**

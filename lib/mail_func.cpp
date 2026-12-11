@@ -1082,8 +1082,9 @@ int html_to_plain_boring(std::string_view inbuf, std::string &outbuf) try
 	std::string rp;
 	const char *const buf = inbuf.data();
 	const char *p = buf;
-	char c = buf[0];
 	for (size_t i = 0; i < inbuf.size(); ++i) {
+		const char c = buf[i];
+		p = buf + i;
 		switch (c) {
 		case '\0':
 			break;
@@ -1244,7 +1245,13 @@ int html_to_plain_boring(std::string_view inbuf, std::string &outbuf) try
 			}
 			break;
 		}
-		c = *(++ p);
+		/*
+		 * Some branches skip ahead (p += 3/6/7/8, p += ilen) by
+		 * advancing both i and p by the same amount; clamp relative
+		 * p-lookback (p[-1] etc.) to buf. i is advanced by the loop
+		 * header, so keep (p - buf) == i invariant only when no skip
+		 * ran; therefore p is resynced at the top of each iteration.
+		 */
 	}
 	outbuf = std::move(rp);
 	return 1;

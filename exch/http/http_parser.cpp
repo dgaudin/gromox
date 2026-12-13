@@ -1017,6 +1017,12 @@ tproc_status http_parser::auth_bearer(http_context *pcontext, const char *token)
 		ctx.auth_status = http_status::ok;
 		return tproc_status::runoff;
 	}
+	/*
+	 * A proxy can reuse this connection for another client. Until the
+	 * token is verified, there is no user: a rejection must not be
+	 * logged under the name of the previous request's user.
+	 */
+	*ctx.username = '\0';
 	if (system_services_auth_login_oidc == nullptr) {
 		pcontext->log(LV_ERR, "OIDC authentication service unavailable");
 		ctx.auth_status = http_status::unauthorized;

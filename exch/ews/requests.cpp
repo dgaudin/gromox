@@ -4387,6 +4387,9 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
 		auto rights = ctx.permissions(dir, sourceFolder.folderId);
 		if (!(rights & frightsReadAny))
 			throw EWSError::AccessDenied(E3185);
+		/* Moving takes the item out of its folder, like DeleteItem */
+		if (!request.copy && !(rights & frightsDeleteAny))
+			throw EWSError::AccessDenied(E3660);
 		ctx.assertCanReadPrivate(dir, sourceFolder, rights, meid.messageId());
 		uint64_t newItemId = ctx.moveCopyItem(dir, meid, dstFolder.folderId, request.copy);
 		auto& msg = std::visit([&](auto& d) -> mItemInfoResponseMessage&
@@ -4856,8 +4859,15 @@ void process(mMarkAsJunkRequest &&request, XMLElement *response, const EWSContex
 			throw EWSError::AccessDenied(E3472);
 		ctx.assertCanReadPrivate(dir, sourceFolder, rights, meid.messageId());
 
-		auto &msg = data.ResponseMessages.emplace_back();
+		/*
+		 * Nothing may throw once the response message exists, or the
+		 * item would get a second, error message.
+		 */
+		std::optional<tItemId> movedItemId;
 		if (request.MoveItem) {
+			/* Moving takes the item out of its folder, like DeleteItem */
+			if (!(rights & frightsDeleteAny))
+				throw EWSError::AccessDenied(E3661);
 			sFolderSpec dstFolder = ctx.resolveFolder(tDistinguishedFolderId(
 				request.IsJunk ? Enum::junkemail : Enum::inbox));
 			dstFolder.target = sourceFolder.target;
@@ -4868,8 +4878,10 @@ void process(mMarkAsJunkRequest &&request, XMLElement *response, const EWSContex
 			uint64_t newItemId = ctx.moveCopyItem(dir, meid, dstFolder.folderId, false);
 			sShape idShape{tItemResponseShape()};
 			sItem movedItem = ctx.loadItem(dstDir, dstFolder.folderId, newItemId, idShape);
-			msg.MovedItemId = std::visit([](auto &&i) STATIC_IN_CXX23 -> std::optional<tItemId> { return i.ItemId; }, movedItem);
+			movedItemId = std::visit([](auto &&i) STATIC_IN_CXX23 -> std::optional<tItemId> { return i.ItemId; }, movedItem);
 		}
+		auto &msg = data.ResponseMessages.emplace_back();
+		msg.MovedItemId = std::move(movedItemId);
 		msg.success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);

@@ -2713,6 +2713,28 @@ void process(mGetUnifiedGroupsSettingsRequest &&, XMLElement *response,
 }
 
 /**
+ * @brief      Process GetUserRetentionPolicyTags
+ *
+ * Clients ask for this at startup to offer the retention and archive
+ * policies the user may apply. Gromox has no such policies (no messaging
+ * records management), so the list is always empty. The unknown-request
+ * fault (HTTP 500) that this replaces looks like a server failure to
+ * clients.
+ *
+ * @param      request   Request data
+ * @param      response  XMLElement to store response in
+ * @param      ctx       Request context
+ */
+void process(mGetUserRetentionPolicyTagsRequest &&, XMLElement *response,
+    const EWSContext &)
+{
+	response->SetName("m:GetUserRetentionPolicyTagsResponse");
+	mGetUserRetentionPolicyTagsResponse data;
+	data.success();
+	data.serialize(response);
+}
+
+/**
  * @brief      Process GetAppMarketplaceUrl
  *
  * Stub reporting the marketplace as unavailable, like Exchange does

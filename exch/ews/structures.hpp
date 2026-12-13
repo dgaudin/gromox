@@ -4259,6 +4259,27 @@ struct mGetUnifiedGroupsSettingsResponse : public mResponseMessageType {
 };
 
 /**
+ * Messages.xsd:3934 (GetUserRetentionPolicyTagsType)
+ */
+struct mGetUserRetentionPolicyTagsRequest {
+	explicit inline mGetUserRetentionPolicyTagsRequest(const tinyxml2::XMLElement *) {}
+};
+
+/**
+ * Messages.xsd:3947 (GetUserRetentionPolicyTagsResponseMessageType)
+ */
+struct mGetUserRetentionPolicyTagsResponse : public mResponseMessageType {
+	using mResponseMessageType::mResponseMessageType;
+
+	void serialize(tinyxml2::XMLElement *) const;
+
+	/*
+	 * <xs:element name="RetentionPolicyTags" type="t:ArrayOfRetentionPolicyTagsType"/>
+	 * Required, but always empty: Gromox has no retention policies.
+	 */
+};
+
+/**
  * Messages.xsd:2204
  */
 struct mGetUserAvailabilityResponse {

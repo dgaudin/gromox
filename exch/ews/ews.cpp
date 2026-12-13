@@ -297,6 +297,7 @@ const std::unordered_map<std::string, EWSPlugin::Handler> EWSPlugin::requestMap 
 	{"GetUserConfiguration", process<Structures::mGetUserConfigurationRequest>},
 	{"GetUserOofSettingsRequest", process<Structures::mGetUserOofSettingsRequest>},
 	{"GetUserPhoto", process<Structures::mGetUserPhotoRequest>},
+	{"GetUserRetentionPolicyTags", process<Structures::mGetUserRetentionPolicyTagsRequest>},
 	{"MarkAllItemsAsRead", process<Structures::mMarkAllItemsAsReadRequest>},
 	{"MarkAsJunk", process<Structures::mMarkAsJunkRequest>},
 	{"MoveFolder", process<Structures::mMoveFolderRequest>},

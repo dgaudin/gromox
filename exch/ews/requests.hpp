@@ -35,6 +35,7 @@ EWSFUNC(mGetAppManifestsRequest);
 EWSFUNC(mGetAppMarketplaceUrlRequest);
 EWSFUNC(mGetRemindersRequest);
 EWSFUNC(mGetUnifiedGroupsSettingsRequest);
+EWSFUNC(mGetUserRetentionPolicyTagsRequest);
 EWSFUNC(mGetAttachmentRequest);
 EWSFUNC(mGetDelegateRequest);
 EWSFUNC(mGetEventsRequest);

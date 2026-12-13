@@ -2437,6 +2437,12 @@ void mGetUnifiedGroupsSettingsResponse::serialize(tinyxml2::XMLElement *xml) con
 	XMLDUMPM(HiddenMembershipGroupsCreationEnabled);
 }
 
+void mGetUserRetentionPolicyTagsResponse::serialize(tinyxml2::XMLElement *xml) const
+{
+	mResponseMessageType::serialize(xml);
+	xml->InsertNewChildElement("m:RetentionPolicyTags");
+}
+
 mCreateAttachmentRequest::mCreateAttachmentRequest(const XMLElement *xml) :
 	XMLINIT(ParentItemId)
 {

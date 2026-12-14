@@ -78,6 +78,7 @@ class EWSError : public DispatchError {
 	ERR(CorruptData) ///< Generic error for corrupt input data
 	ERR(CrossMailboxMoveCopy) ///< Attempted move or copy operation across different stores
 	ERR(DeleteDistinguishedFolder) ///< Attempt to delete distinguished folder (Wait. That's illegal.)
+	ERR(ExceededFindCountLimit) ///< Search would return more items than allowed
 	ERR(FolderExists) ///< Creating a folder with a name that already exists
 	ERR(FolderNotFound) ///< Folder ID could not be converted or resolved
 	ERR(FolderPropertyRequestFailed) ///< Failed to retrieve item property
@@ -751,6 +752,7 @@ E(3662, "insufficient permissions to take the sent item out of its folder");
 E(3663, "insufficient permissions to send the item out of its folder");
 E(3664, "CalendarView range is wider than allowed (ews_max_calendar_view_span)");
 E(3665, "CalendarView needs both StartDate and EndDate");
+E(3666, "CalendarView would expand more than 65536 occurrences in one request");
 
 #undef E
 }

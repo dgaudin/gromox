@@ -30,7 +30,9 @@ window, so a very wide one costs the server time and memory. A wider view is
 answered with ErrorCalendarViewRangeTooBig for each folder, as Exchange does
 beyond 2 years. Do not write 2y: a year counts 365.25 days here, which refuses
 two calendar years that hold a 29 February. 0 means no limit. A view without
-StartDate or EndDate is always answered with ErrorSchemaValidation.
+StartDate or EndDate is always answered with ErrorSchemaValidation. Whatever
+the window, one request yields at most 65536 items, occurrences included: the
+folders beyond are answered with ErrorExceededFindCountLimit.
 .br
 Default: \fI732d\fP
 .TP

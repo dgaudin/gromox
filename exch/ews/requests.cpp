@@ -2545,12 +2545,20 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 	bool viewTooWide = calView != nullptr && maxSpan != 0 &&
 	                   !viewIncomplete && viewEnd > viewStart &&
 	                   static_cast<uint64_t>(viewEnd - viewStart) > maxSpan;
+	/*
+	 * Each occurrence becomes a full item before sorting. Bound them for
+	 * the whole request, which may name the same calendar many times.
+	 */
+	static constexpr size_t maxCalOccurrences = 65536;
+	size_t calExpanded = 0;
 
 	for (const sFolderId &folderId : request.ParentFolderIds) try {
 		if (viewIncomplete)
 			throw EWSError::SchemaValidation(E3665);
 		if (viewTooWide)
 			throw EWSError::CalendarViewRangeTooBig(E3664);
+		if (calView != nullptr && calExpanded >= maxCalOccurrences)
+			throw EWSError::ExceededFindCountLimit(E3666);
 		sFolderSpec folder = ctx.resolveFolder(folderId);
 		std::string dir = ctx.getDir(folder);
 		auto rights = itemRights(ctx, dir, folder.folderId);
@@ -2671,6 +2679,9 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 			shape.properties(props);
 			const BINARY *recur = recurTag != 0 ? props.get<const BINARY>(recurTag) : nullptr;
 			const BINARY *eid = recurTag != 0 ? props.get<const BINARY>(PR_ENTRYID) : nullptr;
+			/* Outside the try below, which would skip just this item */
+			if (calView != nullptr && calExpanded >= maxCalOccurrences)
+				throw EWSError::ExceededFindCountLimit(E3666);
 			try {
 				if (recur != nullptr && recur->cb > 0 && eid != nullptr) {
 					/* Recurring master: report its occurrences, not the series */
@@ -2679,6 +2690,7 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 					     meid.messageId(), viewStart, viewEnd, shape)) {
 						auto &start = std::get<tCalendarItem>(occ).Start;
 						calItems.emplace_back(start ? start->toNT() : 0, std::move(occ));
+						++calExpanded;
 					}
 					continue;
 				}
@@ -2691,6 +2703,7 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 				if (calView != nullptr) {
 					auto start = props.get<const uint64_t>(startTag);
 					calItems.emplace_back(start != nullptr ? *start : 0, std::move(child));
+					++calExpanded;
 				} else {
 					items.emplace_back(std::move(child));
 				}

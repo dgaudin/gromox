@@ -86,6 +86,7 @@ class EWSError : public DispatchError {
 	ERR(ImpersonationFailed) ///< Impersonation could not be setup properly
 	ERR(InboxRulesValidationError) ///< At least one inbox rule operation does not validate
 	ERR(InternalServerError) ///< Generic error
+	ERR(InternalServerTransientError) ///< Temporary failure, the client may try again
 	ERR(InvalidAttachmentId) ///< Cannot deserialize attachment ID
 	ERR(InvalidFolderId) ///< Cannot deserialize folder ID
 	ERR(InvalidFreeBusyViewType) ///< Requested free busy view type is invalid

@@ -46,6 +46,31 @@ using namespace tinyxml2;
 
 namespace {
 
+/**
+ * @brief      Answer for one element whose store access failed
+ *
+ * Like Exchange, answer ErrorInternalServerTransientError for that element
+ * and go on with the others, rather than fail the whole request with an
+ * HTTP 500 that hides what was already done. A failed exmdb call is most
+ * often passing; clients such as Quatrelle try a transient error again,
+ * and drop the change on ErrorInternalServerError.
+ *
+ * @param      op         Operation, for the log
+ * @param      err        Failure
+ * @param      transient  False when the element may have taken effect
+ *                        already, a mail sent or an item created: trying
+ *                        it again would send or create it twice
+ *
+ * @return     Error for the response message of the element
+ */
+static EWSError storeFailure(const char *op, const DispatchError &err,
+    bool transient = true)
+{
+	mlog(LV_ERR, "ews: %s: %s", op, err.what());
+	return transient ? EWSError::InternalServerTransientError(err.what()) :
+	       EWSError::InternalServerError(err.what());
+}
+
 static constexpr uint32_t fbRights = frightsFreeBusySimple | frightsFreeBusyDetailed;
 /* Rights that let a reader read some properties of the items in a folder */
 static constexpr uint32_t itemReadRights = frightsReadAny | fbRights;
@@ -543,6 +568,8 @@ void process(mConvertIdRequest &&request, XMLElement *response, EWSContext &ctx)
 		data.ResponseMessages.back().success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("ConvertId", err));
 	}
 
 	data.serialize(response);
@@ -1229,6 +1256,8 @@ void process(mCreateFolderRequest &&request, XMLElement *response, const EWSCont
 		data.ResponseMessages.emplace_back(std::move(msg)).success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("CreateFolder", err));
 	}
 
 	data.serialize(response);
@@ -1757,6 +1786,8 @@ void process(mCreateItemRequest &&request, XMLElement *response, const EWSContex
 		data.ResponseMessages.emplace_back(std::move(msg));
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("CreateItem", err, false));
 	}
 
 	data.serialize(response);
@@ -1834,9 +1865,13 @@ void process(mCreateAttachmentRequest &&request, XMLElement *response,
 			data.ResponseMessages.emplace_back(std::move(msg));
 		} catch (const EWSError &err) {
 			data.ResponseMessages.emplace_back(err);
+		} catch (const DispatchError &err) {
+			data.ResponseMessages.emplace_back(storeFailure("CreateAttachment", err));
 		}
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("CreateAttachment", err));
 	}
 
 	data.serialize(response);
@@ -1901,6 +1936,8 @@ void process(mDeleteAttachmentRequest &&request, XMLElement *response, const EWS
 		data.ResponseMessages.emplace_back(std::move(msg));
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("DeleteAttachment", err));
 	}
 
 	data.serialize(response);
@@ -1961,6 +1998,8 @@ void process(mDeleteFolderRequest &&request, XMLElement *response, const EWSCont
 		data.ResponseMessages.emplace_back().success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("DeleteFolder", err));
 	}
 
 	data.serialize(response);
@@ -2041,6 +2080,8 @@ void process(mDeleteItemRequest &&request, XMLElement *response, const EWSContex
 		}
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("DeleteItem", err));
 	}
 
 	data.serialize(response);
@@ -2078,6 +2119,8 @@ void process(mEmptyFolderRequest &&request, XMLElement *response, const EWSConte
 		data.ResponseMessages.emplace_back().success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("EmptyFolder", err));
 	}
 
 	data.serialize(response);
@@ -2166,6 +2209,8 @@ void process(mFindFolderRequest &&request, XMLElement *response, const EWSContex
 		data.ResponseMessages.emplace_back(std::move(msg));
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("FindFolder", err));
 	}
 
 	data.serialize(response);
@@ -2667,6 +2712,8 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 		data.ResponseMessages.emplace_back(std::move(msg));
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("FindItem", err));
 	}
 
 	data.serialize(response);
@@ -2782,6 +2829,8 @@ void process(mGetAttachmentRequest &&request, XMLElement *response, const EWSCon
 		data.ResponseMessages.emplace_back(std::move(msg));
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("GetAttachment", err));
 	}
 
 	data.serialize(response);
@@ -2856,6 +2905,8 @@ void process(mGetFolderRequest &&request, XMLElement *response, const EWSContext
 		data.ResponseMessages.emplace_back(std::move(msg));
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("GetFolder", err));
 	}
 
 	data.serialize(response);
@@ -4346,6 +4397,8 @@ void process(const mBaseMoveCopyFolder &request, XMLElement *response, const EWS
 		msg.success();
 	} catch (const EWSError &err) {
 		std::visit([&](auto& d){d.ResponseMessages.emplace_back(err);}, data);
+	} catch (const DispatchError &err) {
+		std::visit([&](auto& d){d.ResponseMessages.emplace_back(storeFailure(request.copy ? "CopyFolder" : "MoveFolder", err));}, data);
 	}
 
 	std::visit([&](auto& d){d.serialize(response);}, data);
@@ -4405,6 +4458,8 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
 		msg.success();
 	} catch (const EWSError &err) {
 		std::visit([&](auto& d){d.ResponseMessages.emplace_back(err);}, data);
+	} catch (const DispatchError &err) {
+		std::visit([&](auto& d){d.ResponseMessages.emplace_back(storeFailure(request.copy ? "CopyItem" : "MoveItem", err));}, data);
 	}
 
 	std::visit([&](auto& d){d.serialize(response);}, data);
@@ -4855,8 +4910,7 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 		fail(err);
 	} catch (const DispatchError &err) {
 		/* A failed store access, not an HTTP 500 that hides what was done */
-		mlog(LV_ERR, "ews: PerformReminderAction: %s", err.what());
-		fail(EWSError::InternalServerError(err.what()));
+		fail(storeFailure("PerformReminderAction", err));
 	}
 	data.serialize(response);
 }
@@ -4935,6 +4989,8 @@ void process(mMarkAllItemsAsReadRequest &&request, XMLElement *response,
 		data.ResponseMessages.emplace_back().success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("MarkAllItemsAsRead", err));
 	}
 	data.serialize(response);
 }
@@ -5000,6 +5056,8 @@ void process(mMarkAsJunkRequest &&request, XMLElement *response, const EWSContex
 		msg.success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("MarkAsJunk", err));
 	}
 
 	data.serialize(response);
@@ -5680,6 +5738,8 @@ void process(mSendItemRequest &&request, XMLElement *response, const EWSContext 
 		data.ResponseMessages.emplace_back().success();
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("SendItem", err, false));
 	}
 
 	data.serialize(response);
@@ -5750,6 +5810,8 @@ void process(mUpdateFolderRequest &&request, XMLElement *response, const EWSCont
 		data.ResponseMessages.emplace_back(std::move(msg));
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("UpdateFolder", err));
 	}
 
 	data.serialize(response);
@@ -6614,6 +6676,8 @@ void process(mUpdateItemRequest &&request, XMLElement *response, const EWSContex
 		data.ResponseMessages.emplace_back(std::move(msg));
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("UpdateItem", err));
 	}
 
 	data.serialize(response);

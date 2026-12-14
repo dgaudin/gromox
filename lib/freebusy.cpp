@@ -248,7 +248,20 @@ bool gromox::fb_recur_times(const ical_component *tzcom,
 	auto past_end = [=](time_t t) {
 		return start_time == end_time ? t > end_time : t >= end_time;
 	};
+	/*
+	 * Callers pass a client's window (zcore, EWS): bound the work for a
+	 * wide one over a long series, like the EWS expansion does. A daily
+	 * series from 1601 to the never-ending date of 4501 has about a
+	 * million steps.
+	 */
+	static constexpr size_t max_steps = 1 << 20, max_instances = 65536;
+	size_t steps = 0;
 	do {
+		if (++steps > max_steps || evlist.size() >= max_instances) {
+			mlog(LV_DEBUG, "fb_recur_times: series cut after %zu steps, %zu instances",
+				steps - 1, evlist.size());
+			break;
+		}
 		ical_time itime = irrule.instance_itime;
 		time_t ut{}, utnz{};
 		if (!ical_itime_to_utc(tzcom, itime, &ut) ||
@@ -598,7 +611,18 @@ ec_error_t get_freebusy(const char *username, const char *dir, const char *org,
 	    proptags, 0, row_count, &rows))
 		return ecRpcFailed;
 
+	/*
+	 * fb_recur_times bounds each series; bound the whole answer too, for
+	 * a wide window over many series (zcore and the resource booking of
+	 * ruleproc pass a window from the client or from a meeting request).
+	 */
+	static constexpr size_t max_events = 1 << 17;
 	for (size_t i = 0; i < rows.count; ++i) {
+		if (fb_data.size() >= max_events) {
+			mlog(LV_DEBUG, "get_freebusy: %s: answer cut at %zu events",
+				dir, fb_data.size());
+			break;
+		}
 		message_content *ctnt = nullptr;
 		auto msgid = rows.pparray[i]->get<const eid_t>(PidTagMid);
 		if (msgid == nullptr ||

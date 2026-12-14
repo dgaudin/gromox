@@ -908,6 +908,16 @@ tproc_status http_parser::rdhead_mt(http_context *pcontext, char *line,
 	return http_done(pcontext, http_status::enomem_CL);
 }
 
+/*
+ * A proxy can reuse a connection for another client. A request without
+ * valid credentials has no user: it must neither be logged under the
+ * name of the previous request's user nor see that user's data.
+ */
+static void http_forget_user(http_context &ctx)
+{
+	*ctx.username = *ctx.password = *ctx.maildir = *ctx.lang = '\0';
+}
+
 tproc_status http_parser::auth_basic(http_context *pcontext, const char *token) try
 {
 	auto &ctx = *pcontext;
@@ -1017,12 +1027,8 @@ tproc_status http_parser::auth_bearer(http_context *pcontext, const char *token)
 		ctx.auth_status = http_status::ok;
 		return tproc_status::runoff;
 	}
-	/*
-	 * A proxy can reuse this connection for another client. Until the
-	 * token is verified, there is no user: a rejection must not be
-	 * logged under the name of the previous request's user.
-	 */
-	*ctx.username = '\0';
+	/* Until the token is verified, there is no user, not even in the log */
+	http_forget_user(ctx);
 	if (system_services_auth_login_oidc == nullptr) {
 		pcontext->log(LV_ERR, "OIDC authentication service unavailable");
 		ctx.auth_status = http_status::unauthorized;
@@ -1367,7 +1373,7 @@ tproc_status http_parser::auth(http_context &ctx)
 			return http_done(&ctx, http_status::bad_request_CL);
 		ctx.auth_method = auth_method::none;
 		ctx.auth_status = ctx.prev_auth_status = http_status::none;
-		*ctx.username = *ctx.password = *ctx.maildir = *ctx.lang = '\0';
+		http_forget_user(ctx);
 		return tproc_status::runoff;
 	}
 
@@ -1394,6 +1400,7 @@ tproc_status http_parser::auth(http_context &ctx)
 	ctx.auth_method = auth_method::none;
 	ctx.auth_status = http_status::none;
 	if (line == nullptr) {
+		http_forget_user(ctx);
 		if (g_enforce_auth || policy.required)
 			ctx.auth_status = http_status::unauthorized;
 		return tproc_status::runoff;
@@ -1425,6 +1432,12 @@ tproc_status http_parser::auth(http_context &ctx)
 			return ret;
 	}
 
+	/*
+	 * Rejected, malformed, or a scheme the policy does not offer. The
+	 * cache paths above only ever reuse the name with http_status::ok.
+	 */
+	if (ctx.auth_status != http_status::ok)
+		http_forget_user(ctx);
 	if ((g_enforce_auth || policy.required) && ctx.auth_status != http_status::ok)
 		ctx.auth_status = http_status::unauthorized;
 	return tproc_status::runoff;

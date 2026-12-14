@@ -4611,6 +4611,11 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
  * @param      delta  Reminder delta in minutes
  *
  * @return     Signal time, or 4501-01-01 when no occurrence is left
+ *
+ * @throw      EWSError::ItemCorrupt   Only for an unreadable recurrence of
+ *             the series: PerformReminderAction then turns the reminder off.
+ *             Keep any other corruption, e.g. of MIME content, out of here.
+ * @throw      InputError   Recurrence of an unknown pattern type, likewise
  */
 static uint64_t nextSeriesSignal(const EWSContext &ctx,
     const std::string &dir, uint64_t fid, uint64_t mid, uint64_t after,
@@ -4720,8 +4725,17 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 					      rop_util_current_nttime());
 					setSignal(nextSeriesSignal(ctx, dir,
 						folder.folderId, mid, occ, d));
-				} catch (const EWSError &) {
-					/* Unreadable recurrence, stop */
+				} catch (const EWSError &err) {
+					/*
+					 * Only an unreadable recurrence stops the
+					 * series. A failed read is passed on, nothing
+					 * is written and the client can try again.
+					 */
+					if (err.type != "ErrorItemCorrupt")
+						throw;
+					setFlag(0);
+				} catch (const InputError &) {
+					/* Recurrence of an unknown pattern type */
 					setFlag(0);
 				}
 			} else {

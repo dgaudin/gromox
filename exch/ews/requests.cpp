@@ -3787,7 +3787,12 @@ void process(mGetUserAvailabilityRequest &&request, XMLElement *response, const 
 	if (view_options.merged() && (interval < 5 || interval > 1440 ||
 	    interval * 60 > end - start))
 		throw EWSError::InvalidMergedFreeBusyInterval(E3614);
-	if (view_options.merged() && end - start > 62 * 86400)
+	/*
+	 * Every view expands each series of up to 100 calendars over the
+	 * window, so bound them all, not only the merged one. Exchange too
+	 * refuses a long window with ErrorTimeIntervalTooBig.
+	 */
+	if (end - start > 62 * 86400)
 		throw EWSError::TimeIntervalTooBig(E3615);
 
 	for (const tMailboxData &MailboxData : request.MailboxDataArray) try {

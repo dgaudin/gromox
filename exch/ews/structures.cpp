@@ -945,6 +945,13 @@ void sCalendarMeetingRequestCommon::loadConflicts(const char *user,
     const char *dir, const char *org, const BINARY *goid, time_t start,
     time_t end)
 {
+	/*
+	 * The window is that of a meeting request, chosen by its sender, who
+	 * may be external: a longer one would expand every series of the
+	 * calendar over it. Same bound as GetUserAvailability.
+	 */
+	if (end - start > 62 * 86400)
+		return;
 	std::vector<freebusy_event> events;
 	/* + 1 to also get the meetings starting at end */
 	if (get_freebusy(user, dir, org, start, end + 1, events) != ecSuccess)

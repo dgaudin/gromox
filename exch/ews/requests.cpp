@@ -4338,9 +4338,11 @@ void process(const mBaseMoveCopyFolder &request, XMLElement *response, const EWS
 		    ctx.getDir(folder) != dir)
 			throw EWSError::CrossMailboxMoveCopy(E3168);
 		folder.folderId = ctx.moveCopyFolder(dir, folder, dstFolder.folderId, accountId, request.copy);
+		/* Load first: an error must not follow an already added response */
+		auto loaded = ctx.loadFolder(dir, folder.folderId, shape);
 		auto& msg = std::visit([&](auto& d) -> mFolderInfoResponseMessage&
 			                    {return static_cast<mFolderInfoResponseMessage&>(d.ResponseMessages.emplace_back());}, data);
-		msg.Folders.emplace_back(ctx.loadFolder(dir, folder.folderId, shape));
+		msg.Folders.emplace_back(std::move(loaded));
 		msg.success();
 	} catch (const EWSError &err) {
 		std::visit([&](auto& d){d.ResponseMessages.emplace_back(err);}, data);
@@ -4392,10 +4394,14 @@ void process(const mBaseMoveCopyItem &request, XMLElement *response, const EWSCo
 			throw EWSError::AccessDenied(E3660);
 		ctx.assertCanReadPrivate(dir, sourceFolder, rights, meid.messageId());
 		uint64_t newItemId = ctx.moveCopyItem(dir, meid, dstFolder.folderId, request.copy);
+		/* Load first: an error must not follow an already added response */
+		std::optional<sItem> newItem;
+		if (request.ReturnNewItemIds.value_or(true))
+			newItem.emplace(ctx.loadItem(dir, dstFolder.folderId, newItemId, shape));
 		auto& msg = std::visit([&](auto& d) -> mItemInfoResponseMessage&
 			                   {return static_cast<mItemInfoResponseMessage&>(d.ResponseMessages.emplace_back());}, data);
-		if (request.ReturnNewItemIds.value_or(true))
-			msg.Items.emplace_back(ctx.loadItem(dir, dstFolder.folderId, newItemId, shape));
+		if (newItem)
+			msg.Items.emplace_back(std::move(*newItem));
 		msg.success();
 	} catch (const EWSError &err) {
 		std::visit([&](auto& d){d.ResponseMessages.emplace_back(err);}, data);

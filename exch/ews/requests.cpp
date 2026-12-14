@@ -5524,6 +5524,11 @@ void process(mSendItemRequest &&request, XMLElement *response, const EWSContext 
 		} else if (folder.location == sFolderSpec::PRIVATE) {
 			saveFid = eid_t(1, PRIVATE_FID_SENT_ITEMS);
 		}
+		/* The sent item leaves its folder, or is rewritten in place */
+		bool stays = request.SaveItemToFolder &&
+		             (saveFid == 0 || saveFid == folder.folderId);
+		if (!(rights & (stays ? frightsEditAny : frightsDeleteAny)))
+			throw EWSError::AccessDenied(E3662);
 		ctx.send(dir, meid.messageId().gcv(), *content);
 
 		/* Exchange moves the sent item to the save folder or drops it */
@@ -6242,6 +6247,12 @@ void process(mUpdateItemRequest &&request, XMLElement *response, const EWSContex
 		auto rights = ctx.permissions(dir, parentFolder.folderId);
 		if (!(rights & frightsEditAny))
 			throw EWSError::AccessDenied(E3445);
+		/* Sending moves the item to Sent Items or drops it, like DeleteItem */
+		bool sends = !change.ItemId.isOccurrence() && request.MessageDisposition &&
+		             (*request.MessageDisposition == Enum::SendOnly ||
+		             *request.MessageDisposition == Enum::SendAndSaveCopy);
+		if (sends && !(rights & frightsDeleteAny))
+			throw EWSError::AccessDenied(E3663);
 		ctx.assertCanReadPrivate(dir, parentFolder, rights, mid.messageId());
 		/* The update goes out in the owner's name, check before writing */
 		bool orgCopy = request.SendMeetingInvitationsOrCancellations &&
@@ -6326,9 +6337,7 @@ void process(mUpdateItemRequest &&request, XMLElement *response, const EWSContex
 		auto derived = upd_zone_times(ctx, dir, mid.messageId(), shape, occ);
 		tCalendarItem::setDatetimeFields(shape);
 		upd_check_order(ctx, dir, mid.messageId(), shape, occ, derived);
-		if (!change.ItemId.isOccurrence() && request.MessageDisposition &&
-		    (*request.MessageDisposition == Enum::SendOnly ||
-		    *request.MessageDisposition == Enum::SendAndSaveCopy))
+		if (sends)
 			upd_check_resolved(ctx, dir, mid.messageId(), shape);
 		if (shape.recurrence && change.ItemId.isOccurrence())
 			throw EWSError::InvalidPropertySet(E3484);
@@ -6484,9 +6493,7 @@ void process(mUpdateItemRequest &&request, XMLElement *response, const EWSContex
 			msg.Items.emplace_back(ctx.loadOccurrence(dir, parentFolder.folderId, mid.messageId(), occ_basedate, idOnly));
 		else
 			msg.Items.emplace_back(ctx.loadItem(dir, mid.folderId(), mid.messageId(), idOnly));
-		if (occ_basedate == 0 && request.MessageDisposition &&
-		    (*request.MessageDisposition == Enum::SendOnly ||
-		    *request.MessageDisposition == Enum::SendAndSaveCopy))
+		if (sends)
 			process_upditem_2(request, ctx, dir, username, mid);
 		msg.success();
 		data.ResponseMessages.emplace_back(std::move(msg));

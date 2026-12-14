@@ -745,6 +745,8 @@ E(3658, "SyncState cannot be decoded");
 E(3659, "MimeContent is empty or not valid base64");
 E(3660, "insufficient permissions to move messages out of the source folder");
 E(3661, "insufficient permissions to move the message out of its folder");
+E(3662, "insufficient permissions to take the sent item out of its folder");
+E(3663, "insufficient permissions to send the item out of its folder");
 
 #undef E
 }

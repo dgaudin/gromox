@@ -481,49 +481,61 @@ static int nth_matching_mday(int year, int month, unsigned int order,
 
 using occdate_callback = std::function<bool(uint32_t)>;
 
-static bool walk_occdates_visit(const APPOINTMENT_RECUR_PAT &apr,
-    const occdate_callback &cb, uint32_t date, uint32_t last, bool all)
+/* Deleted dates are filtered by the callback of walkOccurrenceDates */
+static bool walk_occdates_visit(const occdate_callback &cb, uint32_t date,
+    uint32_t last)
 {
 	if (date > last)
 		return true;
-	if (!all && isTrulyDeleted(apr, date))
-		return false;
 	return cb(date);
 }
 
 static void walk_occdates_week(const APPOINTMENT_RECUR_PAT &apr,
-    const occdate_callback &cb, unsigned int count, unsigned int last, bool all)
+    const occdate_callback &cb, unsigned int count, unsigned int last)
 {
 	auto &rp = apr.recur_pat;
 	auto start_unix = rop_util_rtime_to_unix(rp.startdate);
 	struct tm tm;
 
-	/* period == 0 would keep the week loop below from ever advancing */
-	if ((rp.pts.weekrecur & 0x7f) == 0 || rp.period == 0 ||
+	/*
+	 * period == 0, or a period whose step in minutes wraps to 0 (2^27
+	 * weeks), would keep the week loop below from ever advancing, and a
+	 * week without a matching day reaches no callback to stop it.
+	 * MS-OXOCAL allows 1 to 99 weeks.
+	 */
+	if ((rp.pts.weekrecur & 0x7f) == 0 || rp.period == 0 || rp.period > 99 ||
 	    gmtime_r(&start_unix, &tm) == nullptr)
 		return;
 
 	int start_wday = tm.tm_wday;
 	int days_back = (start_wday - static_cast<int>(rp.firstdow) + 7) % 7;
-	uint32_t week_start = rp.startdate - days_back * 1440;
+	/*
+	 * In 64 bits, so that the dates only go up and the walk ends past
+	 * the last date an rtime holds, even when none reaches the callback
+	 * (forged StartDate near 2^32, where 32-bit dates would wrap).
+	 */
+	int64_t week_start = int64_t{rp.startdate} - days_back * 1440;
 	uint32_t raw = 0;
-	for (uint32_t week = week_start; raw < count; week += rp.period * 7 * 1440) {
+	for (int64_t week = week_start; raw < count;
+	    week += int64_t{rp.period} * 7 * 1440) {
 		for (int d = 0; d < 7 && raw < count; ++d) {
 			int wday = (rp.firstdow + d) % 7;
-			uint32_t date = week + d * 1440;
+			int64_t date = week + d * 1440;
+			if (date > UINT32_MAX)
+				return;
 			if (date < rp.startdate)
 				continue;
 			if (!(rp.pts.weekrecur & (1 << wday)))
 				continue;
 			++raw;
-			if (walk_occdates_visit(apr, cb, date, last, all))
+			if (walk_occdates_visit(cb, static_cast<uint32_t>(date), last))
 				return;
 		}
 	}
 }
 
 static void walk_occdates_month(const APPOINTMENT_RECUR_PAT &apr,
-    const occdate_callback &cb, unsigned int count, unsigned int last, bool all)
+    const occdate_callback &cb, unsigned int count, unsigned int last)
 {
 	auto &rp = apr.recur_pat;
 	/* Hijri patterns are expanded as Gregorian, as freebusy does */
@@ -548,6 +560,8 @@ static void walk_occdates_month(const APPOINTMENT_RECUR_PAT &apr,
 			month = it.month;
 	}
 
+	/* Past the last date an rtime holds, rop_util_unix_to_rtime would wrap */
+	const time_t rtime_max = rop_util_rtime_to_unix(UINT32_MAX);
 	for (uint32_t raw = 0; raw < count; month += rp.period) {
 		while (month > 12) {
 			month -= 12;
@@ -560,13 +574,17 @@ static void walk_occdates_month(const APPOINTMENT_RECUR_PAT &apr,
 			occ.tm_mday = nth_matching_mday(year, month,
 			              mn.recurnum, mn.weekrecur);
 		else
-			occ.tm_mday = std::min<int>(rp.pts.dayofmonth,
+			/* Unsigned: a forged day >= 2^31 must not turn negative */
+			occ.tm_mday = std::min<uint32_t>(rp.pts.dayofmonth,
 			              ical_get_monthdays(year, month));
-		auto date = rop_util_unix_to_rtime(timegm(&occ));
+		auto t = timegm(&occ);
+		if (t > rtime_max)
+			return;
+		auto date = rop_util_unix_to_rtime(t);
 		if (date < rp.startdate)
 			continue;
 		++raw;
-		if (walk_occdates_visit(apr, cb, date, last, all))
+		if (walk_occdates_visit(cb, date, last))
 			return;
 	}
 }
@@ -580,7 +598,9 @@ static void walk_occdates_month(const APPOINTMENT_RECUR_PAT &apr,
  * slot, so a caller that wants the rescheduled time has to consult the
  * EXCEPTIONINFO itself.
  *
- * Enumeration stops when @cb returns true or the pattern is exhausted.
+ * Enumeration stops when @cb returns true, the pattern is exhausted, or
+ * 2^20 dates have been walked. A pattern whose period is outside what
+ * MS-OXOCAL allows yields nothing.
  * OccurrenceCount bounds only an end-after-N pattern. The others are bounded
  * by EndDate, which is ENDDATE_MISSING for a never-ending pattern, so the
  * callback should return true once it has seen enough.
@@ -590,8 +610,25 @@ static void walk_occdates_month(const APPOINTMENT_RECUR_PAT &apr,
  * @param      all    Include deleted occurrences
  */
 static void walkOccurrenceDates(const APPOINTMENT_RECUR_PAT &apr,
-    const occdate_callback &cb, bool all = false)
+    const occdate_callback &user_cb, bool all = false)
 {
+	/*
+	 * A corrupt or forged pattern (OccurrenceCount near 2^32, wrapping
+	 * dates) must not walk for ever: a daily series from now to the
+	 * never-ending date of 4501 has about 900000 occurrences.
+	 */
+	static constexpr size_t max_walk = 1 << 20;
+	size_t walked = 0;
+	/* Count deleted dates too, the walkers below report every date */
+	occdate_callback cb = [&](uint32_t date) {
+		if (++walked > max_walk) {
+			mlog(LV_DEBUG, "ews: recurrence walk cut after %zu dates", max_walk);
+			return true;
+		}
+		if (!all && isTrulyDeleted(apr, date))
+			return false;
+		return user_cb(date);
+	};
 	auto &rp = apr.recur_pat;
 	auto bycount = rp.endtype == IDC_RCEV_PAT_ERB_AFTERNOCCUR;
 	uint32_t count = bycount ? rp.occurrencecount : UINT32_MAX;
@@ -599,14 +636,23 @@ static void walkOccurrenceDates(const APPOINTMENT_RECUR_PAT &apr,
 	                rp.endtype == IDC_RCEV_PAT_ERB_END ? rp.enddate : ENDDATE_MISSING;
 	switch (rp.patterntype) {
 	case rptMinute:
-		/* Daily: period is in minutes (day count * 1440) */
-		for (uint32_t i = 0; i < count; ++i)
-			if (walk_occdates_visit(apr, cb,
-			    rp.startdate + i * rp.period, last, all))
+		/*
+		 * Daily: period is in minutes, a whole number of 1 to 999
+		 * days (MS-OXOCAL). With 0, every step would yield the same
+		 * date.
+		 */
+		if (rp.period == 0 || rp.period % 1440 != 0 ||
+		    rp.period > 999 * 1440)
+			return;
+		for (uint32_t i = 0; i < count; ++i) {
+			uint64_t date = uint64_t{rp.startdate} + uint64_t{i} * rp.period;
+			if (date > UINT32_MAX ||
+			    walk_occdates_visit(cb, static_cast<uint32_t>(date), last))
 				return;
+		}
 		break;
 	case rptWeek:
-		walk_occdates_week(apr, cb, count, last, all);
+		walk_occdates_week(apr, cb, count, last);
 		break;
 	case rptMonth:
 	case rptMonthEnd:
@@ -614,7 +660,7 @@ static void walkOccurrenceDates(const APPOINTMENT_RECUR_PAT &apr,
 	case rptHjMonth:
 	case rptHjMonthEnd:
 	case rptHjMonthNth:
-		walk_occdates_month(apr, cb, count, last, all);
+		walk_occdates_month(apr, cb, count, last);
 		break;
 	}
 }

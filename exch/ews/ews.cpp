@@ -523,6 +523,7 @@ static constexpr cfg_directive ews_cfg_defaults[] = {
 	{"ews_lenient_change_keys", "0", CFG_BOOL},
 	{"ews_log_filter", "!"},
 	{"ews_log_timestamp", ""},
+	{"ews_max_calendar_view_span", "732d", CFG_TIME},
 	{"ews_max_get_folders", "1000", CFG_SIZE},
 	{"ews_max_get_items", "0", CFG_SIZE},
 	{"ews_max_pending_events", "4000", CFG_SIZE},
@@ -578,6 +579,7 @@ void EWSPlugin::loadConfig()
 	max_user_photo_size = cfg->get_ll("ews_max_user_photo_size");
 	max_sync_changes = cfg->get_ll("ews_max_sync_changes");
 	max_get_folders = cfg->get_ll("ews_max_get_folders");
+	max_calendar_view_span = cfg->get_ll("ews_max_calendar_view_span");
 	max_get_items = cfg->get_ll("ews_max_get_items");
 	max_pending_events = cfg->get_ll("ews_max_pending_events");
 	streaming_subscription_timeout = std::chrono::seconds(cfg->get_ll("ews_streaming_subscription_timeout"));

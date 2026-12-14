@@ -68,6 +68,7 @@ class EWSError : public DispatchError {
 	ERR(CalendarIsNotOrganizer) ///< Operation is reserved for the organizer of the meeting
 	ERR(CalendarOccurrenceIndexIsOutOfRecurrenceRange) ///< InstanceIndex beyond the end of the series
 	ERR(CalendarOccurrenceIsDeletedFromRecurrence) ///< InstanceIndex of a deleted occurrence
+	ERR(CalendarViewRangeTooBig) ///< CalendarView window wider than allowed
 	ERR(CannotDeleteObject) ///< Exmdb `delete_message` operation failed
 	ERR(CannotEmptyFolder) ///< Failed to empty folder
 	ERR(CannotFindUser) ///< Not officially documented, used to signal user or domain resolution error
@@ -748,6 +749,8 @@ E(3660, "insufficient permissions to move messages out of the source folder");
 E(3661, "insufficient permissions to move the message out of its folder");
 E(3662, "insufficient permissions to take the sent item out of its folder");
 E(3663, "insufficient permissions to send the item out of its folder");
+E(3664, "CalendarView range is wider than allowed (ews_max_calendar_view_span)");
+E(3665, "CalendarView needs both StartDate and EndDate");
 
 #undef E
 }

@@ -2534,8 +2534,23 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 		if (calView->EndDate)
 			viewEnd = rop_util_nttime_to_unix(calView->EndDate->toNT());
 	}
+	/*
+	 * Every series is expanded over the whole window, which costs time and
+	 * memory per occurrence. Like Exchange (2 years), refuse a wider one.
+	 */
+	uint64_t maxSpan = ctx.plugin().max_calendar_view_span;
+	/* Both are required by the schema, without them the window is endless */
+	bool viewIncomplete = calView != nullptr &&
+	                      (!calView->StartDate || !calView->EndDate);
+	bool viewTooWide = calView != nullptr && maxSpan != 0 &&
+	                   !viewIncomplete && viewEnd > viewStart &&
+	                   static_cast<uint64_t>(viewEnd - viewStart) > maxSpan;
 
 	for (const sFolderId &folderId : request.ParentFolderIds) try {
+		if (viewIncomplete)
+			throw EWSError::SchemaValidation(E3665);
+		if (viewTooWide)
+			throw EWSError::CalendarViewRangeTooBig(E3664);
 		sFolderSpec folder = ctx.resolveFolder(folderId);
 		std::string dir = ctx.getDir(folder);
 		auto rights = itemRights(ctx, dir, folder.folderId);

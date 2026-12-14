@@ -4467,6 +4467,62 @@ static std::vector<uint64_t> reminderFolders(const EWSContext &ctx,
 }
 
 /**
+ * @brief      Occurrence of a series that starts exactly at a given time
+ *
+ * @param      ctx    Request context
+ * @param      dir    Store directory
+ * @param      fid    Folder ID of the series
+ * @param      mid    Message ID of the series
+ * @param      start  Start time (NT)
+ *
+ * @return     The occurrence, or none, e.g. for the time of a snoozed signal
+ */
+static std::optional<tCalendarItem> occurrenceStartingAt(const EWSContext &ctx,
+    const std::string &dir, uint64_t fid, uint64_t mid, uint64_t start)
+{
+	time_t t = rop_util_nttime_to_unix(start);
+	sShape shape{tItemResponseShape()};
+	for (auto &item : ctx.expandOccurrences(dir, fid, mid, t, t, shape)) {
+		auto cal = std::get_if<tCalendarItem>(&item);
+		if (cal != nullptr && cal->ItemId && cal->Start &&
+		    cal->Start->toNT() == start)
+			return std::move(*cal);
+	}
+	return std::nullopt;
+}
+
+/**
+ * @brief      Address the reminder of a series to its occurrence
+ *
+ * Like Exchange, give the ID of the occurrence the reminder is for as
+ * ItemId and that of the series as RecurringMasterItemId, so that a client
+ * can dismiss exactly that occurrence, and replay it safely. A snoozed
+ * reminder matches no occurrence start and keeps the ID of the series.
+ *
+ * @param      ctx    Request context
+ * @param      dir    Store directory
+ * @param      r      Reminder of the series, ItemId and StartDate set
+ */
+static void reminderOccurrence(const EWSContext &ctx, const std::string &dir,
+    tReminder &r) try
+{
+	sMessageEntryId meid(r.ItemId.Id.data(), r.ItemId.Id.size());
+	auto occ = occurrenceStartingAt(ctx, dir, meid.folderId(),
+	           meid.messageId(), r.StartDate.toNT());
+	if (!occ)
+		return;
+	r.RecurringMasterItemId.emplace(std::move(r.ItemId));
+	r.ItemId = *occ->ItemId;
+	if (occ->End)
+		r.EndDate = *occ->End;
+} catch (const DispatchError &err) {
+	/* Unreadable series: keep its ID, as before */
+	mlog(LV_DEBUG, "ews: GetReminders keeps the series ID: %s", err.what());
+} catch (const InputError &err) {
+	mlog(LV_DEBUG, "ews: GetReminders keeps the series ID: %s", err.what());
+}
+
+/**
  * @brief      Process GetReminders
  *
  * Lists the items of the own mailbox with an active reminder, outside
@@ -4524,7 +4580,7 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 			return EWSError::ItemPropertyRequestFailed(E3639);
 		};
 		auto fids = reminderFolders(ctx, dir);
-		const proptag_t cols[] = {PR_ENTRYID, PR_SUBJECT,
+		const proptag_t cols[] = {PR_ENTRYID, PR_CHANGE_KEY, PR_SUBJECT,
 			PR_MESSAGE_CLASS, t.signal, t.start, t.end,
 			t.location, t.goid, t.recur, t.delta};
 		const auto &bt = request.BeginTime, &et = request.EndTime;
@@ -4590,6 +4646,10 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 			max = std::min(max, static_cast<size_t>(*want));
 		if (rem.size() > max)
 			rem.erase(rem.begin() + max, rem.end());
+		/* Only for those kept: each expansion loads the series */
+		for (auto &r : rem)
+			if (r.recurring)
+				reminderOccurrence(ctx, dir, r);
 		data.success();
 	} catch (const EWSError &err) {
 		data = mGetRemindersResponse(err);
@@ -4650,7 +4710,8 @@ static uint64_t nextSeriesSignal(const EWSContext &ctx,
  *
  * Snooze moves the reminder to NewReminderTime. Dismiss turns the
  * reminder off, or moves a series on to its next occurrence that has
- * not started yet.
+ * not started yet. With the occurrence ID that GetReminders gives, the
+ * series moves on from that occurrence, and a replay writes nothing.
  *
  * @param      request   Request data
  * @param      response  XMLElement to store response in
@@ -4673,7 +4734,12 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 		auto &exmdb = ctx.plugin().exmdb;
 		for (const auto &action : request.ReminderItemActions) {
 			const auto &iid = action.ItemId.Id;
-			C::assertIdType(action.ItemId.type, tItemId::ID_ITEM);
+			/* An occurrence ID, from GetReminders, names the occurrence */
+			std::optional<uint32_t> basedate;
+			if (action.ItemId.type == tItemId::ID_OCCURRENCE)
+				basedate = sOccurrenceId(iid.data(), iid.size()).basedate;
+			else
+				C::assertIdType(action.ItemId.type, tItemId::ID_ITEM);
 			sMessageEntryId meid(iid.data(), iid.size());
 			uint64_t mid = meid.messageId();
 			sFolderSpec folder = ctx.resolveFolder(meid);
@@ -4703,6 +4769,8 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 				shape.write(TAGGED_PROPVAL{sgTag,
 					C::construct<uint64_t>(v)});
 			};
+			/* A replayed Dismiss of an occurrence already left behind */
+			bool unchanged = false;
 			const auto &kind = action.ActionType;
 			if (kind == "Snooze") {
 				const auto &when = action.NewReminderTime;
@@ -4725,12 +4793,27 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 					 * any already begun, which a stale
 					 * signal would bring back one by one.
 					 */
-					uint64_t occ = *sig;
-					occ += int64_t{d} * 600000000;
-					occ = std::max(occ,
-					      rop_util_current_nttime());
-					setSignal(nextSeriesSignal(ctx, dir,
-						folder.folderId, mid, occ, d));
+					/* Start of the occurrence the signal is for */
+					uint64_t cur = *sig + int64_t{d} * 600000000;
+					uint64_t occ = cur;
+					if (basedate) {
+						/* The same occurrence each time it is replayed */
+						occ = ctx.occurrenceTimes(dir, mid,
+						      *basedate).first;
+						/*
+						 * The series is already past it, by a
+						 * Dismiss: a snoozed signal starts no
+						 * occurrence, unless snoozed to the very
+						 * start of a later one minus the delta.
+						 */
+						unchanged = cur > occ &&
+						            occurrenceStartingAt(ctx, dir,
+						            folder.folderId, mid, cur);
+					}
+					if (!unchanged)
+						setSignal(nextSeriesSignal(ctx, dir,
+							folder.folderId, mid, std::max(occ,
+							rop_util_current_nttime()), d));
 				} catch (const EWSError &err) {
 					/*
 					 * Only an unreadable recurrence stops the
@@ -4747,14 +4830,16 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 			} else {
 				throw EWSError::InvalidRequest(E3642);
 			}
-			ctx.updated(dir, meid, shape);
-			const TPROPVAL_ARRAY propArray = shape.write();
-			PROBLEM_ARRAY problems;
-			if (!exmdb.set_message_properties(dir.c_str(),
-			    ctx.effectiveUser(folder), CP_ACP, mid,
-			    &propArray, &problems))
-				throw EWSError::ItemSave(E3643);
-			/* Written: report it even if its new change key cannot be read */
+			if (!unchanged) {
+				ctx.updated(dir, meid, shape);
+				const TPROPVAL_ARRAY propArray = shape.write();
+				PROBLEM_ARRAY problems;
+				if (!exmdb.set_message_properties(dir.c_str(),
+				    ctx.effectiveUser(folder), CP_ACP, mid,
+				    &propArray, &problems))
+					throw EWSError::ItemSave(E3643);
+			}
+			/* Done: report it even if its change key cannot be read */
 			auto &done = data.UpdatedItemIds.emplace_back(action.ItemId);
 			try {
 				static constexpr proptag_t ckTags[] = {PR_CHANGE_KEY};

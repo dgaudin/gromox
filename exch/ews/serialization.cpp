@@ -2231,6 +2231,7 @@ void tReminder::serialize(tinyxml2::XMLElement *xml) const
 	XMLDUMPT(StartDate);
 	XMLDUMPT(EndDate);
 	XMLDUMPT(ItemId);
+	XMLDUMPT(RecurringMasterItemId);
 	XMLDUMPT(ReminderGroup);
 	XMLDUMPT(UID);
 }

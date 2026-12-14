@@ -4362,8 +4362,11 @@ struct tReminder : public NS_EWS_Types {
 	sTimePoint StartDate;
 	sTimePoint EndDate;
 	tItemId ItemId;
+	std::optional<tItemId> RecurringMasterItemId;
 	std::string ReminderGroup;
 	std::string UID;
+
+	bool recurring = false; ///< Series, not serialized
 
 	void serialize(tinyxml2::XMLElement *) const;
 };

@@ -2434,6 +2434,8 @@ tReminder::tReminder(const TPROPVAL_ARRAY &row, const tags &t) :
 	ItemId(sBase64Binary(row.get<const BINARY>(PR_ENTRYID)),
 	       tItemId::ID_ITEM)
 {
+	if (auto ck = row.get<const BINARY>(PR_CHANGE_KEY))
+		ItemId.ChangeKey.emplace(ck);
 	if (auto v = row.get<const char>(PR_SUBJECT))
 		Subject = v;
 	auto loc = row.get<const char>(t.location);
@@ -2443,6 +2445,7 @@ tReminder::tReminder(const TPROPVAL_ARRAY &row, const tags &t) :
 	auto end = row.get<const uint64_t>(t.end);
 	auto recur = row.get<const uint8_t>(t.recur);
 	if (recur != nullptr && *recur) {
+		recurring = true;
 		/* The master carries the dates of the first occurrence */
 		auto delta = sane_delta(row.get<const int32_t>(t.delta));
 		uint64_t occ = ReminderTime.toNT() +

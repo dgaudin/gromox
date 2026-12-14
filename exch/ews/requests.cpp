@@ -4663,6 +4663,12 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 	response->SetName("m:PerformReminderActionResponse");
 
 	mPerformReminderActionResponse data;
+	/* Report what was already written along with the error */
+	auto fail = [&](const EWSError &err) {
+		auto done = std::move(data.UpdatedItemIds);
+		data = mPerformReminderActionResponse(err);
+		data.UpdatedItemIds = std::move(done);
+	};
 	try {
 		auto &exmdb = ctx.plugin().exmdb;
 		for (const auto &action : request.ReminderItemActions) {
@@ -4748,20 +4754,24 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 			    ctx.effectiveUser(folder), CP_ACP, mid,
 			    &propArray, &problems))
 				throw EWSError::ItemSave(E3643);
-			/* Hand back the new change key */
-			static constexpr proptag_t ckTags[] = {PR_CHANGE_KEY};
-			auto ck = ctx.getItemProps(dir, mid, ckTags);
-			auto &ids = data.UpdatedItemIds;
-			auto &done = ids.emplace_back(action.ItemId);
-			if (auto bin = ck.get<const BINARY>(PR_CHANGE_KEY))
-				done.ChangeKey.emplace(bin);
+			/* Written: report it even if its new change key cannot be read */
+			auto &done = data.UpdatedItemIds.emplace_back(action.ItemId);
+			try {
+				static constexpr proptag_t ckTags[] = {PR_CHANGE_KEY};
+				auto ck = ctx.getItemProps(dir, mid, ckTags);
+				if (auto bin = ck.get<const BINARY>(PR_CHANGE_KEY))
+					done.ChangeKey.emplace(bin);
+			} catch (const DispatchError &) {
+				/* Keep the older one, the client fetches the item again */
+			}
 		}
 		data.success();
 	} catch (const EWSError &err) {
-		/* Report what was already written along with the error */
-		auto done = std::move(data.UpdatedItemIds);
-		data = mPerformReminderActionResponse(err);
-		data.UpdatedItemIds = std::move(done);
+		fail(err);
+	} catch (const DispatchError &err) {
+		/* A failed store access, not an HTTP 500 that hides what was done */
+		mlog(LV_ERR, "ews: PerformReminderAction: %s", err.what());
+		fail(EWSError::InternalServerError(err.what()));
 	}
 	data.serialize(response);
 }

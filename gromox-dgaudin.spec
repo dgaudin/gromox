@@ -1,8 +1,8 @@
 %define _libexecdir %_prefix/libexec
 
 Name:           gromox
-Version:        3.14
-Release:        15.dgaudin%{?dist}
+Version:        3.15
+Release:        1.dgaudin%{?dist}
 Summary:        Groupware server backend with RPC, IMAP,POP3, PHP-MAPI support
 License:        AGPL-3.0-or-later AND GPL-2.0-only AND GPL-3.0-or-later
 Group:          Productivity/Networking/Email/Servers
@@ -36,6 +36,7 @@ BuildRequires:  php-devel >= 7
 BuildRequires:  xz
 BuildRequires:  group(gromox)
 BuildRequires:  pkgconfig(fmt) >= 8
+BuildRequires:  pkgconfig(icu-uc)
 BuildRequires:  pkgconfig(jsoncpp) >= 1.4.0
 BuildRequires:  pkgconfig(krb5-gssapi)
 BuildRequires:  pkgconfig(libHX) >= 4.28

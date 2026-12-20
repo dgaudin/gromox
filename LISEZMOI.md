@@ -49,3 +49,9 @@ le spec effectivement utilisé sur cette branche.
 ## Historique
 
 - 3.14-15.dgaudin : spec récupéré du SRPM (voir « Origine du spec »).
+- 3.15-1.dgaudin (2026-12-20) : `Version` 3.15, `Release` 1.dgaudin, et
+  `BuildRequires: pkgconfig(icu-uc)`, nouvelle dépendance de la 3.15. Sources :
+  `git archive` de `d56309c2d` (fusion de gromox-3.15-19 dans le fork), archive
+  sha256 `d17d4ec7adde1f9b55d9130d1b88487fd1a26bec73fbb4e30502520cc176d006`.
+  RPM `gromox-3.15-1.dgaudin.el10.x86_64.rpm` sha256
+  `e86cc98c621c727d7fe88c3411896d79921d80baf2419481deab4b835d410742`. `%check` : 17/17.

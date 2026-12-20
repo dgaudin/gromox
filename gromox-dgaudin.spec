@@ -1,0 +1,1356 @@
+%define _libexecdir %_prefix/libexec
+
+Name:           gromox
+Version:        3.14
+Release:        15.dgaudin%{?dist}
+Summary:        Groupware server backend with RPC, IMAP,POP3, PHP-MAPI support
+License:        AGPL-3.0-or-later AND GPL-2.0-only AND GPL-3.0-or-later
+Group:          Productivity/Networking/Email/Servers
+URL:            https://grommunio.com/
+Source:         %name-%version.tar.xz
+Source8:        %name.keyring
+Source9:        %name-rpmlintrc
+BuildRequires:  automake >= 1.11
+BuildRequires:  fdupes
+%if 0%{?suse_version} && 0%{?suse_version} < 1600
+BuildRequires:  gcc12-c++
+%else
+BuildRequires:  gcc-c++
+%endif
+%if 0%{?suse_version}
+BuildRequires:  libmysqlclient-devel >= 5.6
+BuildRequires:  openldap2-devel
+%else
+BuildRequires:  mariadb-devel >= 5.6
+BuildRequires:  openldap-devel
+%endif
+BuildRequires:  libtool >= 2
+BuildRequires:  make
+BuildRequires:  pam-devel
+BuildRequires:  pkg-config
+%if 0%{?suse_version} >= 1550 || 0%{?sle_version} >= 150400
+BuildRequires:  php8-devel
+%else
+BuildRequires:  php-devel >= 7
+%endif
+BuildRequires:  xz
+BuildRequires:  group(gromox)
+BuildRequires:  pkgconfig(fmt) >= 8
+BuildRequires:  pkgconfig(jsoncpp) >= 1.4.0
+BuildRequires:  pkgconfig(krb5-gssapi)
+BuildRequires:  pkgconfig(libHX) >= 4.28
+BuildRequires:  pkgconfig(libcrypto)
+BuildRequires:  pkgconfig(libcurl)
+BuildRequires:  pkgconfig(libesedb)
+BuildRequires:  pkgconfig(libolecf)
+BuildRequires:  pkgconfig(libpff)
+BuildRequires:  pkgconfig(libssl)
+BuildRequires:  pkgconfig(libxml-2.0)
+BuildRequires:  pkgconfig(libxxhash)
+BuildRequires:  pkgconfig(libzstd)
+BuildRequires:  pkgconfig(sqlite3)
+BuildRequires:  pkgconfig(tinyxml2) >= 8
+BuildRequires:  pkgconfig(wmime) >= 1
+BuildRequires:  pkgconfig(zlib)
+BuildRequires:  user(grommunio)
+BuildRequires:  user(gromox)
+%if 0%{?suse_version}
+Requires:       glibc-locale-base
+%if 0%{?suse_version} >= 1600
+Requires:       glibc-gconv-modules-extra
+%endif
+%endif
+%if 0%{?suse_version} >= 1550 || 0%{?sle_version} >= 150400
+# Require php-cli/fpm (and modules) that have a chance of loading mapi.so
+# which means same generation as the one we built with.
+Requires:       php8-cli
+Requires:       php8-fpm
+Requires:       php8-mysql
+Requires:       php8-posix
+Requires:       php8-soap
+%endif
+%if 0%{?rhel} || 0%{?fedora_version}
+Requires:       php-cli
+Requires:       php-fpm
+Requires:       php-mysqlnd
+Requires:       php-posix
+Requires:       php-soap
+%endif
+Recommends:     chawan
+Recommends:     libreoffice-writer
+Requires:       w3m
+Requires(pre):  user(grommunio)
+Requires(pre):  user(gromox)
+Requires(pre):  group(gromox)
+Provides:       php-mapi-gromox = %version-%release
+Conflicts:      grommunio-admin-api < 1.10.7
+Recommends:     mapitags
+%{?systemd_ordering}
+%if !0%{?_pamdir:1}
+%define _pamdir /%_lib/security
+%endif
+
+%description
+Gromox is the central groupware server component of grommunio. It is
+capable of serving as a replacement for Microsoft Exchange and
+compatibles. Connectivity options include RPC/HTTP (Outlook
+Anywhere), MAPI/HTTP, IMAP, POP3, an SMTP-speaking LDA, and a PHP
+module with a Z-MAPI function subset.
+
+Import is possible from PST/OST/MSG/CDFV2/TNEF, EML/ICAL/VCF, Kopano,
+Zarafa, and via imapsync.
+
+Gromox relies on other components to provide a sensibly complete mail
+system, such as Postfix as a mail transfer agent, and grommunio-admin
+for user management. A webmail client interface is available with
+grommunio-web. The grommunio appliance ships these essentials and has a
+ready-to-run installation of Gromox.
+
+%prep
+%autosetup -p1
+
+%build
+autoreconf -fi
+%configure \
+%if 0%{?suse_version} && 0%{?suse_version} < 1600
+	CC=gcc-12 CXX=g++-12 \
+%endif
+	CFLAGS="%optflags -Og -fno-omit-frame-pointer -DXXH_NO_INLINE_HINTS=1" \
+	CXXFLAGS="%optflags -Og -fno-omit-frame-pointer -DXXH_NO_INLINE_HINTS=1" \
+	PACKAGE_VERSION="%version"
+%make_build V=1
+
+%install
+b="%buildroot"
+%make_install
+%if "%_pamdir" != "%_libdir/security"
+# libtool gets confused if pamlibdir is not below prefix;
+# as such we are not using `make install pamlibdir=...`
+mkdir -pv "$b/%_pamdir"
+mv "$b/%_libdir/security"/* "$b/%_pamdir/"
+%endif
+# done in system-user-gromox (which exists for ease of building for multiple distros)
+rm -fv "%buildroot/%_sysusersdir/sysusers-gromox.conf"
+for i in /var/lib/gromox /var/lib/gromox/domain \
+    /var/lib/gromox/queue \
+    /var/lib/gromox/queue/mess /var/lib/gromox/queue/save \
+    /var/lib/gromox/queue/cache \
+    /var/lib/gromox/user \
+    /var/log/gromox; do
+	mkdir -p "$b/$i"
+done
+
+find "$b" -type f -name "*.la" -delete
+rm -fv "$b/%_libdir"/*.so
+
+mkdir -p "$b/%_sysconfdir/%name" "$b/%_datadir/%name"
+%if 0%{?suse_version} >= 1550 || 0%{?sle_version} >= 150400
+mkdir -p "$b/etc/php8/fpm/php-fpm.d"
+cp -a "$b/usr/share/gromox/fpm-gromox.conf.sample" "$b/etc/php8/fpm/php-fpm.d/gromox.conf"
+%endif
+%if 0%{?sle_version} && 0%{?sle_version} < 150400
+mkdir -p "$b/etc/php7/fpm/php-fpm.d"
+cp -a "$b/usr/share/gromox/fpm-gromox.conf.sample" "$b/etc/php7/fpm/php-fpm.d/gromox.conf"
+%endif
+%if 0%{?rhel} || 0%{?fedora_version}
+mkdir -p "$b/etc/php-fpm.d"
+cp -a "$b/usr/share/gromox/fpm-gromox.conf.sample" "$b/etc/php-fpm.d/gromox.conf"
+%endif
+perl -i -lpe 's{Type=simple}{Type=simple\nRestart=on-failure}' "$b/%_unitdir"/*.service
+%fdupes %buildroot/%_prefix
+
+%check
+%make_build check V=1
+
+# Though services autoreconnect, starting them in the preferred order services is smoother
+%global services gromox-istore.service gromox-http.service gromox-zcore.service gromox-event.service gromox-midb.service gromox-imap.service gromox-pop3.service gromox-delivery.service gromox-delivery-queue.service gromox-snapshot.service gromox-snapshot.timer gromox-cleaner.service
+%global old_services gromox-timer.service
+
+%if 0%{?service_add_pre:1}
+%pre
+# User addition done a priori by system-user-gromox(!)
+%service_add_pre %services
+%endif
+
+%post
+/sbin/ldconfig
+%tmpfiles_create tmpfiles-gromox.conf
+%if 0%{?service_add_post:1}
+%service_add_post %services
+%else
+%systemd_post %services
+%endif
+if ! test -x /usr/bin/systemctl; then
+	exit 0
+fi
+# saslauthd/keycloak re-opens pam_gromox.so everytime, however
+# libgromox_common.so unfortunately stays resident because of
+# STB_UNIQUE symbols, which is a problem when other libraries are up
+# to date.
+#
+# This replicates the del_postun macro
+
+if [ $1 -gt 1 ] && [ -x /usr/lib/systemd/systemd-update-helper ]; then
+	DISABLE_RESTART_ON_UPDATE=no
+	[ -e /etc/sysconfig/services ] && . /etc/sysconfig/services || :
+	case "$DISABLE_RESTART_ON_UPDATE" in
+	yes|1) ;;
+	*)
+		for i in grommunio-chat.service grommunio-keycloak.service php-fpm.service saslauthd.service; do
+			if /usr/bin/systemctl is-active "$i" >/dev/zero 2>/dev/null; then
+				/usr/lib/systemd/systemd-update-helper mark-restart-system-units "$i" || :
+			fi
+		done;;
+	esac
+fi
+
+%preun
+%if 0%{?service_del_preun:1}
+%service_del_preun %services
+%else
+%systemd_preun %services
+%endif
+if [ -x /usr/lib/systemd/systemd-update-helper ]; then
+	/usr/lib/systemd/systemd-update-helper remove-system-units %old_services || :
+fi
+
+%postun
+%if 0%{?service_del_postun:1}
+%service_del_postun %services
+%else
+%systemd_postun_with_restart %services
+%endif
+/sbin/ldconfig
+
+%files
+%_sysconfdir/php*
+# "grommunio" permission is exercised by grommunio-admin-api.
+# pam.cfg needs to be accessible by arbitrary programs (hence we need at least 0751).
+%attr(0755,grommunio,gromoxcf) %dir %_sysconfdir/%name/
+%_sbindir/gromox-*
+%_libdir/*.so.*
+%_libdir/php*/
+%_libexecdir/%name/
+%_pamdir/
+%_datadir/%name/
+%_mandir/man*/*.[0-9]*
+%_tmpfilesdir/*.conf
+%_unitdir/*
+%attr(0770,gromox,gromox) /var/lib/gromox/
+%attr(0770,gromox,gromox) /var/log/gromox/
+%if 0%{?suse_version} >= 1500 && 0%{?suse_version} < 1550
+%dir %_libexecdir
+%endif
+%license LICENSE.txt
+%doc doc/changelog.rst
+
+%changelog
+* Tue Nov 24 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.14
+  * php_mapi has been made compatible again with php-opcache.
+  * midb/imap: Full synchronization of IMAP keywords from and to
+    MAPI categories (both directions).
+  * `gromox-export --vcard` can be invoked with multiple message
+    object IDs, generating a vCard bundle.
+  * gromox-oxvcard recognizes vCard 4 data: URIs.
+  * gromox-mbop has a new command `purge-orphan-perms`
+  * Added audit logging to emsmdb and zcore. (Enabled as before via
+    log_level >=5.)
+  * Sped up message deletion.
+  * Support LibreOffice lowriter as a rtf2html backend.
+  * The default LDAP connection parameters can now be placed in
+    MariaDB. A local ldap_adaptor.cfg file is no longer needed.
+  * Newly created folders inherit their parent ACL.
+  * gromox-mbop exaddrxlat/zaddrxlat no longer requirs the `-m`
+    parameter.
+  * gromox-mbck checks and repairs PR_SOURCE_KEY.
+  * e2g can launch Exchange export operations in parallel.
+  * EWS: Support for inbox rule operations
+  * oxdisco: Implement part of the autodiscover.svc endpoint,
+    (just) the GetUserSettings operation.
+  * Synchronization (ICS) robustness, stricter policing of data in
+    PR_SOURCE_KEY, PR_PARENT_SOURCE_KEY.
+  * Rule processing is now using the "Twostep" implementation
+    exclusively.
+  * The meeting request autoprocessor is now enabled by default.
+  * A fresh deferred send implementation that runs directly from
+    istore.
+* Fri Oct  2 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.12
+  * EWS, EMSMDB (Outlook), zcore (g-web), gromox-export:
+    MAPI-to-INET conversions now utilize VMIME to produce RFC 5322
+    messages. Attachment filenames with e.g. umlauts are now
+    preserved and RFC 2231 encoded.
+  * zcore: User recreation (new numeric user ID in mariadb tables)
+    with the same mailbox directory is now detected and old
+    sessions abolished.
+  * A process leak (zombies piling up) during RTF-to-HTML
+    conversions was plugged. This had affected systems without
+    Pandoc installed.
+  * EWS: PidLidAppointmentSubType will be set when a user accepts a
+    meeting request.
+  * EWS: Answered meeting requests are marked as "processed", and
+    moved to Deleted Items, mimicing Exchange-EWS behavior.
+  * EWS: GlobalObjectId-based iCal UIDs are emitted as uppercase so
+    they match what other Gromox parts do for a given message.
+  * exmdb: When a store guest copied a folder, insufficient
+    permissions were set on the new folder and the copy could fail,
+    which was fixed.
+  * mr-autoproc: Meeting placeholders will now get tentative
+    status, and the all-day property will be present.
+  * mr-autoproc: Automatic meeting responses now have attendees
+    conveyed (particularly in iCal output).
+  * The freebusy API had erroneously reported wrong values for the
+    is_private/is_reminder/has_details fields.
+- Drop 0001-build-drop-D_TIME_BITS-64.patch, 0002-zombies.patch
+  (merged)
+* Thu Sep 24 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.11
+  * imap: implement FETCH BINARY / BINARY.SIZE
+  * lda: out-of-office replies now derive a subject from the
+    incoming message when the mailbox has none stored, e.g. when
+    OOF is set over EWS. The new config directive
+    gromox.cfg:``autoreply_subject_prefix`` was added.
+  * emsmdb, zcore: new per-mailbox settings MessageCopyForSentAs
+    and MessageCopyForSendOnBehalf.
+  * mbop: new "get-msgcopy", "set-msgcopy" and "clear-msgcopy"
+    commands
+  * delivery: the new gromox.cfg directive
+    ``lda_relay_unknown_recipients`` hands autoreplies and bounce
+    reports for mailbox-less addresses of local domains to the MTA,
+    for use in split domain setups
+  * The rule processor now logs the outcome of condition
+    evaluations.
+  * INET↔MAPI conversions specifically recognize OpenPGP MIME and
+    GpgOL messages.
+  * A delegate's answer to a meeting invitation is sent in the name
+    of the mailbox it was addressed to, rather than the delegate's
+    own.
+  * Meeting replies carry the ORGANIZER property that RFC 5546 asks
+    for, and name the delegate who answered in the attendee's
+    SENT-BY parameter.
+  * The rule processor executes Extended Rules' OP_MOVE/OP_COPY now
+    and matches string restrictions across PT_STRING8↔PT_UNICODE.
+  * zcore: When folder permissions are updated, the updated
+    delegate list for exmdb is now constructed from
+    PR_SCHDINFO_DELEGATE_ENTRYIDS rather than the recipients of the
+    "Schedule+ EMS Interface" rule, so that delegates who are to
+    not receive meeting copies actually get delegate permissions.
+  * During MAPI-to-iCalender conversions, TZID is now omitted when
+    exporting timeless DATE values.
+  * Repaired some instances where the by-time message lookup index
+    would go out of sync with a folder's message set and indicate
+    fewer messages present than there were.
+  * kdb2mt: An inefficiency that led to exponential time waste
+    processing deeply-nested messages was eliminated.
+- Add 0001-build-drop-D_TIME_BITS-64.patch, 0002-zombies.patch
+* Sat Aug 22 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.10
+  * midb now synchronizes IMAP message flags to and from the
+    mailbox so they survive a deletion of midb.sqlite3.
+  * midb/imapd now supports IMAP keywords.
+  * EWS now supports the Outlook-for-Mac smart response draft types
+    (ReplyToItem/ReplyAllToItem/ForwardItem).
+  * EWS: the FindPeople and GetUserPhoto commands now also search
+    for matches in in personal contacts.
+  * pff2mt: It is now possible to place a private mailbox dump
+    (.pst) into a public folder. See behavioral changes too.
+  * mysql_adaptor: A local object cache (TTL 1 minute) was added
+    for recurrent user ID↔name lookups and group membership
+    queries.
+  * pff2mt, kdb2mt: The root folder from PFF files and KDB
+    mailboxes is now emitted as "unanchored" in the GXMT stream
+    (previously: anchored to IPM_SUBTREE) and is now subject to
+    re-anchoring (``gromox-import -B``).
+  * ruleproc: Rule conditions like "is received from" can use
+    multiple internal representations, but only now an equivalence
+    match was added.
+* Thu Jul 23 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.9
+  * exmdb: The link_messages EXRPC was sped up, which is used by
+    g-web's indexed search to fill the results folder.
+  * The meeting processor now sends booking confirmation for
+    auto-accepted requests, now handles incoming cancellations, and
+    permits back-to-back room bookings (previously it wanted a gap
+    of at least 1 second).
+  * EWS: meetings are now sent with a fair bit more meeting
+    properties, making them actionable meetings rather than just
+    plain appointments.
+  * EWS: support for some more tags and request types that
+    previously had led to warning messages in the log.
+  * EWS now sends meeting cancellations when deleting a whole item.
+  * Synthesize the PR_RTF_IN_SYNC MAPI property, fixing a case
+    where Outlook could show HTML messages as plaintext.
+  * The hierarchy synchronization procedure for OL no longer emits
+    out-of-spec error codes for duplicate folders.
+  * Messages without mandatory ICS properties are no longer
+    advertised to OL Cached Mode for download.
+* Tue Jun 30 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.8
+  * The Information Store now supports a per-store split-process
+    model.
+  * Support for custom per-message keywords (a.k.a. color
+    categories) in IMAP.
+  * Partial IMAP4rev2 support (ENABLE, NAMESPACE, SELECT/EXAMINE,
+    STATUS SIZE/DELETED, ESEARCH, (UID) MOVE, LIST-EXTENDED,
+    SEARCHRES).
+  * Conversions between HTML and RTF now support and prefer the use
+    of the external converter Pandoc, if installed.
+  * Conversions from HTML to plaintext now support the use of
+    Pandoc as a fallback if chawan/w3m is not present.
+  * Server side rule and meeting processor: On reception of meeting
+    updates, the prior calendar entry is replaced (rather than left
+    untouched, which caused duplicates).
+  * ruleproc now ignores stale meeting updates (e.g. if an older
+    update was held up in SMTP queues and was delivered late past
+    another).
+  * imap: searching by Bcc field is now supported.
+  * imap: STORE commands no longer fail when unrecognized flags are
+    used.
+  * midb: the SENTBEFORE/SENTON/SENTSINCE imap search keywords now
+    test against the Date header rather than
+    PR_LAST_MODIFICATION_TIME.
+  * midb: the SENT* keywords now disregard timezone as mandated.
+  * imap: FETCH/STORE/SEARCH no longer produce EXPUNGE replies.
+  * ews: no longer loses the attendee list of an appointment when
+    saved.
+- Add 9df950230.patch
+* Thu Apr 30 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.7
+  * Outlook no longer loses appointsments when a shared calendar is opened
+  * The "percentage complete" of an appointment was mangled when
+    passing through EWS, which has been fixed.
+  * EWS now synthesizes a value for the "Received Time" field.
+  * AutoDiscover no longer erroneously advertises OWA API support.
+    This had made it impossible for Thunderbird to connect.
+  * EWS: Setting the read flag on a message no longer generates the
+    E-2901/E-3418 error message on the server.
+  * The EWS implementation now performs retrieval/update of Out Of
+    Office settings such that it works in multi-server
+    environments.
+  * The use of Qmail as an outgoing SMTP server is now supported by
+    the message sending routines.
+  * Fix a case of Outlook notifications getting potentially suppressed.
+  * Fix a case of `sqlite_busy on /var/lib/gromox/user/xyz: held by
+    unknown` log message appearing in the exmdb daemon
+    (gromox-http/istore).
+  * Conversion from MAPI to iCal appoinments used the wrong UID for
+    exceptions in a recurring series, which has been fixed.
+  * Reading iCal timezone definitions mangled the daylightbias,
+    which was fixed.
+  * Logins with Outlook 2010 now work when Gromox is running with
+    OpenSSL 3.
+* Thu Mar 26 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.6
+  * exmdb: read multi-server map exclusively from SQL rather than
+    exmdb_list.txt
+  * oab: Gromox now serves Offline Addressbook files
+  * ews: implement task creation, update, and property retrieval
+  * ews: implement ExpandDL, GetPersona, CreateUserConfiguration,
+    UpdateUserConfiguration, DeleteUserConfiguration,
+    DeleteAttachment, AddDelegate, UpdateDelegate and
+    RemoveDelegate operations
+  * ews: implement calendar occurrence operations (create, update,
+    delete) with timezone support
+  * ews: implement lifecycle for meetings: invitation sending on
+    UpdateItem, cancellations on DeleteItem, and responses to
+    organizer on accept/decline
+  * ews: generate read receipts when marking messages as read,
+    honor SuppressReadReceipts on UpdateItem
+  * oxdisco: support for impersonation username syntax with EAS
+  * eml2mt: output GXMT data as soon as practical
+- Drop gcc16.patch (merged)
+* Thu Feb 26 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.5
+  * Finer-grained control over listening socket creation
+  * importer: make -B option usable with public stores
+  * emsmdb: async notification connections were not marked active
+    and would not deliver a signal of new pending events
+  * emsmdb: repair EcDoAsyncWaitEx to immediately return when
+    notifications are already pending in the session queue
+  * emsmdb: fix UAF/crash when notifications are sent over RPCH
+  * oxcical: upon reception of non-recurring appointments, the
+    PidLidRecurring=0 property will be set now, as some Outlook
+    versions fail to show appointments in the
+    daily/weekly/monthly view if the property is absent
+  * oxcmail: messages with timezones ±08xx/09xx were mistreated
+    as UTC
+  * oxvcard: fixed a field shift in the ADR line's parsing and
+    emission
+  * ews: trim all C0 control codes from XML response
+  * exmdb: limit production of PR_RTF_COMPRESSED variants of
+    PR_BODY/PR_HTML when saving messages to IPM.Task objects
+  * Plugged a memory leak that occurred when a multi-HTML
+    Internet Mail is converted to MAPI
+  * Plugged a memleak that occurred when HTML is converted to RTF
+  * Plugged a logical memleak stemming from never shrinking the
+    buffer of `FETCH RFC822` and related commands
+* Sun Feb 22 2026 Jan Engelhardt <jengelh@inai.de>
+- Add gcc16.patch [boo#1258491]
+* Mon Feb  2 2026 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.4
+  * mbop: new "zaddrxlat" command
+  * delivery: add pre-delivery junk shelving and ``lda_junk_rules``
+    config directive
+  * mrautoproc: server-side processed meeting requests
+    automatically entered into the calendar had lacked the flags
+    asfMeeting+asfReceived, which was fixed.
+  * nsp: seeking backwards with the seekEntries routine jumped too
+    far backwards, causing the last screenful of the Outlook GAL to
+    be misrepresented.
+  * oxcmail: the "Keywords:" RFC5322 header (Categories) used to
+    get filled with text garbage, which is now fixed.
+  * zcore: plug a memory leak occuring when importing vCards
+  * Any data, when converted from windows-1255 or 1258 character
+    set to Unicode, sometimes lost the last character in the
+    conversion, which has been fixed.
+  * exmdb: abort purge-datafiles if there is a database error midway
+  * imap: release potentially-large APPEND buffers much earlier
+  * exporter: plug two memory leaks
+  * oxcmail: limit nesting depth of attachments during export to 7
+  * oxcmail: RFC 5322 header fields are now treated as US-ASCII as
+    mandated, and no longer magically assumed to be in the same
+    charset as the body.
+  * exporter: FAI messages are no longer emitted by default and
+    explicitly need to be requested with the -a option.
+  * ruleproc: treat not only "Busy" as a collision, but also
+    "Tentative" and "Out-Of-Office"
+  * ab_tree: PR_COMPANY_NAME is no longer synthesized from the
+    title of the domain a user belongs to
+* Sat Dec 27 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.3
+  * oxvcard: include photo when converting MAPI contact objects to
+    VCARD
+  * exporter: support export of multiple messages to GXMT
+  * exporter: support for folder export to GXMT
+  * importer: support a read-only mode
+  * exmdb: include RTF in the cross-body format synchronization
+    when the message is saved, making Outlook Notes or Outlook
+    Contact notes display something in grommunio-web and other
+    clients
+  * exmdb: new read_delegate/write_delegate EXRPCs so that
+    delegates.txt is no longer accessed via filesystem
+  * exch: allow user sending mail with From: line set to own aliases
+  * mysql_adaptor: regard aliases for user_ids and displayname
+  * ews: recognize <TimeZoneContext> elements located in the SOAP
+    header
+  * ews: avoid sending newly created message items when message
+    invitation flag is set
+  * zcore: obtain freebusy information for own mailbox using owner
+    mode, so that setting e.g. the "default" ACL default for one's
+    calender does not deprive the user of his own freebusy view.
+  * exmdb: the event volley when the last row of a MAPI table with
+    categories got deleted had wrong event data
+  * emsmdb: calls over RPCH with large outputs would sometimes just
+    report an error due to insufficient buffer sizes, which has
+    been fixed.
+  * mapi_lib: repair botched html_to_rtf with non-UTF-8 HTML input
+  * rtf_to_html and html_to_plain misconverted
+    U+007F,U+07FF,U+7FFF,U+7FFFF to faulty UTF-8, which has been
+    fixed
+* Mon Nov 24 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.2
+  * More supported EWS handlers and types (GetRoomLists, GetRooms,
+    tItemAttachment, tUserConfigurationName, CategoryList, ReplyTo)
+  * istore: standalone exmdb_provider process launcher
+  * oxcmail: on export (MAPI-to-IM), recognize EX-in-ONEOFF and
+    EMSAB (GAB) entryids in the Reply-To field and substitute them
+  * kdb2mt: entryids and search keys for senders/recipients are now
+    translated with the help of user maps
+  * ab_tree: users with HIDE_FROM_GAL or HIDE_FROM_AL were not
+    hidden in all cases, which has been rectified
+  * imap: suppress ``AUTH=LOGIN`` advertisement before TLS
+    established and instead emit ``LOGINDISABLED`` capability
+  * ews: avoid sending out emClient's draft messages
+  * exmdb: MAPI table row deletion events were not being delivered,
+    which was fixed
+  * delivery: the OOF autoresponder was rewritten so it does not
+    use direct filesystem access anymore (since the mailbox might
+    not be present on the same host where the LDA runs)
+* Sun Oct 26 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.1
+  * http: support for SPNEGO authentication (Kerberos-in-SPNEGO or
+    NTLMSSP-in-SPNEGO) with the HTTP "Authorization: Negotiate"
+    header.
+  * dscli: try all oxdisco URLs until one succeeds
+  * exmdb: support repeated import of permission data
+  * ews: create calendar item after accepting a MR with MacMail
+  * emsmdb,zcore: Send-As mail now correctly has the delegator in
+    Envelope-From
+  * email_lib: deal with MIME parts with zero header lines
+  * nsp: avoid buffer overruns in nsp_interface_fetch_property
+  * emsmdb: Partial message change tracking was buggy and deleted
+  * http: A workaround was added for OpenSSL 3.0 so that
+    connections from Outlook 2010 once again succeed.
+  * mysql_adaptor: Improve the time needed to compute the composite
+    mailbox permission for user in a case of a mailbox with 100K
+    ACL entries.
+  * exmdb: deactivate movecopy/deletemessages event storm compaction
+  * emsmdb: outgoing lzxpress compression in the EMSMDB protocol is
+    now disabled as it does not compress well for the time
+    invested.
+* Tue Sep 30 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 3.0
+  * eml2mt now transmits the RFC5322 representation into the
+    message store.
+  * midb now transmits the RFC5322 representations of messages
+    created via IMAP into the message store.
+  * oxcical: implement support for VTODO and VJOURNAL.
+  * mbop: add "freeze" and "thaw" commands.
+  * mbop: support UTC/zone suffixes for getfreebusy -a/-b
+    arguments.
+  * exmdb: new config directive ``exmdb_eph_prefix`` to put
+    ephmeral files like tables.sqlite3 on a local disk.
+  * exmdb: add a time index over messages to speed up common cases
+    of grommunio-web GetContentsTable requests.
+  * oxdisco: the AutoConfig mechanism now emits an EWS server
+    information block.
+  * oxcical: iCal events with a date in DTSTART & DTEND but without
+    X-MICROSOFT-CDO-ALLDAYEVENT are now transformed into Allday
+    events even if the event is longer than one day.
+  * delivery: emit MDN-RRT messages even with
+    ``lda_twostep_ruleproc`` is set.
+  * oxdisco: AutoConfig XML now features the incomingServer type
+    parameter in the right place.
+  * oxdisco: AutoConfig now emits outgoing server port 587 as type
+    smtp.
+  * ruleproc: auto-enter MRs into target calender even if the
+    sender is not going to get a response.
+  * ews: Avoid sending multiple ``<?xml ?>`` lines into the
+    notification stream HTTP response body.
+  * ews: trim "duplicate" recipients when a newly-created item has
+    recipients in both <mimeContent> and <To>/<Cc>.
+  * ews: prevent FAI messages from polluting the Normal Message Set
+    during ICS.
+* Thu Jul 31 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.48
+  * gromox.cfg now has a ``ruleproc_debug`` directive (applies to
+    the TWOSTEP Processor only)
+  * ews: repair a nullptr dereference from the OOF XML change
+  * exmdb: make EXRPC write_message_v2 fill in return MID/CN values
+  * ab_tree: restore filtering of objects with AB_HIDE_FROM_GAL
+    for NSP (this was lost in a Global Address Book provider
+    rewrite in 2.40)
+* Mon Jul 28 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.47
+  * oxdisco: support RFC 6764 well-known endpoints for
+    CalDAV/CardDAV (if not running grommunio nginx config in front)
+  * oxcical: try to handle ICS files with missing VTIMEZONE blocks
+  * oxcical: support YEARLY recurrences with BYDAY without BYSETPOS
+  * imap: offer $Forwarded keyword for APPEND/STORE commands
+  * nsp: remove meaningless session_check directive; no longer
+    erroneously reject requests after daemon received SIGHUP
+  * oxcical: avoid setting out-of-spec MAPI recurnum for
+    FREQ=MONTHLY,BYDAY= recurrences
+  * oxcical: fix wrong BYMONTH calculation for MONTHNTH recurrences
+    being exported to iCal
+  * midb, imap: make EXPUNGE synchronous so that old UIDs don't
+    reappear in a subsequent FETCH
+  * midb: respect setting \Deleted, \Answered, \Flagged during APPEND
+  * exmdb: resolve a case of "INSERT INTO t... UNIQUE constraint
+    failed" log message
+  * exmdb: stop losing RFC5322 representation when a message is
+    copied
+  * HTML-to-Text conversion using w3m suffered from an encoding
+    mismatch, which was fixed.
+* Wed May 28 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.46
+  * cgkrepair: detect Change Keys with impossibly high values
+  * cgkrepair: retain a PCL's foreign XIDs
+  * ical2mapi: support FREQ=MONTHLY recurrences using BYDAY= but
+    no BYSETPOS= * mt2exm: the -B option now supports numeric
+    identifiers
+  * ical2mapi: expand E-2718 error into new codes E-28xx with
+    extended reason
+  * imap: allow '%%' '*' and '?' in folder names
+  * daemons: the default log destination is now "automatic"
+    (stderr/syslog autodetect) rather than "stderr"
+  * mapi2ical: deal with strange allday events that do not
+    start/end on midnight
+  * htmltotext: w3m is now instructed on charsets and does not
+    need to guess anymore
+  * exch: value for the PR_MAX_SUBMIT_MESSAGE_SIZE property was
+    off by a factor of 1024, which has been fixed
+  * mkprivate/mkpublic: generate a PR_MAPPING_SIGNATURE value
+    distinct from PR_STORE_RECORD_KEY for newly-initialized
+    stores
+  * ical2mt, vcf2mt: messages are no longer emitted with an
+    anchor, which now allows free placement with mt2exm -B
+  * ical2mapi: ignore unreasonable requests like BYMONTHDAY=32
+* Tue Apr 15 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.45
+  * emsmdb: avoid emissions of PR_MESSAGE_SIZE in fastdownctx
+    streams (this makes PST export possible).
+  * email_lib: fix a lost space in IMAP BODYSTRUCTURE response.
+  * mysql_adaptor: add support for nesting mlists in permission
+    checks.
+  * Recognize the IANA Character Set names `utf-16le`, `utf-16be`
+    (and 32) when converting from RFC5322 to MAPI.
+* Wed Mar 26 2025 Jan Engelhardt <jengelh@inai.de>
+- Trim excess keys from keyring
+* Wed Mar 19 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.44
+  * mysql_adaptor: do not fail organization-level GAL population
+    when a domain belonging to the org has zero members
+  * gab: resolve assertion when traversing GAL
+  * mysql_adaptor: fix OOB when reading PT_DOUBLE entries from
+    user_properties
+  * emsmdb: fix OOB write when computing PR_MAILBOX_OWNER_NAME_A
+  * mbop: make clear-profile nuke all profile parts again
+* Thu Mar  6 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.43
+  * oxm2mt: support embedded messages
+  * mysql_adaptor: add TLS connection config directives
+  * imap: reduce memory footprint when FETCHing messages
+  * imap: resolve shutdown ordering crash
+  * exmdb: upgrade 0-length PR_ENTRYIDs to fake 1 byte to soothe
+    Outlook Cached Mode syncer
+* Wed Feb 19 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.42
+  * exmdb_local: plug memory leak resulting from RPC execution
+  * alias_resolve: plug memory leak resulting from GAB refreshes
+  * alias_resolve: avoid unnecessary GAB refresh on shutdown
+  * oxdisco: recognize /mail/config-v1.1.xml URI
+  * New internal addressbook implementation backing the
+    NSPI-provided and Zcore-provided AB functionality
+* Fri Feb  7 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.41
+  * ldap_adaptor: plug two memory leaks
+  * exmdb: plug a memory leak related to subscription destruction
+  * oxcical: do process TRIGGER duration value type for reminders
+  * midb: resolve flakey update of flagged/replied/forwarded status
+  * midb: when a MAPI message has changed and requires a new
+    IMAPUID, convey the expunge of the old IMAPUID much sooner to
+    IMAP clients
+  * pop3: resolve a NULL deref/crash during RETR command
+  * imap: restore SEARCH command looking at right portion of a
+    QP-encoded message
+  * mkprivate: new message stores now have `frightsVisible` set
+    on the calendar folder
+* Tue Jan 28 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.40
+  * zcore: avoid unwrapping Content-Transfer-Encoding twice for
+    clearsigned S/MIME
+  * ews: calculate timezone offsets for local time only
+  * imap, pop3: multi-server capability, replacing direct disk
+    I/O by network RPCs to the exmdb storage backend
+* Tue Jan 21 2025 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.39
+  * midb: synchronize "Answered", "Forwarded" and "Flagged" flags
+    between MAPI and midb
+  * midb: pass message flag modification notifications
+    (answered/forwarded/flagged/read/etc.) to imapd
+  * mbop: new foreach.* command group which replaces for-all-users
+* Sat Dec  7 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.38
+  * oxcical: ignore zero-length PidLidTimeZoneStruct on export
+    rather than failing the operation
+  * freebusy: process events with recurrence patterns > 510 bytes
+  * mbop-get-freeubsy: respect the absence of start_time,end_time
+    (-a/-b) parameters
+  * mapi_lib: support TNEF export of messages without
+    PR_INTERNET_CPID
+  * email_lib: no longer reject import of time-based recurrent
+    series (`RRULE` line with `UNTIL` specifier) with a single
+    occurrence
+  * midb: deal with folder changes that occurr during times when
+    midb is not running
+  * exm2eml: add TNEF file export support
+  * imap: reject creating extant folder
+  * midb: change M-COPY from a read-write cycle to server-side
+    copy, thereby preserving mail headers from now on
+  * midb/imapd: folder names are now treated case-sensitive, just
+    like MAPI did it already
+* Wed Nov 20 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.37
+  * exmdb: fix garbage being returned to clients when reading v1z
+    files from cid/
+  * exmdb: stop an SQL error from appearing when `gromox-mbop
+    recalc-sizes` is used on an empty store
+  * oxcical: evaluate all, instead of just two, STANDARD/DAYLIGHT
+    tzprops for determining the relevant DST timezone
+  * ews: fix time elements, e.g. in OOF settings, always having
+    value 1970-01-01
+  * email_lib: on vCard ingestion, treat ORG lines as the
+    structured field that they are specified as, rather than as
+    one text value
+  * exmdb_local: autovivify new named properties on delivery,
+    fixing log message ``D-1220`` when ingesting a vCard message
+    into an empty store via SMTP/LMTP
+  * dbop_sqlite: avoid use of the ``UNIXEPOCH`` function since it
+    is not available in AlmaLinux 9
+  * lib: add missing chown call on newly-created logfiles to
+    account for subsequent privilege separation
+  * dscli: evaluate not just one AutoDiscover URL but multiple as
+    the specifation asks for
+  * mbop: stop printing the help text multiple times when the
+    "for-all-users" subcommand was used but options were rejected
+  * gromox-mbsize: new debug utility for mailbox size analysis
+  * gromox-tnef2mt: add support for importing standalone TNEF files
+* Wed Nov  6 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.36
+  * ews: fix an ABA locking problem when EWS unsubscribe actions
+    were processed
+  * genimport: fix a data juggling issue that led to mt2exm
+    printing ``proptag … from input stream has no named property
+    info``
+  * mbck: do not attempt to repair allocated_eids if repair mode
+    was not selected, fixing mbck printing ``sqlite3_prep(INSERT
+    INTO allocated_eids) ... inside a readonly TXN``.
+  * exmdb: fix an issue where creating new embedded messages
+    could lead to ``sqlite3_exec(… INSERT INTO messages ...
+    VALUES (65536, …): UNIQUE constraint failed: messages.message_id (19)``
+  * mkprivate et al: fix an issue where force-overwriting
+    databases would print "database is locked"
+  * mbop: new commands "ping", "for-all-users", "echo-username"
+  * exmdb: faster process shutdown through parallelized closing
+    of sqlite files
+  * exmdb: better location diagnostics for RO-RO transactions,
+    for RW-in-RO, and ROLLBACK issues
+  * exmdb: deactivate implicit integrity check when upgrading a
+    mailbox's database schema, it takes too much time
+    (Integrity checks can still be done offline with ``mkprivate
+  - U --integ``)
+* Tue Oct 15 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.35
+  * alias_resolve: resolve nullptr deref crash
+  * ews: resolve nullptr deref crash
+  * mapi_lib: fix out-of-bounds access in PROBLEM_ARRAY::transform
+  * mapi_lib: rop_util_get_gc_value used the wrong mask, which
+    caused "Change commit failed because the object was changed
+    separately"
+  * exmdb: let PR_ACCESS include permissions from all group
+    memberships
+* Tue Oct  8 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.34
+  * php_mapi: cure crash occurring with mapi_getidsfromnames
+  * midb: resolve "inside a readonly TXN" warnings during message
+    deletion
+  * exmdb: emit notifications only after SQL transactions are
+    complete
+  * imap: resolve unstable EXPUNGE observability
+* Tue Oct  1 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.33
+  * oxcmail: Implement MIME fragment joining for the construction
+    of the contents of PR_HTML.
+  * dscli: add --ac option to test Mail Autoconfig (what
+    Thunderbird uses in leu of AutoDiscover)
+  * http: credential caching for HTTP Basic (config directive
+    ``http_basic_auth_cred_caching``, defaulting to 60s)
+  * oxcical: revert commit which evaluates different MAPI
+    timezone properties to generate DTSTART/DTEND's TZID value
+* Wed Sep  4 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.32
+  * mysql_adaptor: re-speedup queries that came to ran without an
+    index
+  * mbop: make the "clear-profile" operation do clear g-web
+    settings again
+  * zcore: workaround potential hang during shutdown
+  * emsmdb, zcore: allow "Empty Folder" operations in public stores
+  * exmdb: increased verbosity during shutdown phase so it does
+    not appear like a hang
+* Wed Aug 14 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.31
+  * freebusy: get_freebusy erroneously underreported occurrences
+    for yearly occurrences
+  * freebusy: the get_freebusy routine erroneously landed in an
+    infinite loop if a yearly-recurring February 29 appointment
+    was originally created in a year not divisible by 12.
+  * oxcmail: take /etc/mime.types under consideration when adding
+    extensions to attachments
+  * oxcmail: priorities for MIME parts have been rectified for
+    multipart/alternative and non-alternative containers; the
+    conversion routine is no longer making picks across multiple
+    container siblings.
+* Fri Jun 21 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.30
+  * oxcical: emit VTIMEZONE for events without
+    PidLidAppointmentTimeZoneDefinitionStartDisplay
+  * gromox-mbop: new subcommand ``set-locale`` to change store
+    language
+  * exmdb: add more SQLite transactions and make concurrent read
+    access for stores possible
+  * ruleproc: initial autoprocessing for meeting requests
+  * conflict detection, response sending for conflicts,
+    automatic addition to calendar
+  * needs to be enabled with gromox.cfg:``lda_mrautoproc``=yes
+  * imap, pop3, delivery-queue: HAProxy protocol support
+    (send-proxy-v2)
+  * zcore: show private distribution lists the grommunio-web
+    address book
+* Mon Jun  3 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.29
+  * dnsbl_filter: support DNSBL servers that do not emit TXT records
+  * email_lib: cure IMAP Structure Descriptions indicating a mail
+    size 2 bytes larger than it is
+  * imap: cope with truncated EML files
+  * exmdb: delete leftover stray ROLLBACK statement
+  * ews: cure null dereference in tInternetMessageHeader::parse
+  * ews: use vmime parser to break down IMHs and reset an Apple
+    workaround for "From" lines
+* Thu May  2 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.28
+  * imap: cure client session hang when midb failed to add
+    a mail during 64K-append
+  * mysql_adaptor: allow Unicode in alternate usernames (altnames)
+  * Populate PR_DELETED_ON property for softdeleted items
+  * exmdb: ``exmdb_rpc_debug`` will now emit execution time for
+    EXRPCs
+  * zcore: ``zrpc_debug`` logging now includes the session GUID
+    to help correlate which ZRPCs are executed by which user
+  * imap, pop3: print client IP address for lines from
+    ``imap_cmd_debug``/``pop3_cmd_debug``
+* Sun Apr  7 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.27
+  * email_lib: avoid splitting UTF-8 code units across lines
+  * imap: avoid emitting NIL for body-fld-lines
+  * php_mapi: expose default+anonymous ACEs to PHP programs
+  * zcore: expose new PR_EC_ENABLED_FEATURES_L property
+  * ews: implement updating folder permissions
+  * eml2mt: emit a hint if an Outlook .msg file is erroneously
+    passed to eml2mt
+* Mon Mar 11 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.26
+  * exmdb: Fix restriction mismatching on ``PR_PARENT_SVREID`` &
+    ``PR_PARENT_ENTRYID``, which had caused reminders to go off
+    even after appointments were moved to the wastebasket.
+  * exmdb_local: rectify wrong/empty ``From:`` lines in bounce
+    messages
+  * ews: fix segfault when loading public folder item
+  * zcore: repaired thumbnail retrieval, which used the wrong
+    directory
+  * mbop: add subcommands for manipulating websettings_persistent
+  * zcore: store websettings_persistent directly in the store
+    rather than the zcore shadow store object (automatic
+    migration is in place)
+  * kdb2mt: avoid importing ``PR_EC_WEBAPP_PERSISTENT_SETTINGS_JSON``
+    property
+* Thu Feb 29 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.25
+  * mt2exm: the -B option can be used with all folder names
+  * mbop: new commands ``get-photo``, ``set-photo``,
+    ``get-websettings``, ``set-websettings``
+  * oxcmail: export no longer generates a MIME epilogue, which
+    should workaround Outlook's broken S/MIME validator which
+    fails to include epilogues in the signature verification.
+  * mkpublic: newly created public stores lacked a
+    ``replguidmap`` table
+  * exmdb: repair initialization of PR_ATTACH_NUM when instances
+    are opened
+  * oxcmail: strip leftover right angled bracket from Content-ID
+    on oxcmail_import
+* Sat Feb 10 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.24
+  * email_lib: the last byte of a MIME part was erroneously deleted
+  * emsmdb: repair garbage memory read when creating a stream on
+    a PT_STRING8 property
+  * ews: repair a potential lack of results with the ResolveNames
+    operation when searching by email address
+* Mon Feb  5 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.23
+  * oxcmail: do not ignore IDN addresses when reading headers
+  * oxcmail: resolve a case with trashed body bytes when a line
+    began with dot
+  * exmdb: add config directive ``exmdb_contention_reject_time``
+    for configuring contention timeout
+  * exmdb: have DB_ITEM instances track which function holds them,
+    and report this upon reaching contention timeouts
+  * new command: gromox-exm2mt
+* Mon Jan 29 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.22
+  * exmdb_client: discard connections when EOF is detected
+  * mda: resolve three cases of garbage bytes getting added to
+    messages
+  * oxcmail: drop unintended doublequotes around RFC 2047-style
+    =?..?= encoded-words
+  * oxcical: support emission of iCalendar VFREEBUSY objects
+  * nsp,ab: support name resolution of IDN addresses
+  * twostep_ruleproc: support Outlook-style public folder entryids
+    in Move/Copy rules (as opposed to GWeb-style entryids)
+* Mon Jan  8 2024 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.21
+  * Support for outgoing message submission via postdrop
+  * gromox-snapshot: Support snapshots on XFS
+  * zcore: log REMOTE_ADDR on authentication failure for fail2ban
+  * exmdb: add ICS request dumper
+  * lib: guard against an integer overflow when inserting last
+    element in range_set
+  * imap: do not flag zero-length usernames/passwords as a syntax
+    error
+* Fri Dec 15 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.20
+  * oxdisco: allow autodiscover for room/equipment stores
+  * oxcical: allday events are now emitted (pursuant to the
+    ``oxcical_allday_ymd`` config directive) as "floating time"
+    per the OXCICAL spec recommendations
+  * oxcical: resolve integer underflow that botched weekorder
+    computation in weekly-recurring events
+  * oxcical: resolve out-of-bounds access during generation of
+    iCal RDATE lines * ews: avoid a heap-use-after-free during
+    freebusy retrieval
+  * zcore: zs_getuserfreebusy had failed to resolve usernames and
+    display freebusy status in the scheduling matrix view
+  * ldap_adaptor: resolve data race with double-free when
+    per-organization LDAP settings were used
+* Mon Dec  4 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.19
+  * `gromox-mbop emptyfld` now recognizes a `-t` option to limit
+    deletion to messages of certain age.
+  * `gromox-mbop emptyfld` now recognizes a `--nuke-folders` option
+  * gromox-eml2mt now recognizes a `--mbox` option to support
+    RFC4155 Unix mboxes
+  * exmdb: search pacing is now time-based, which should give more
+    predictable interactivity during background searches
+  * emsmdb: do not treat the absence of the
+    PR_LAST_MODIFICATION_TIME message property during ICS downloads
+    as an error any longer
+  * exmdb: send "object created" notifications as search folders
+    re-populate
+  * oxcmail: ignore zero-length From fields, which should help
+    sending from Windows Mail
+  * Thunderbird/IMAP now picks up deletion events done by other
+    clients
+* Mon Nov 27 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.18
+  * exmdb: synthesized PR_RTF_COMPRESSED properties (in relation to
+    the "dbg_synthesize_content" config directive) had an
+    incomplete header
+  * oxcmail: repair inadvertent propid/proptag swap causing TNEF
+    export to fail
+  * mbop/purge-softdelete: make pathspec `SENT/2022` actually work
+  * imap: messages delete events from OL/g-web now make it to IMAP
+    clients
+  * midb: propagate folder change events; IMAP clients now
+    recognize when a message was deleted in g-web/Outlook
+  * http: RFC 7617 support for the Basic authentication header line
+  * nsp: allow connections from Windows with UTF-8 locale
+  * midb: removal of seqid renumbering, which speeds up
+    IMAP SELECT/LIST/FETCH commands.
+  * authmgr: PAM is now offered as an authentication backend
+* Sat Nov 11 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.17
+  * Enhancements:
+  * http: Windows SSO support via HTTP Negotiate authentication
+  * daemons: support for alternate login names
+    (this allows for assigning shorter usernames for grommunio-web)
+  * exmdb: augment create_folder and movecopy_folder RPCs with a
+    32-bit error code, which allows g-web to better detect folders
+    with duplicate names
+  * ews: implement Subscribe, Unsubscribe, GetEvents, GetUserPhoto
+  * mbop: add subcommand `clear-rwz` to clear out RuleOrganizer
+    FAI messages
+- Delete 0001-build-resolve-i586-compile-error.patch (merged)
+* Sun Oct 29 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.16
+  * Enhancements:
+  * Define the "suspended" user state for grommunio-admin-api.
+    (think of it as a "non-receiving shared mailbox").
+  * emsmdb, zcore: the ``emsmdb_max_cxh_per_user``,
+    ``emsmdb_max_obh_per_session`` and
+    ``zcore_max_obh_per_session`` config directives can now be
+    set to 0 for unlimited.
+  * Fixes:
+  * oxvcard: export to .vcf now positions the VERSION property in
+    accordance with the vCard 4.0 specification.
+  * oxcmail: cease gratuitous RTF conversion of calendar items.
+* Wed Oct 18 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.15
+  * imap: do not emit continuation request on LITERAL+ (now also
+    for large literals >64K)
+  * exmdb: explicitly rollback SQLite transactions when the commit
+    operation failed
+  * delivery: support for plus-addresses/recipient delimiters,
+    e.g. <user+extension@example.com>
+  * mbop: new subcommand ``recalc-size`` to recalculate store size
+* Wed Oct  4 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.14
+  * alias_resolve: support for nested mlist expansion
+  * alias_resolve: support for Global Contact Objects
+  * delivery: SIGHUP triggers a reload of (more) plugins now
+  * gromox-mbop: add emptyfld options -a, -M
+  * oxdisco, oab: avoid emitting extraneous NUL byte at end of
+    XML document
+  * imap: do not emit continuation request on LITERAL+
+* Sat Sep 23 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.13
+  * emsmdb: eliminiate duplicate message appearing when copying
+    to a private non-default / shared store
+  * EWS: support the {Create,Delete,Move,Copy,Update,Empty}Folder
+    operation(s)
+  * EWS: support the {Copy,Move}Item operation(s)
+* Mon Sep  4 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.12
+  * ews: support CreateItem, DeleteItem, SendItem requests
+  * oxm2mt: support multi-valued properties
+  * kdb2mt: do not abort when --src-mbox is used
+  * exmdb_provider: opening the detail view of Personal Addressbook
+    entries now works in Outlook, as does selecting them as message
+    recipients
+  * zcore: fix a flaw in permissions dialog that caused the
+    delegates to be able to see the private items of the delegator
+* Mon Aug 21 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.11
+  * exmdb: attachment storage with hash-based filenames
+  * exmdb_local: persistent (on-disk) last-autoreply time tracking
+  * imap: allow large literals with APPEND
+  * imap: add RFC 7888 support
+  * oxdisco: allow AutoDiscover information retrieval from
+    secondary mailboxes even if the scndstore_hints table does not
+    have an entry.
+  * emsmdb: "Mark all as read" in OL (Online mode) now works
+* Thu Jun 15 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.10
+  * DNSBL filtering mechanism, cf. man dnsbl_filter
+  * Address book name resolution now evaluates alias addresses
+  * pff2mt: speedup operation by 70%%+
+  * emsmdb: strike limits (raise to infinity) for session
+    handles, user handles and notify handles, and raise limit for
+    ems_max_pending_sesnotif to 1K
+  * emsmdb: new configuration directives ems_max_active_notifh,
+    ems_max_active_sessions, ems_max_active_users,
+    ems_max_pending_sesnotif
+  * mbop: new subcommands clear-photo, clear-profile,
+    purge-softdelete, purge-datafiles
+* Wed May 10 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.9
+  * emsmdb: support forwarding meeting requests from organizers
+    that are not local to the installation
+  * imap: broadcast changes to mailbox from EXPUNGE commands
+  * oxcical: add TZID for allday events
+  * imap: add and populate a per-context seqid list
+  * midb: unbreak search matching based on dates and sizes
+  * emsmdb: avoid hitting an assertion when sort-reloading a
+    table of a deleted folder
+- Delete 0001-dbop_mysql-remove-extraneous-DEFAULT-keyword-in-clas.patch
+* Sat Apr 15 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.8
+  * exmdb_provider: repair a 4-byte cutoff when reading PR_BODY,
+    PR_TRANSPORT_MESSAGE_HEADERS if they are compressed on disk
+  * nsp: fix janky addressbook navigation when the GAL has hidden
+    entries
+  * The "Hide from addresbook" functionality has gained another
+    bit, so that name resolution ("Check names" button in
+    OL/g-web) is no longer tied to visibility in the GAL.
+  * Support for non-default stores in the IMAP and POP3 protocols;
+    use "actualusername!sharedmbox" as the username for login.
+- Add 0001-dbop_mysql-remove-extraneous-DEFAULT-keyword-in-clas.patch
+* Fri Mar 24 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.7
+  * exmdb_provider: default to mbox_contention_reject=0
+  * zcore: make mapi_message_imtoinet operate on message instances,
+    not messages
+  * oxcmail: do not fail exporting DSNs with unresolvable addresses
+  * oxcical: do not fail exporting calendar objects with
+    unresolvable addresses
+- Delete 0001-build-resolve-compile-error-with-gcc-13.patch,
+  0001-snapshot-safer-parsing-of-snapshot.cfg.patch (merged)
+* Mon Mar 20 2023 Jan Engelhardt <jengelh@inai.de>
+- Add 0001-build-resolve-compile-error-with-gcc-13.patch
+* Mon Mar 13 2023 Jan Engelhardt <jengelh@inai.de>
+- Add 0001-snapshot-safer-parsing-of-snapshot.cfg.patch
+  [boo#1209051]
+- Updated directory permissions
+* Thu Mar  9 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.6
+  * exmdb_provider: filter duplicate propids when they occur in
+    the mailbox, resolving a failure to export (broken)
+    recipients to MSG, and resolving _one_ instance of OL sync
+    error 80070057.
+  * oxvcard: PidLidBusinessCardDisplayDefinition named property
+    was not assigned the right namespace (PSETID_ADDRESS)
+  * oxcmail: do not abort export routine if SMIME message is
+    lacking an SMIME body (just treat it as empty instead)
+  * oxcical: do not abort export routine if IPM.*.Resp.* has no
+    attendee
+  * exmdb_local: perform online lookup of named properties,
+    resolving vcarduid being erroneously assigned propid 0
+* Sun Mar  5 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.5
+  * authmgr: Alternate username support
+  * Repair a null deref during HTML-to-text conversion
+  * Synchronization of embedded messages now works
+  * Saving a draft in grommunio-web would erroneously strip the
+    subject prefix
+  * EWS: Detailed FreeBusy requests did not return detailed info
+* Sun Feb 26 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.4
+  * mbop: emptyfld/delmsg support folder names now
+  * dscli: added an --eas option
+  * oxdisco: support autodiscover.json requests
+* Fri Feb  3 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.3
+  * pff2mt: support non-Unicode PFF files
+  * ldap_adaptor: read ldap_start_tls, ldap_mail_attr from
+    orgparam table
+  * Support Emojis in HTML-to-RTF conversion code
+  * exmdb_provider: implement message store softdelete count
+    properties
+  * dbop_sqlite: guard schema upgrades with transaction
+  * Do not fail entire HTML-to-RTF conversion or calls like
+    getpropvals(PR_RTF_COMPRESSED) when encountering garbage
+    bytes
+  * exmdb_provider: have folder message count properties respect
+    softdelete
+  * zcore: mapi_copyto had inverted meaning of MAPI_NOREPLACE
+* Mon Jan 16 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.2
+  * exmdb_provider: repair SQL logic errors showing up when a
+    folder's contents are requested in Conversation mode
+  * exmdb_provider: only delete links, not messages, from search
+    folders
+  * tools: add --integrity option for mkprivate, mkpublic, mkmidb
+* Thu Jan 12 2023 Jan Engelhardt <jengelh@inai.de>
+- Update to release 2.1
+  * exmdb_provider: support for private store message and folder
+    softdelete (and thus the Recover Deleted Items feature in OL)
+  * mapi_lib: parse "Received" headers into
+    PR_MESSAGE_DELIVERY_TIME for the sake of EML imports
+  * emsmdb: work around OL crash with Recover Deleted Items dialog
+  * emsmdb: rework interpretation of PR_SENT_REPRESENTING on
+    IPM.Schedule objects (relates to the organizer of a meeting
+    when such meeting is forwarded)
+* Sun Dec 18 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.37
+  * exmdb_provider: on-disk content file compression, controllable
+    using the exmdb_file_compression config directive (affects only
+    new files)
+  * exmdb_provider: support evaluation of inbox rules that have
+    RES_CONTENT restrictions with PT_BINARY properties
+  * kdb2mt: full user resolution and PR_*_ADDRTYPE resolution with
+    new option set --mbox-name/--user-map
+  * zcore: Addressed "exmdb_client: reached maximum
+    connections ..." warnings.
+  * Selecting addresses from the "From" dropdown in OL's
+    compose mail dialog works now.
+* Fri Nov 25 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.35
+  * kdb2mt: add option for mapping ACL identities using a text file
+  * tools: add kdb-uidextract and kdb-uidextract-limited scripts to
+    facilitate ACL conversion
+  * Per-organization LDAP server support
+  * User accounts can now be hidden from the GAL and other
+    address lists
+  * The gromox-dscli command-line utility now performs DNS SRV
+    lookups.
+  * exmdb_provider: mlists that were granted the StoreOwner
+    permission bit through an ACL now propagate it to the
+    individuals in the mlist.
+  * emsmdb: On outgoing mails, the Return-Receipt-To (Read
+    Receipt Request) header was malformed. On the incoming side,
+    this would then be translated back to invalid@invalid.
+* Tue Aug 30 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.31
+  * kdb2mt: add a size column to the disambiguation table
+  * exmdb_provider: added the "exmdb_search_yield" and
+    "exmdb_search_nice" config directives
+  * exmdb_provider: add a vacuum RPC (and expose via
+    gromox-mbop(8gx))
+  * emsmdb: implement cached mode cross-store move support
+* Mon Jul 25 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.28
+  * freebusy: do not publicize private recurrence exceptions
+  * Delayed Sending had left messages in Outbox
+  * emsmdb: the contact folder list erroneously rejected sort
+    requests that grouped and sorted by the same column
+* Sun Jun 12 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.25
+  * exmdb_provider: repair PR_MEMBER_NAME transition (ACL table
+    contents)
+  * zcore: fix randomly occurring set_permission failures
+  * autodiscover: resolve & in displaynames being misrepresented
+  * autodiscover: force-remove single quotes from ini values
+  * imap: improved the tokenization for unusual values found in
+    the From/To/Reply-To etc. headers
+  * imap: stop emitting excess parenthesis pairs for RFC822 field
+    values during FETCH
+  * imap: stop offering the STARTTLS capability keyword when the
+    STARTTLS command can, at the same time, not be issued anyway
+  * imap: IMAP commands emitted to the log (under imap_cmd_debug)
+    were truncated sometimes
+  * midb: resolve potential crash when the IMAP SEARCH command
+    is used
+* Wed Jun  1 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.24
+  * exmdb_provider: lifted the folder limit from 10k to 28 billion
+  * oxcmail: cease excessive base64 encoding.
+  * Messages are now preferably encoded as quoted-printable
+    during conversion to Internet Mail format. This might help
+    with spam classification.
+* Thu May 12 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.22
+  * service_loader: resolve crash when first module is unloadable
+  * eml2mt, exm2eml: rectify wrong serivce plugin search path
+  * eml2mt: add iCalendar and vCard file import
+  * kdb2mt: skip IPM.MessageManager FAI messages (cause Outlook
+    to sometimes refuse opening a folder)
+  * The /usr/libexec/gromox/autodiscover command has been renamed
+    to just gromox-dscli.
+* Sat Apr 30 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.20
+  * Resolve a use-after-free in gromox-eml2mt
+  * oxcmail: conversion of Reply-To MAPI field to Internet Mail
+    had only used the last ONEOFF-type recipient, now it uses all
+    ONEOFF recipients.
+  * oxcmail: set IPM.Note.SMIME.MultipartSigned only for incoming
+    S/MIME mails, not for OpenPGP mails.
+  * autodiscover: Change the way autodiscover.ini is parsed. This
+    allows a few more non-alphanumeric characters in the MariaDB
+    password. ';' is still unusable.
+  * exmdb_provider: Evaluate restrictions against absent values
+    differently; this makes messages without a sensitivity tag
+    and which are located in a non-default store visible in
+    Outlook again.
+* Sat Apr 16 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.19
+  * kdb2mt: added the --with-acl option for partial conversion of ACLs
+  * pff2mt: added the --only-obj option to extract a specific object
+  * mt2exm: added the -B option for the placement of unanchored messages
+  * eml2mt: new utility to import mails from files
+  * exmdb_provider: new config directive "exmdb_schema_upgrades"
+  * midb: new config directive "midb_schema_upgrades"
+  * mkprivate, mkpublic and mkmidb now recognize the -U option to
+    upgrade SQLite database schemas
+  * mbop: new utility
+  * rebuild: added progress indicator
+  * zcore: new config directive "zcore_max_obh_per_session"
+  * emsmdb: new config directives "emsmdb_max_obh_per_session",
+    "emsmdb_max_cxh_per_user" to allow higher resource use when a
+    lot of stores are used by an Outlook profile (warning
+    W-1580).
+* Fri Feb 11 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.16
+  * zcore: allow setting Out Of Office status of other mailboxes
+  * zcore: enhance mapi_getmsgstoretable to show all stores with
+    access permissions
+  * kdb2mt, pff2mt: add --with-hidden/--without-hidden
+* Tue Jan 18 2022 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.13
+  * mt2exm: perform named property translation on folder
+    properties, message recipient properties and attachment
+    properties.
+  * pff2mt: support reading multi-value variable-length property
+    types, and obscure single-value types.
+  * kdb2mt: analyze Receive Folder Table and map inbox to inbox
+    when ``-s`` is used.
+  * pam_gromox: Additional service mode checks. One can now use
+    e.g. auth required pam_gromox.so service=chat in
+    /etc/pam.d/xyz to test for the CHAT privilege bit.
+* Tue Dec  7 2021 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.10
+  * exmdb_provider: cease adding a broken recipient when deleting
+    last recipient
+  * exmdb_provider: synthesize mandatory recipient properties
+    essential for MSMAPI (the source of incomplete recipients is
+    from imported KGWC databases)
+  * emsmdb: work around Outlook not displaying any body in Cached
+    Mode when there is no HTML body
+  * mapi_lib: avoid making underscores in subjects when there are
+    umlauts
+* Fri Oct  8 2021 Jan Engelhardt <jengelh@inai.de>
+- Update to release 1.4
+  * The event(8gx) and timer(8gx) daemons now run unprivileged.
+  * gromox-pff2mt now skips over unrecognizable MAPI properties
+    rather than exiting.
+  * gromox-mt2exm now supports storing to public mailboxes.
+* Wed Sep  1 2021 Jan Engelhardt <jengelh@inai.de>
+- Initial entry for build.opensuse.org (gromox-1.1.43.566b624e)

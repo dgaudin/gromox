@@ -36,6 +36,13 @@ struct GX_EXPORT find_query {
 	 * count table rows.
 	 */
 	uint32_t offset = 0, limit = 0;
+	/*
+	 * With calendar_view, the occurrences that earlier calls for the same
+	 * request expanded. find_items adds its own, also when it gives up.
+	 */
+	size_t *cal_expanded = nullptr;
+	/* Each occurrence becomes a full item before sorting. */
+	static constexpr size_t max_cal_occurrences = 65536;
 };
 
 struct GX_EXPORT find_result {

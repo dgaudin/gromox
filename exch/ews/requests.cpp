@@ -869,26 +869,21 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 	bool viewTooWide = calView && maxSpan != 0 && !viewIncomplete &&
 	                   q.calendar_view->second > q.calendar_view->first &&
 	                   static_cast<uint64_t>(q.calendar_view->second - q.calendar_view->first) > maxSpan;
-	/*
-	 * Each occurrence becomes a full item before sorting. Bound them for
-	 * the whole request, which may name the same calendar many times.
-	 */
-	static constexpr size_t maxCalOccurrences = 65536;
+	/* The request may name the same calendar many times. */
 	size_t calExpanded = 0;
+	q.cal_expanded = &calExpanded;
 
 	for (const sFolderId &folderId : request.ParentFolderIds) try {
 		if (viewIncomplete)
 			throw EWSError::SchemaValidation(E3688);
 		if (viewTooWide)
 			throw EWSError::CalendarViewRangeTooBig(E3687);
-		if (calView && calExpanded >= maxCalOccurrences)
+		if (calView && calExpanded >= find_query::max_cal_occurrences)
 			throw EWSError::ExceededFindCountLimit(E3689);
 		q.folder = ctx.resolveFolder(folderId);
 		mFindItemResponseMessage msg;
 		auto &root = msg.RootFolder.emplace();
 		auto found = find_items(ctx, q, shape, paging, &root);
-		if (calView)
-			calExpanded += found.total;
 		root.Items = std::move(found.items);
 		root.IncludesLastItemInRange = found.last;
 		root.TotalItemsInView = found.total;

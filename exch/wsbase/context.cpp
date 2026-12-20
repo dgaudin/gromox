@@ -617,7 +617,7 @@ static void walkOccurrenceDates(const APPOINTMENT_RECUR_PAT &apr,
 	/* Count deleted dates too, the walkers below report every date */
 	occdate_callback cb = [&](uint32_t date) {
 		if (++walked > max_walk) {
-			mlog(LV_DEBUG, "%s: recurrence walk cut after %zu dates", __func__, max_walk);
+			mlog(LV_DEBUG, "walkOccurrenceDates: recurrence walk cut after %zu dates", max_walk);
 			return true;
 		}
 		if (!all && isTrulyDeleted(apr, date))

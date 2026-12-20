@@ -262,6 +262,12 @@ static int t_syntax()
 	std::string open(32, '('), close(32, ')');
 	assert(!fails((open + "a" + close).c_str()));
 	assert(fails(("(" + open + "a" + close + ")").c_str()));
+	/* So does the length of a query. */
+	std::string terms;
+	while (terms.size() < 1024)
+		terms += "a ";
+	assert(!fails(terms.substr(0, 1024).c_str()));
+	assert(fails((terms.substr(0, 1024) + "a").c_str()));
 	return EXIT_SUCCESS;
 }
 

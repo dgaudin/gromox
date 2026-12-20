@@ -414,6 +414,13 @@ SRestriction *parser::parse()
  */
 SRestriction *build(std::string_view query, const Env &env)
 {
+	/*
+	 * Each term is matched against every message that the content index
+	 * cannot rule out, and a query of one-letter terms rules out none.
+	 */
+	static constexpr size_t max_query_len = 1024;
+	if (query.size() > max_query_len)
+		throw parse_error("query too long");
 	if (query.find('\0') != query.npos)
 		throw parse_error("invalid character");
 	parser p(query, env);

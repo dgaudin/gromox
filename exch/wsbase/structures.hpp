@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <exception>
 #include <list>
 #include <memory>
 #include <optional>
@@ -27,7 +28,7 @@ namespace tinyxml2 {
 	class XMLAttribute;
 }
 
-namespace gromox::EWS {
+namespace gromox::wsbase {
 
 namespace detail {
 
@@ -35,14 +36,15 @@ using SubscriptionKey = uint32_t;
 
 }
 
-class EWSContext;
+class context;
+
 /**
  * @brief      System clock with mapitime_t resolution
  *
  * Nanoseconds cannot hold MAPI dates past 2262, such as the 4500-08-31
  * end of a series without end.
  */
-struct clock {
+struct GX_EXPORT clock {
 	using time_point = mapitime_point;
 	using duration = time_point::duration;
 	using rep = duration::rep;
@@ -66,12 +68,12 @@ using time_point = clock::time_point;
 
 }
 
-namespace gromox::EWS::Exceptions
+namespace gromox::wsbase::Exceptions
 {
-class EWSError;
+class mb_error;
 }
 
-namespace gromox::EWS::Structures {
+namespace gromox::wsbase::Structures {
 /// Struct alias shortcut
 #define ALIAS(Base, Name) struct a##Name : public Base {static constexpr char NAME[] = #Name; using Base::Base;}
 
@@ -84,6 +86,7 @@ struct aMovedEvent;
 struct aNewMailEvent;
 struct aStatusEvent;
 class sShape;
+struct sShapeUpdate;
 struct sRecurrenceFrame;
 struct tAppendToItemField;
 struct tCalendarFolderType;
@@ -147,17 +150,17 @@ struct tTasksFolderType;
 /**
  * @brief Base struct (no namespace) for XML namespace information
  */
-struct NSInfo {
+struct GX_EXPORT NSInfo {
 	static constexpr char NS_ABBREV[] = "";
 	static constexpr char NS_URL[] = "";
 };
 
-struct NS_EWS_Messages : public NSInfo {
+struct GX_EXPORT NS_Messages : public NSInfo {
 	static constexpr char NS_ABBREV[] = "m:";
 	static constexpr char NS_URL[] = "http://schemas.microsoft.com/exchange/services/2006/messages";
 };
 
-struct NS_EWS_Types : public NSInfo {
+struct GX_EXPORT NS_Types : public NSInfo {
 	static constexpr char NS_ABBREV[] = "t:";
 	static constexpr char NS_URL[] = "http://schemas.microsoft.com/exchange/services/2006/types";
 };
@@ -172,7 +175,7 @@ using sAttachment = std::variant<tItemAttachment, tFileAttachment, tReferenceAtt
  * Automatically en- and decodes during (de-)serialization, providing direct
  * access to the binary data.
  */
-struct sBase64Binary : public std::string {
+struct GX_EXPORT sBase64Binary : public std::string {
 	sBase64Binary() = default;
 	sBase64Binary(const TAGGED_PROPVAL&);
 	sBase64Binary(const BINARY*);
@@ -187,9 +190,9 @@ struct sBase64Binary : public std::string {
 /**
  * @brief     Folder entry ID extension
  *
- * Provides EWS conversions and access utilities.
+ * Provides conversions and access utilities.
  */
-struct sFolderEntryId : public FOLDER_ENTRYID {
+struct GX_EXPORT sFolderEntryId : public FOLDER_ENTRYID {
 	sFolderEntryId() = default;
 	explicit sFolderEntryId(const tinyxml2::XMLAttribute *);
 	sFolderEntryId(const void*, uint64_t);
@@ -214,9 +217,9 @@ using sGetEssdn = std::function<std::string (const char *)>;
 /**
  * @brief     Message entry ID extension
  *
- * Provides EWS conversions and access utilities.
+ * Provides conversions and access utilities.
  */
-struct sMessageEntryId : public MESSAGE_ENTRYID {
+struct GX_EXPORT sMessageEntryId : public MESSAGE_ENTRYID {
 	sMessageEntryId() = default;
 	sMessageEntryId(const void*, uint64_t);
 	explicit sMessageEntryId(const TAGGED_PROPVAL&);
@@ -240,7 +243,7 @@ struct sMessageEntryId : public MESSAGE_ENTRYID {
  *
  * @todo
  */
-struct sAttachmentId : public sMessageEntryId {
+struct GX_EXPORT sAttachmentId : public sMessageEntryId {
 	sAttachmentId(const sMessageEntryId&, uint32_t);
 	sAttachmentId(const TAGGED_PROPVAL&, uint32_t);
 	sAttachmentId(const void*, uint64_t);
@@ -248,6 +251,7 @@ struct sAttachmentId : public sMessageEntryId {
 	uint32_t attachment_num;
 
 	void serialize(tinyxml2::XMLElement *) const;
+	std::string serializeId() const;
 };
 
 /**
@@ -255,13 +259,14 @@ struct sAttachmentId : public sMessageEntryId {
  *
  * Allows referencing modified occurrences by message entry ID and basedate.
  */
-struct sOccurrenceId : public sMessageEntryId {
+struct GX_EXPORT sOccurrenceId : public sMessageEntryId {
 	sOccurrenceId(const TAGGED_PROPVAL&, uint32_t);
 	sOccurrenceId(const void*, uint64_t);
 
 	uint32_t basedate;
 
 	void serialize(tinyxml2::XMLElement *) const;
+	std::string serializeId() const;
 };
 
 /**
@@ -270,7 +275,7 @@ struct sOccurrenceId : public sMessageEntryId {
  * Resolves folder ID and type either from the distinguished name or
  * the folder target string.
  */
-struct sFolderSpec {
+struct GX_EXPORT sFolderSpec {
 	sFolderSpec() = default;
 	explicit sFolderSpec(const tDistinguishedFolderId&);
 	sFolderSpec(const std::string&, uint64_t);
@@ -284,7 +289,7 @@ struct sFolderSpec {
 	enum : uint8_t { AUTO, PRIVATE, PUBLIC } location = AUTO;
 
 	private:
-	struct DistNameInfo {
+	struct GX_EXPORT DistNameInfo {
 		const char* name;
 		uint64_t id;
 		bool isPrivate;
@@ -332,7 +337,7 @@ using sItemChangeDescription = std::variant<tAppendToItemField, tSetItemField, t
 /**
  * Mailbox metadata necessary for entry ID generation
  */
-struct sMailboxInfo {
+struct GX_EXPORT sMailboxInfo {
 	GUID mailboxGuid{}; ///< PR_STORE_RECORD_KEY store property
 	uint32_t accountId = 0; ///< MySQL account ID
 	bool isPublic = false; ///< Whether it is a public (domain) store
@@ -342,7 +347,7 @@ using sNamedPropertyMap = std::unordered_map<proptag_t, PROPERTY_NAME>;
 
 using sNotificationEvent = std::variant<aCreatedEvent, aDeletedEvent, tModifiedEvent, aMovedEvent, aCopiedEvent, aNewMailEvent, aStatusEvent/*, aFreeBusyEvent*/>;
 
-class sShape {
+class GX_EXPORT sShape {
 	/**
 	 * @brief     Property metadata
 	 *
@@ -351,7 +356,7 @@ class sShape {
 	 * Enables distinction between extended properties and named fields that
 	 * may be requested independently from each other.
 	 */
-	struct PropInfo {
+	struct GX_EXPORT PropInfo {
 		explicit PropInfo(uint8_t=0, const PROPERTY_NAME* = nullptr);
 		PropInfo(uint8_t, const TAGGED_PROPVAL*);
 
@@ -375,12 +380,11 @@ class sShape {
 	std::unordered_map<std::string, std::string> smtpCache; ///< ESSDN -> SMTP
 
 	void deriveSmtp();
+	void growNames();
 
 	void collectExtendedProperty(const tExtendedFieldURI&);
 	void collectExtendedProperty(const tFieldURI&);
 	void collectExtendedProperty(const tIndexedFieldURI&);
-
-	static constexpr PROPERTY_NAME NONAME{KIND_NONE, {}, 0, nullptr};
 
 	enum class Access : uint8_t { fbsimple, fbdetail, full };
 
@@ -426,11 +430,12 @@ class sShape {
 	static constexpr uint64_t Redacted =          1 << 19; ///< Private item withheld from the reader
 	static constexpr uint64_t AssociatedCalendarItemId = 1 << 20;
 	static constexpr uint64_t IsOrganizer =       1 << 21;
+	static constexpr uint64_t StoreEntryId =      1 << 22;
 
 	static constexpr uint64_t Recipients = ToRecipients | CcRecipients | BccRecipients | ReplyToRecipients;
 	static constexpr uint64_t Attendees = RequiredAttendees | OptionalAttendees | Resources;
 
-	sShape() = default;
+	sShape();
 	explicit sShape(const TPROPVAL_ARRAY&);
 	explicit sShape(const tFolderChange&);
 	explicit sShape(const tFolderResponseShape&);
@@ -442,10 +447,11 @@ class sShape {
 
 	sShape& operator=(const sShape&) = delete;
 	sShape& operator=(sShape&&) = delete;
+	~sShape();
 
 	void clean(bool = false);
-	bool namedProperties(std::span<const gromox::propid_t>);
-	PROPNAME_ARRAY namedProperties() const;
+	bool set_named_props(std::span<const gromox::propid_t>);
+	const std::vector<property_name> &get_named_props() const { return names; }
 	void properties(const TPROPVAL_ARRAY&);
 	PROPTAG_ARRAY proptags() const;
 	const std::vector<proptag_t> &proptags_vec() const { return tags; }
@@ -453,6 +459,7 @@ class sShape {
 
 	sShape &add(proptag_t, uint8_t = 0);
 	sShape &add(const PROPERTY_NAME &, proptype_t, uint8_t = 0);
+	void add(const tFolderChange &);
 
 	void write(const TAGGED_PROPVAL&);
 	void write(const PROPERTY_NAME&, const TAGGED_PROPVAL&);
@@ -482,23 +489,14 @@ class sShape {
 	Query queryable(proptag_t) const;
 	void applySeriesAccess();
 	uint64_t specials() const;
+	sShapeUpdate &upd();
+	const sShapeUpdate *updates() const;
 
-	static const PROPNAME_ARRAY fbNames; ///< Names to resolve for restrict()
-
+	static const std::vector<property_name> fbNames; ///< Names to resolve for restrict()
 
 	uint64_t special = 0; ///< Fields that are not directly accessible by properties
 	std::string store; ///< For which store the named properties are valid
 	std::optional<std::string> mimeContent; ///< MimeContent to write
-	const tinyxml2::XMLElement *permissionSet = nullptr; ///< PermissionSet for update
-	const tinyxml2::XMLElement *calendarPermissionSet = nullptr; ///< CalendarPermissionSet for update
-	const tinyxml2::XMLElement *recurrence = nullptr; ///< Recurrence for update
-	const tinyxml2::XMLElement *flag = nullptr; ///< Flag for update
-	const tinyxml2::XMLElement *requiredAttendees = nullptr; ///< RequiredAttendees for update
-	const tinyxml2::XMLElement *optionalAttendees = nullptr; ///< OptionalAttendees for update
-	const tinyxml2::XMLElement *resourceAttendees = nullptr; ///< Resources for update
-	const tinyxml2::XMLElement *toRecipients = nullptr; ///< ToRecipients for update
-	const tinyxml2::XMLElement *ccRecipients = nullptr; ///< CcRecipients for update
-	const tinyxml2::XMLElement *bccRecipients = nullptr; ///< BccRecipients for update
 	const char *x500Org = nullptr; ///< Organization for resolving EX addresses
 	std::vector<proptag_t> offsetProps; ///< Datetime related MAPI props which require timezone offset calculation
 	uint8_t tzWrite = 0; ///< Which calendar zone element this update named
@@ -506,12 +504,15 @@ class sShape {
 	std::string tzEndName; ///< Zone named for the end, if any
 	static constexpr uint8_t TZ_START = 1 << 0;
 	static constexpr uint8_t TZ_END = 1 << 1;
+
+	private:
+	std::unique_ptr<sShapeUpdate> m_upd; ///< Typed parts of an update
 };
 
 /**
  * String class to be used in arrays (i.e. Types.xsd:3852)
  */
-struct sString : public std::string, public NS_EWS_Types {
+struct GX_EXPORT sString : public std::string, public NS_Types {
 	static constexpr char NAME[] = "String";
 	using std::string::string;
 };
@@ -519,7 +520,7 @@ struct sString : public std::string, public NS_EWS_Types {
 /**
  * @brief     Sync state helper class
  */
-struct sSyncState {
+struct GX_EXPORT sSyncState {
 	sSyncState();
 
 	void convert();
@@ -543,7 +544,7 @@ struct sSyncState {
  * Parses a time string in hh:mm:ss format into the hour, minute and second
  * members.
  */
-struct sTime {
+struct GX_EXPORT sTime {
 	sTime() = default;
 	sTime(const tinyxml2::XMLElement *);
 
@@ -555,7 +556,7 @@ struct sTime {
 /**
  * @brief     Timepoint with time zone offset
  */
-struct sTimePoint {
+struct GX_EXPORT sTimePoint {
 	explicit sTimePoint(time_point);
 	sTimePoint(time_point, const tSerializableTimeZone&);
 	explicit sTimePoint(const char*);
@@ -578,7 +579,7 @@ struct sTimePoint {
 /**
  * Types.xsd:6659
  */
-struct tAlternateIdBase {
+struct GX_EXPORT tAlternateIdBase {
 	tAlternateIdBase() = default;
 	explicit tAlternateIdBase(Enum::IdFormatType);
 	explicit tAlternateIdBase(const tinyxml2::XMLElement *);
@@ -591,7 +592,7 @@ struct tAlternateIdBase {
 /**
  * Types.xsd:6668
  */
-struct tAlternateId : public tAlternateIdBase {
+struct GX_EXPORT tAlternateId : public tAlternateIdBase {
 	static constexpr char NAME[] = "AlternateId";
 
 	explicit tAlternateId(const tinyxml2::XMLElement *);
@@ -606,7 +607,7 @@ struct tAlternateId : public tAlternateIdBase {
 /**
  * Types.xsd:6683
  */
-struct tAlternatePublicFolderId : public tAlternateIdBase {
+struct GX_EXPORT tAlternatePublicFolderId : public tAlternateIdBase {
 	static constexpr char NAME[] = "AlternatePublicFolderId";
 
 	explicit tAlternatePublicFolderId(const tinyxml2::XMLElement *);
@@ -619,7 +620,7 @@ struct tAlternatePublicFolderId : public tAlternateIdBase {
 /**
  * Types.xsd:6696
  */
-struct tAlternatePublicFolderItemId : public tAlternatePublicFolderId {
+struct GX_EXPORT tAlternatePublicFolderItemId : public tAlternatePublicFolderId {
 	static constexpr char NAME[] = "AlternatePublicFolderItemId";
 
 	explicit tAlternatePublicFolderItemId(const tinyxml2::XMLElement *);
@@ -634,7 +635,7 @@ using sAlternateId = std::variant<tAlternateId, tAlternatePublicFolderId, tAlter
 /**
  * Types.xsd:1611
  */
-struct tAttachment : public NS_EWS_Types {
+struct GX_EXPORT tAttachment : public NS_Types {
 	tAttachment() = default;
 	explicit tAttachment(const sAttachmentId&, const sShape&);
 
@@ -656,7 +657,7 @@ struct tAttachment : public NS_EWS_Types {
 /**
  * Types.xsd:2117
  */
-struct tBaseItemId : public NS_EWS_Types {
+struct GX_EXPORT tBaseItemId : public NS_Types {
 	enum IdType : uint8_t {
 		ID_UNKNOWN, ///< Unspecified
 		ID_GENERIC, ///< Non-entry id, but uses the same tag layout
@@ -682,7 +683,7 @@ struct tBaseItemId : public NS_EWS_Types {
 /**
  * Types.xsd:6022
  */
-struct tBaseNotificationEvent : public NS_EWS_Types {
+struct GX_EXPORT tBaseNotificationEvent : public NS_Types {
 	std::optional<std::string> Watermark;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -695,7 +696,7 @@ ALIAS(tBaseNotificationEvent, StatusEvent);
  *
  * Also provides polymorphic interface for indexed and fractional page view.
  */
-struct tBasePagingType {
+struct GX_EXPORT tBasePagingType {
 	explicit tBasePagingType(const tinyxml2::XMLElement *xml);
 	virtual ~tBasePagingType() = default;
 
@@ -712,7 +713,7 @@ struct tBasePagingType {
  * Used slightly different than in the specification, as `Watermark` is
  * omitted and `tStreamingSubscriptionRequest` also derives from this struct.
  */
-struct tBaseSubscriptionRequest {
+struct GX_EXPORT tBaseSubscriptionRequest {
 	explicit tBaseSubscriptionRequest(const tinyxml2::XMLElement *);
 
 	std::optional<std::vector<sFolderId>> FolderIds;
@@ -726,7 +727,7 @@ struct tBaseSubscriptionRequest {
 /**
  * Types.xsd:1560
  */
-struct tRequestAttachmentId : public tBaseItemId {
+struct GX_EXPORT tRequestAttachmentId : public tBaseItemId {
 	static constexpr char NAME[] = "AttachmentId";
 
 	using tBaseItemId::tBaseItemId;
@@ -735,7 +736,7 @@ struct tRequestAttachmentId : public tBaseItemId {
 /**
  * Types.xsd:1725
  */
-struct tBody : public std::string {
+struct GX_EXPORT tBody : public std::string {
 	template<typename T>
 	inline tBody(T&& content, const char* type) : std::string(std::forward<T>(content)), BodyType(type) {}
 
@@ -750,7 +751,7 @@ struct tBody : public std::string {
 /**
  * Types.xsd:6288
  */
-struct tCalendarEventDetails {
+struct GX_EXPORT tCalendarEventDetails {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::optional<std::string> ID;
@@ -766,7 +767,7 @@ struct tCalendarEventDetails {
 /**
  * Types.xsd:6301
  */
-struct tCalendarEvent : public NS_EWS_Types {
+struct GX_EXPORT tCalendarEvent : public NS_Types {
 	static constexpr char NAME[] = "CalendarEvent";
 
 	tCalendarEvent(const freebusy_event&, bool include_details = true);
@@ -779,7 +780,7 @@ struct tCalendarEvent : public NS_EWS_Types {
 	std::optional<tCalendarEventDetails> CalendarEventDetails;
 };
 
-struct tContactsView final : public tBasePagingType {
+struct GX_EXPORT tContactsView final : public tBasePagingType {
 	explicit tContactsView(const tinyxml2::XMLElement *);
 
 	std::optional<std::string> InitialName; // Attribute
@@ -795,7 +796,7 @@ struct tContactsView final : public tBasePagingType {
  *
  * Types.xsd:6316
  */
-struct tDuration {
+struct GX_EXPORT tDuration {
 	static constexpr char NAME[] = "Duration";
 
 	tDuration() = default;
@@ -811,7 +812,7 @@ struct tDuration {
  *
  * Types.xsd:273
  */
-struct tEmailAddressType : public NS_EWS_Types {
+struct GX_EXPORT tEmailAddressType : public NS_Types {
 	static constexpr char NAME[] = "Mailbox";
 
 	tEmailAddressType() = default;
@@ -841,7 +842,7 @@ struct tEmailAddressType : public NS_EWS_Types {
 /**
  * Types.xsd:5359
  */
-struct tEmailAddressDictionaryEntry : public NS_EWS_Types {
+struct GX_EXPORT tEmailAddressDictionaryEntry : public NS_Types {
 	static constexpr char NAME[] = "Entry";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -859,7 +860,7 @@ struct tEmailAddressDictionaryEntry : public NS_EWS_Types {
 /**
  * Types.xsd:312
  */
-struct tRoomListEntry : public tEmailAddressType {
+struct GX_EXPORT tRoomListEntry : public tEmailAddressType {
 	static constexpr char NAME[] = "Address";
 
 	using tEmailAddressType::tEmailAddressType;
@@ -868,7 +869,7 @@ struct tRoomListEntry : public tEmailAddressType {
 /**
  * Types.xsd:320
  */
-struct tRoomType : public NS_EWS_Types {
+struct GX_EXPORT tRoomType : public NS_Types {
 	static constexpr char NAME[] = "Room";
 
 	tRoomType() = default;
@@ -885,7 +886,7 @@ struct tRoomType : public NS_EWS_Types {
  * Note: Diverges from specification (does not inherit from tBaseItemId)
  * since tBaseItemId actually corresponds to ItemIdType…
  */
-struct tRootItemId {
+struct GX_EXPORT tRootItemId {
 	static constexpr char NAME[] = "RootItemId";
 
 	sBase64Binary RootItemId;
@@ -897,7 +898,7 @@ struct tRootItemId {
 /**
  * Types.xsd
  */
-struct tPhoneNumberDictionaryEntry : public NS_EWS_Types {
+struct GX_EXPORT tPhoneNumberDictionaryEntry : public NS_Types {
 	static constexpr char NAME[] = "Entry";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -912,7 +913,7 @@ struct tPhoneNumberDictionaryEntry : public NS_EWS_Types {
 /**
  * Types.xsd:5222
  */
-struct tImAddressDictionaryEntry : public NS_EWS_Types {
+struct GX_EXPORT tImAddressDictionaryEntry : public NS_Types {
 	static constexpr char NAME[] = "Entry";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -929,7 +930,7 @@ struct tImAddressDictionaryEntry : public NS_EWS_Types {
  * hand back an opaque, stable identifier; not a real MAPI EntryID like
  * tBaseItemId)
  */
-struct tPersonaId : public NS_EWS_Types {
+struct GX_EXPORT tPersonaId : public NS_Types {
 	static constexpr char NAME[] = "PersonaId";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -940,7 +941,7 @@ struct tPersonaId : public NS_EWS_Types {
 /**
  * Types.xsd:8508 (simplified)
  */
-struct tPersona : public NS_EWS_Types {
+struct GX_EXPORT tPersona : public NS_Types {
 	static constexpr char NAME[] = "Persona";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -956,7 +957,7 @@ struct tPersona : public NS_EWS_Types {
 /**
  * Types.xsd:6136
  */
-struct tPullSubscriptionRequest : public tBaseSubscriptionRequest {
+struct GX_EXPORT tPullSubscriptionRequest : public tBaseSubscriptionRequest {
 	static constexpr char NAME[] = "PullSubscriptionRequest";
 
 	explicit tPullSubscriptionRequest(const tinyxml2::XMLElement *);
@@ -967,7 +968,7 @@ struct tPullSubscriptionRequest : public tBaseSubscriptionRequest {
 /**
  * Types.xsd:6139
  */
-struct tPushSubscriptionRequest : public tBaseSubscriptionRequest {
+struct GX_EXPORT tPushSubscriptionRequest : public tBaseSubscriptionRequest {
 	static constexpr char NAME[] = "PushSubscriptionRequest";
 
 	explicit tPushSubscriptionRequest(const tinyxml2::XMLElement *);
@@ -980,7 +981,7 @@ struct tPushSubscriptionRequest : public tBaseSubscriptionRequest {
 /**
  * Types.xsd:1665
  */
-struct tReferenceAttachment : public tAttachment {
+struct GX_EXPORT tReferenceAttachment : public tAttachment {
 	static constexpr char NAME[] = "ReferenceAttachment";
 
 	//tReferenceAttachment(const sAttachmentId&, const TPROPVAL_ARRAY&);
@@ -1001,7 +1002,7 @@ struct tReferenceAttachment : public tAttachment {
 /**
  * Types.xsd:1862
  */
-struct tFolderId : public tBaseItemId {
+struct GX_EXPORT tFolderId : public tBaseItemId {
 	static constexpr char NAME[] = "FolderId";
 
 	using tBaseItemId::tBaseItemId;
@@ -1012,7 +1013,7 @@ ALIAS(tFolderId, OldFolderId);
 /**
  * Types.xsd:1028
  */
-struct tGuid : public GUID {
+struct GX_EXPORT tGuid : public GUID {
 	explicit tGuid(const tinyxml2::XMLAttribute *);
 	tGuid(const GUID&);
 
@@ -1022,7 +1023,7 @@ struct tGuid : public GUID {
 /**
  * Types.xsd:6874
  */
-struct tEffectiveRights {
+struct GX_EXPORT tEffectiveRights {
 	explicit tEffectiveRights(uint32_t);
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1039,7 +1040,7 @@ struct tEffectiveRights {
 /**
  * Types.xsd:1486
  */
-struct tResponseObjects {
+struct GX_EXPORT tResponseObjects {
 	explicit tResponseObjects(const sShape &);
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1050,7 +1051,7 @@ struct tResponseObjects {
 /**
  * Types.xsd:1142
  */
-struct tExtendedFieldURI {
+struct GX_EXPORT tExtendedFieldURI {
 	using TMEntry = std::pair<const char *, proptype_t>;
 
 	static constexpr char NAME[] = "ExtendedFieldURI";
@@ -1085,9 +1086,9 @@ struct tExtendedFieldURI {
 /**
  * Types.xsd:1196
  */
-struct tExtendedProperty {
+struct GX_EXPORT tExtendedProperty {
 	explicit tExtendedProperty(const tinyxml2::XMLElement *);
-	explicit tExtendedProperty(const TAGGED_PROPVAL&, const PROPERTY_NAME& = PROPERTY_NAME{KIND_NONE, {}, 0, nullptr});
+	explicit tExtendedProperty(const TAGGED_PROPVAL &, const property_name & = {});
 
 	tExtendedFieldURI ExtendedFieldURI;
 	TAGGED_PROPVAL propval{};
@@ -1106,7 +1107,7 @@ struct tExtendedProperty {
 /**
  * Types.xsd:1981
  */
-struct tBaseFolderType : public NS_EWS_Types {
+struct GX_EXPORT tBaseFolderType : public NS_Types {
 	explicit tBaseFolderType(const sShape&);
 	explicit tBaseFolderType(const tinyxml2::XMLElement *);
 
@@ -1136,12 +1137,13 @@ struct tBaseFolderType : public NS_EWS_Types {
 /**
  * Types.xsd:
  */
-struct tFieldURI {
+struct GX_EXPORT tFieldURI {
 	using SMEntry = std::pair<const char*, uint64_t>;
 
 	static constexpr char NAME[] = "FieldURI";
 
 	tFieldURI(const tinyxml2::XMLElement *);
+	explicit tFieldURI(std::string);
 
 	void tags(sShape&, bool=true) const;
 	proptag_t tag(const sGetNameId &) const;
@@ -1151,13 +1153,13 @@ struct tFieldURI {
 	//Types.xsd:402
 	static std::unordered_multimap<std::string, proptag_t> tagMap; ///< Mapping for normal properties
 	static std::unordered_multimap<std::string, std::pair<PROPERTY_NAME, proptype_t>> nameMap; ///< Mapping for named properties
-	static std::array<SMEntry, 30> specialMap; ///< Mapping for special properties
+	static std::array<SMEntry, 31> specialMap; ///< Mapping for special properties
 };
 
 /**
  * Types.xsd:1654
  */
-struct tFileAttachment : public tAttachment {
+struct GX_EXPORT tFileAttachment : public tAttachment {
 	static constexpr char NAME[] = "FileAttachment";
 
 	tFileAttachment() = default;
@@ -1175,7 +1177,7 @@ struct tFileAttachment : public tAttachment {
 /**
  * Types.xsd:1947
  */
-struct tFindResponsePagingAttributes {
+struct GX_EXPORT tFindResponsePagingAttributes {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::optional<int> IndexedPagingOffset; // Attribute
@@ -1188,7 +1190,7 @@ struct tFindResponsePagingAttributes {
 /**
  * Types.xsd:1973
  */
-struct tFindFolderParent : public tFindResponsePagingAttributes {
+struct GX_EXPORT tFindFolderParent : public tFindResponsePagingAttributes {
 	std::vector<sFolder> Folders;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1197,7 +1199,7 @@ struct tFindFolderParent : public tFindResponsePagingAttributes {
 /**
  * Types.xsd:5777
  */
-struct tGroupedItems : public NS_EWS_Types {
+struct GX_EXPORT tGroupedItems : public NS_Types {
 	std::string GroupIndex;
 	std::vector<sItem> Items;
 	// <xs:element name="GroupSummary" type="t:GroupSummaryType" minOccurs="0" />
@@ -1208,7 +1210,7 @@ struct tGroupedItems : public NS_EWS_Types {
 /**
  * Types.xsd:2345
  */
-struct tFindItemParent : public tFindResponsePagingAttributes {
+struct GX_EXPORT tFindItemParent : public tFindResponsePagingAttributes {
 	std::vector<sItem> Items;
 	std::optional<std::vector<tGroupedItems>> Groups;
 
@@ -1218,7 +1220,7 @@ struct tFindItemParent : public tFindResponsePagingAttributes {
 /**
  * Types.xsd:2436
  */
-struct tFlagType : public NS_EWS_Types {
+struct GX_EXPORT tFlagType : public NS_Types {
 	static constexpr char NAME[] = "Flag";
 
 	tFlagType(const tinyxml2::XMLElement *);
@@ -1235,7 +1237,7 @@ struct tFlagType : public NS_EWS_Types {
 /**
  * Types.xsd:4212
  */
-struct tFractionalPageView final : public tBasePagingType {
+struct GX_EXPORT tFractionalPageView final : public tBasePagingType {
 	tFractionalPageView(const tinyxml2::XMLElement *);
 
 	int Numerator; // Attribute
@@ -1249,7 +1251,7 @@ struct tFractionalPageView final : public tBasePagingType {
 /**
  * Types.xsd:1108
  */
-struct tIndexedFieldURI {
+struct GX_EXPORT tIndexedFieldURI {
 	static constexpr char NAME[] = "IndexedFieldURI";
 
 	tIndexedFieldURI(const tinyxml2::XMLElement *);
@@ -1269,7 +1271,7 @@ struct tIndexedFieldURI {
 /**
  * Types.xsd:4203
  */
-struct tIndexedPageView final : public tBasePagingType {
+struct GX_EXPORT tIndexedPageView final : public tBasePagingType {
 	explicit tIndexedPageView(const tinyxml2::XMLElement *);
 
 	uint32_t Offset; // Attribute
@@ -1282,7 +1284,7 @@ struct tIndexedPageView final : public tBasePagingType {
 /**
  * Types.xsd:1538
  */
-struct tInternetMessageHeader : public NS_EWS_Types {
+struct GX_EXPORT tInternetMessageHeader : public NS_Types {
 	static constexpr char NAME[] = "InternetMessageHeader";
 
 	tInternetMessageHeader(const std::string_view&, const std::string_view&);
@@ -1298,7 +1300,7 @@ struct tInternetMessageHeader : public NS_EWS_Types {
 /**
  * Types.xsd:1165
  */
-struct tPath : public std::variant<tExtendedFieldURI, tFieldURI, tIndexedFieldURI> {
+struct GX_EXPORT tPath : public std::variant<tExtendedFieldURI, tFieldURI, tIndexedFieldURI> {
 	using Base = std::variant<tExtendedFieldURI, tFieldURI, tIndexedFieldURI>;
 
 	explicit tPath(const tinyxml2::XMLElement *);
@@ -1313,7 +1315,7 @@ struct tPath : public std::variant<tExtendedFieldURI, tFieldURI, tIndexedFieldUR
 /**
  * Types.xsd:6722
  */
-struct tUserId {
+struct GX_EXPORT tUserId {
 	tUserId() = default;
 	explicit tUserId(const tinyxml2::XMLElement *);
 
@@ -1329,7 +1331,7 @@ struct tUserId {
 /**
  * Types.xsd:6895
  */
-struct tDelegatePermissions {
+struct GX_EXPORT tDelegatePermissions {
 	tDelegatePermissions() = default;
 	explicit tDelegatePermissions(const tinyxml2::XMLElement *);
 
@@ -1346,7 +1348,7 @@ struct tDelegatePermissions {
 /**
  * Types.xsd:6909
  */
-struct tDelegateUser {
+struct GX_EXPORT tDelegateUser {
 	tDelegateUser() = default;
 	explicit tDelegateUser(const tinyxml2::XMLElement *);
 
@@ -1360,7 +1362,8 @@ struct tDelegateUser {
 /**
  * Types.xsd:6773
  */
-struct tBasePermission : public NS_EWS_Types {
+struct GX_EXPORT tBasePermission : public NS_Types {
+	tBasePermission() = default;
 	explicit tBasePermission(const TPROPVAL_ARRAY&);
 	explicit tBasePermission(const tinyxml2::XMLElement *);
 
@@ -1384,9 +1387,10 @@ struct tBasePermission : public NS_EWS_Types {
 /**
  * Types.xsd:6803
  */
-struct tCalendarPermission: public tBasePermission {
+struct GX_EXPORT tCalendarPermission: public tBasePermission {
 	static constexpr char NAME[] = "CalendarPermission";
 
+	tCalendarPermission() = default;
 	explicit tCalendarPermission(const TPROPVAL_ARRAY&);
 	explicit tCalendarPermission(const tinyxml2::XMLElement *);
 
@@ -1400,9 +1404,10 @@ struct tCalendarPermission: public tBasePermission {
 /**
  * Types.xsd:6789
  */
-struct tPermission: public tBasePermission {
+struct GX_EXPORT tPermission: public tBasePermission {
 	static constexpr char NAME[] = "Permission";
 
+	tPermission() = default;
 	explicit tPermission(const TPROPVAL_ARRAY&);
 	explicit tPermission(const tinyxml2::XMLElement *);
 
@@ -1416,7 +1421,8 @@ struct tPermission: public tBasePermission {
 /**
  * Types.xsd:6864
  */
-struct tCalendarPermissionSet : public NS_EWS_Types {
+struct GX_EXPORT tCalendarPermissionSet : public NS_Types {
+	tCalendarPermissionSet() = default;
 	explicit tCalendarPermissionSet(const tinyxml2::XMLElement *);
 	explicit tCalendarPermissionSet(const TARRAY_SET&);
 
@@ -1430,7 +1436,8 @@ struct tCalendarPermissionSet : public NS_EWS_Types {
 /**
  * Types.xsd:6854
  */
-struct tPermissionSet : public NS_EWS_Types {
+struct GX_EXPORT tPermissionSet : public NS_Types {
+	tPermissionSet() = default;
 	explicit tPermissionSet(const tinyxml2::XMLElement *);
 	explicit tPermissionSet(const TARRAY_SET&);
 
@@ -1444,7 +1451,7 @@ struct tPermissionSet : public NS_EWS_Types {
 /**
  * Messages.xsd:5992
  */
-struct tFieldOrder {
+struct GX_EXPORT tFieldOrder {
 	explicit tFieldOrder(const tinyxml2::XMLElement *);
 
 	static SORTORDER_SET* build(const std::vector<tFieldOrder>&, const sGetNameId&);
@@ -1456,7 +1463,7 @@ struct tFieldOrder {
 /**
  * Types.xsd:2019
  */
-struct tFolderType : public tBaseFolderType {
+struct GX_EXPORT tFolderType : public tBaseFolderType {
 	static constexpr char NAME[] = "Folder";
 
 	using tBaseFolderType::tBaseFolderType; // Construct from XML
@@ -1471,7 +1478,7 @@ struct tFolderType : public tBaseFolderType {
 /**
  * Types.xsd:2031
  */
-struct tCalendarFolderType : public tBaseFolderType {
+struct GX_EXPORT tCalendarFolderType : public tBaseFolderType {
 	static constexpr char NAME[] = "CalendarFolder";
 
 	using tBaseFolderType::tBaseFolderType;
@@ -1487,9 +1494,9 @@ struct tCalendarFolderType : public tBaseFolderType {
 /**
  * Types.xsd:1386
  */
-struct tChangeDescription {
-	struct Field {
-		using FieldConv = std::function<void(const tinyxml2::XMLElement *, sShape &)>;
+struct GX_EXPORT tChangeDescription {
+	struct GX_EXPORT Field {
+		using FieldConv = void (*)(const tinyxml2::XMLElement *, sShape &);
 
 		FieldConv conv;
 		const char* type = nullptr;
@@ -1534,7 +1541,7 @@ struct tChangeDescription {
  *
  * TODO: implement functionality
  */
-struct tAppendToFolderField : public tChangeDescription {
+struct GX_EXPORT tAppendToFolderField : public tChangeDescription {
 	static constexpr char NAME[] = "AppendToFolderField";
 
 	using tChangeDescription::tChangeDescription;
@@ -1545,7 +1552,7 @@ struct tAppendToFolderField : public tChangeDescription {
  *
  * TODO: implement functionality
  */
-struct tAppendToItemField : public tChangeDescription {
+struct GX_EXPORT tAppendToItemField : public tChangeDescription {
 	static constexpr char NAME[] = "AppendToItemField";
 
 	using tChangeDescription::tChangeDescription;
@@ -1554,7 +1561,7 @@ struct tAppendToItemField : public tChangeDescription {
 /**
  * Types.xsd:6939
  */
-struct tConflictResults {
+struct GX_EXPORT tConflictResults {
 	int Count = 0;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1563,7 +1570,7 @@ struct tConflictResults {
 /**
  * Types.xsd:2064
  */
-struct tContactsFolderType : public tBaseFolderType {
+struct GX_EXPORT tContactsFolderType : public tBaseFolderType {
 	static constexpr char NAME[] = "ContactsFolder";
 
 	using tBaseFolderType::tBaseFolderType;
@@ -1579,7 +1586,7 @@ struct tContactsFolderType : public tBaseFolderType {
 /**
  * Types.xsd:1454
  */
-struct tDeleteFolderField : public tChangeDescription {
+struct GX_EXPORT tDeleteFolderField : public tChangeDescription {
 	static constexpr char NAME[] = "DeleteFolderField";
 
 	using tChangeDescription::tChangeDescription;
@@ -1588,7 +1595,7 @@ struct tDeleteFolderField : public tChangeDescription {
 /**
  * Types.xsd:1447
  */
-struct tDeleteItemField : public tChangeDescription {
+struct GX_EXPORT tDeleteItemField : public tChangeDescription {
 	static constexpr char NAME[] = "DeleteItemField";
 
 	using tChangeDescription::tChangeDescription;
@@ -1597,7 +1604,7 @@ struct tDeleteItemField : public tChangeDescription {
 /**
  * Types.xsd:2078
  */
-struct tSearchFolderType : public tBaseFolderType {
+struct GX_EXPORT tSearchFolderType : public tBaseFolderType {
 	static constexpr char NAME[] = "SearchFolder";
 
 	using tBaseFolderType::tBaseFolderType;
@@ -1612,7 +1619,7 @@ struct tSearchFolderType : public tBaseFolderType {
 /**
  * Types.xsd:2128
  */
-struct tItemId : public tBaseItemId {
+struct GX_EXPORT tItemId : public tBaseItemId {
 	static constexpr char NAME[] = "ItemId";
 
 	using tBaseItemId::tBaseItemId;
@@ -1623,7 +1630,7 @@ ALIAS(tItemId, OldItemId);
 /**
  * Types.xsd:6028
  */
-struct tBaseObjectChangedEvent : public NS_EWS_Types {
+struct GX_EXPORT tBaseObjectChangedEvent : public NS_Types {
 	tBaseObjectChangedEvent(const sTimePoint&, std::variant<tFolderId, tItemId>&&, tFolderId&&);
 
 	std::optional<std::string> Watermark;
@@ -1642,7 +1649,7 @@ ALIAS(tBaseObjectChangedEvent, NewMailEvent);
 /**
  * Types.xsd:6043
  */
-struct tModifiedEvent : public tBaseObjectChangedEvent {
+struct GX_EXPORT tModifiedEvent : public tBaseObjectChangedEvent {
 	static constexpr char NAME[] = "ModifiedEvent";
 
 	using tBaseObjectChangedEvent::tBaseObjectChangedEvent;
@@ -1655,7 +1662,7 @@ struct tModifiedEvent : public tBaseObjectChangedEvent {
 /**
  * Types.xsd:6053
  */
-struct tMovedCopiedEvent : public tBaseObjectChangedEvent {
+struct GX_EXPORT tMovedCopiedEvent : public tBaseObjectChangedEvent {
 	tMovedCopiedEvent(const sTimePoint&, std::variant<tFolderId, tItemId>&&, tFolderId&&, std::variant<aOldFolderId, aOldItemId>&&, tFolderId&&);
 
 	std::variant<aOldFolderId, aOldItemId> oldObjectId;
@@ -1670,7 +1677,7 @@ ALIAS(tMovedCopiedEvent, MovedEvent);
 /**
  * Types.xsd:396
  */
-struct tSingleRecipient {
+struct GX_EXPORT tSingleRecipient {
 	tSingleRecipient() = default;
 	explicit tSingleRecipient(const tinyxml2::XMLElement *);
 
@@ -1682,7 +1689,7 @@ struct tSingleRecipient {
 /**
  * Types.xsd:4419
  */
-struct tAttendee : public NS_EWS_Types {
+struct GX_EXPORT tAttendee : public NS_Types {
 	static constexpr char NAME[] = "Attendee";
 
 	tEmailAddressType Mailbox;
@@ -1700,12 +1707,14 @@ struct tAttendee : public NS_EWS_Types {
 /**
  * Types.xsd:4529
  */
-struct tRecurrencePatternBase  : public NS_EWS_Types {}; // <xs:complexType name="RecurrencePatternBaseType" abstract="true" />
+struct GX_EXPORT tRecurrencePatternBase  : public NS_Types {
+// <xs:complexType name="RecurrencePatternBaseType" abstract="true" />
+};
 
 /**
  * Types.xsd:4531
  */
-struct tIntervalRecurrencePatternBase : public tRecurrencePatternBase {
+struct GX_EXPORT tIntervalRecurrencePatternBase : public tRecurrencePatternBase {
 	int Interval;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1718,7 +1727,7 @@ struct tIntervalRecurrencePatternBase : public tRecurrencePatternBase {
 /**
  * Types.xsd:4577
  */
-struct tRelativeYearlyRecurrencePattern : public tRecurrencePatternBase {
+struct GX_EXPORT tRelativeYearlyRecurrencePattern : public tRecurrencePatternBase {
 	static constexpr char NAME[] = "RelativeYearlyRecurrence";
 
 	std::string DaysOfWeek;
@@ -1737,7 +1746,7 @@ struct tRelativeYearlyRecurrencePattern : public tRecurrencePatternBase {
 /**
  * Types.xsd:4589
  */
-struct tAbsoluteYearlyRecurrencePattern : public tRecurrencePatternBase {
+struct GX_EXPORT tAbsoluteYearlyRecurrencePattern : public tRecurrencePatternBase {
 	static constexpr char NAME[] = "AbsoluteYearlyRecurrence";
 
 	int DayOfMonth;
@@ -1754,7 +1763,8 @@ struct tAbsoluteYearlyRecurrencePattern : public tRecurrencePatternBase {
 /**
  * Types.xsd:4600
  */
-struct tRelativeMonthlyRecurrencePattern : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tRelativeMonthlyRecurrencePattern :
+    public tIntervalRecurrencePatternBase {
 	static constexpr char NAME[] = "RelativeMonthlyRecurrence";
 
 	std::string DaysOfWeek;
@@ -1772,7 +1782,8 @@ struct tRelativeMonthlyRecurrencePattern : public tIntervalRecurrencePatternBase
 /**
  * Types.xsd:4611
  */
-struct tAbsoluteMonthlyRecurrencePattern : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tAbsoluteMonthlyRecurrencePattern :
+    public tIntervalRecurrencePatternBase {
 	static constexpr char NAME[] = "AbsoluteMonthlyRecurrence";
 	int DayOfMonth;
 
@@ -1788,7 +1799,7 @@ struct tAbsoluteMonthlyRecurrencePattern : public tIntervalRecurrencePatternBase
 /**
  * Types.xsd:4621
  */
-struct tWeeklyRecurrencePattern : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tWeeklyRecurrencePattern : public tIntervalRecurrencePatternBase {
 	static constexpr char NAME[] = "WeeklyRecurrence";
 
 	std::string DaysOfWeek;
@@ -1806,7 +1817,7 @@ struct tWeeklyRecurrencePattern : public tIntervalRecurrencePatternBase {
 /**
  * Types.xsd:4632
  */
-struct tDailyRecurrencePattern : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tDailyRecurrencePattern : public tIntervalRecurrencePatternBase {
 	static constexpr char NAME[] = "DailyRecurrence";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1820,14 +1831,14 @@ struct tDailyRecurrencePattern : public tIntervalRecurrencePatternBase {
  * Types.xsd:4545
  * <xs:complexType name="RegeneratingPatternBaseType" abstract="true">
  */
-struct tRegeneratingPatternBase : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tRegeneratingPatternBase : public tIntervalRecurrencePatternBase {
 	using tIntervalRecurrencePatternBase::tIntervalRecurrencePatternBase;
 };
 
 /**
  * Types.xsd:4551
  */
-struct tDailyRegeneratingPattern : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tDailyRegeneratingPattern : public tIntervalRecurrencePatternBase {
 	static constexpr char NAME[] = "DailyRegeneration";
 
 	using tIntervalRecurrencePatternBase::tIntervalRecurrencePatternBase;
@@ -1836,7 +1847,7 @@ struct tDailyRegeneratingPattern : public tIntervalRecurrencePatternBase {
 /**
  * Types.xsd:4551
  */
-struct tWeeklyRegeneratingPattern : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tWeeklyRegeneratingPattern : public tIntervalRecurrencePatternBase {
 	static constexpr char NAME[] = "WeeklyRegeneration";
 
 	using tIntervalRecurrencePatternBase::tIntervalRecurrencePatternBase;
@@ -1845,7 +1856,7 @@ struct tWeeklyRegeneratingPattern : public tIntervalRecurrencePatternBase {
 /**
  * Types.xsd:4551
  */
-struct tMonthlyRegeneratingPattern : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tMonthlyRegeneratingPattern : public tIntervalRecurrencePatternBase {
 	static constexpr char NAME[] = "MonthlyRegeneration";
 
 	using tIntervalRecurrencePatternBase::tIntervalRecurrencePatternBase;
@@ -1854,7 +1865,7 @@ struct tMonthlyRegeneratingPattern : public tIntervalRecurrencePatternBase {
 /**
  * Types.xsd:4551
  */
-struct tYearlyRegeneratingPattern : public tIntervalRecurrencePatternBase {
+struct GX_EXPORT tYearlyRegeneratingPattern : public tIntervalRecurrencePatternBase {
 	static constexpr char NAME[] = "YearlyRegeneration";
 
 	using tIntervalRecurrencePatternBase::tIntervalRecurrencePatternBase;
@@ -1890,7 +1901,7 @@ using tRecurrencePattern = std::variant<
 /**
  * Types.xsd:4814
  */
-struct tRecurrenceRangeBase : public NS_EWS_Types {
+struct GX_EXPORT tRecurrenceRangeBase : public NS_Types {
 	time_point StartDate{};
 	std::optional<int32_t> StartDateZone; ///< zone offset of StartDate (minutes east of UTC)
 
@@ -1904,7 +1915,7 @@ struct tRecurrenceRangeBase : public NS_EWS_Types {
 /**
  * Types.xsd:4820
  */
-struct tNoEndRecurrenceRange : public tRecurrenceRangeBase {
+struct GX_EXPORT tNoEndRecurrenceRange : public tRecurrenceRangeBase {
 	static constexpr char NAME[] = "NoEndRecurrence";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1918,7 +1929,7 @@ struct tNoEndRecurrenceRange : public tRecurrenceRangeBase {
 /**
  * Types.xsd:4826
  */
-struct tEndDateRecurrenceRange : public tRecurrenceRangeBase {
+struct GX_EXPORT tEndDateRecurrenceRange : public tRecurrenceRangeBase {
 	static constexpr char NAME[] = "EndDateRecurrence";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1936,7 +1947,7 @@ struct tEndDateRecurrenceRange : public tRecurrenceRangeBase {
 /**
  * Types.xsd:4836
  */
-struct tNumberedRecurrenceRange : public tRecurrenceRangeBase {
+struct GX_EXPORT tNumberedRecurrenceRange : public tRecurrenceRangeBase {
 	static constexpr char NAME[] = "NumberedRecurrence";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -1962,7 +1973,7 @@ using tRecurrenceRange = std::variant<
 /**
  * Types.xsd:4888
  */
-struct tRecurrenceType {
+struct GX_EXPORT tRecurrenceType {
 	tRecurrencePattern RecurrencePattern;
 	tRecurrenceRange RecurrenceRange;
 
@@ -1977,6 +1988,36 @@ struct tRecurrenceType {
 };
 
 /**
+ * One part of an update that is no single property. The front end fills
+ * it before the core reads it. A front end whose input is validated
+ * where it is used does not throw while it fills: it keeps the input
+ * error in `bad`, and the core raises it at the place of use.
+ *
+ * @value: Engaged if the update names this part
+ * @bad:   Input error found while value was being filled
+ */
+template<typename T> struct sUpdatePart {
+	std::optional<T> value;
+	std::exception_ptr bad;
+
+	explicit operator bool() const { return value.has_value(); }
+	void raise() const { if (bad) std::rethrow_exception(bad); }
+};
+
+/**
+ * Parts of an update that are no single property
+ */
+struct GX_EXPORT sShapeUpdate {
+	sUpdatePart<tRecurrenceType> recurrence;
+	sUpdatePart<tFlagType> flag;
+	/* 0 required/To, 1 optional/Cc, 2 resource/Bcc. Set and empty clears. */
+	sUpdatePart<std::vector<tAttendee>> attendees[3];
+	sUpdatePart<std::vector<tEmailAddressType>> recipients[3];
+	sUpdatePart<tPermissionSet> permissionSet;
+	sUpdatePart<tCalendarPermissionSet> calendarPermissionSet;
+};
+
+/**
  * @brief      Time zone that a request expresses recurrence patterns in
  *
  * Recurrence patterns and ranges carry no time zone of their own. In a
@@ -1984,7 +2025,7 @@ struct tRecurrenceType {
  * is none, and converted to the time zone of the calendar item. Responses
  * return them in the item's time zone.
  */
-struct sRecurrenceFrame {
+struct GX_EXPORT sRecurrenceFrame {
 	std::optional<TZDEF> tz; ///< Zone from TimeZoneContext
 	int32_t bias = 0; ///< Fixed offset (minutes east of UTC) if no TZDEF
 	bool item_local = false; ///< Client works in the item's time zone
@@ -1995,7 +2036,7 @@ struct sRecurrenceFrame {
 /**
  * Types.xsd:4904
  */
-struct tOccurrenceInfoType : public NS_EWS_Types {
+struct GX_EXPORT tOccurrenceInfoType : public NS_Types {
 	static constexpr char NAME[] = "Occurrence";
 
 	sOccurrenceId ItemId;
@@ -2010,7 +2051,7 @@ struct tOccurrenceInfoType : public NS_EWS_Types {
 /**
  * Abbreviated calendar item for ConflictingMeetings/AdjacentMeetings
  */
-struct tConflictingMeeting : public NS_EWS_Types {
+struct GX_EXPORT tConflictingMeeting : public NS_Types {
 	static constexpr char NAME[] = "CalendarItem";
 
 	explicit tConflictingMeeting(const freebusy_event &);
@@ -2028,7 +2069,7 @@ struct tConflictingMeeting : public NS_EWS_Types {
 /**
  * Types.xsd:4437
  */
-struct tOccurrenceItemId {
+struct GX_EXPORT tOccurrenceItemId {
 	static constexpr char NAME[] = "OccurrenceItemId";
 
 	explicit tOccurrenceItemId(const tinyxml2::XMLElement *);
@@ -2041,7 +2082,7 @@ struct tOccurrenceItemId {
 /**
  * Types.xsd:4447
  */
-struct tRecurringMasterItemId {
+struct GX_EXPORT tRecurringMasterItemId {
 	static constexpr char NAME[] = "RecurringMasterItemId";
 
 	explicit tRecurringMasterItemId(const tinyxml2::XMLElement *);
@@ -2056,7 +2097,8 @@ struct tRecurringMasterItemId {
  * Not explicetly defined by the specification, but used multiple times.
  * Provides commonly used functionality for conversion.
  */
-struct sBaseItemId : public std::variant<tItemId, tOccurrenceItemId, tRecurringMasterItemId> {
+struct GX_EXPORT sBaseItemId :
+    public std::variant<tItemId, tOccurrenceItemId, tRecurringMasterItemId> {
 	using Base = std::variant<tItemId, tOccurrenceItemId, tRecurringMasterItemId>;
 
 	explicit sBaseItemId(const tinyxml2::XMLElement *);
@@ -2072,7 +2114,7 @@ struct sBaseItemId : public std::variant<tItemId, tOccurrenceItemId, tRecurringM
 /**
  * Types.xsd:4919
  */
-struct tDeletedOccurrenceInfoType : public NS_EWS_Types {
+struct GX_EXPORT tDeletedOccurrenceInfoType : public NS_Types {
 	static constexpr char NAME[] = "DeletedOccurrence";
 
 	time_point Start{};
@@ -2085,7 +2127,7 @@ struct tDeletedOccurrenceInfoType : public NS_EWS_Types {
 /**
  * Types.xsd:4895
  */
-struct tTaskRecurrence {
+struct GX_EXPORT tTaskRecurrence {
 	// tTaskRecurrencePattern TaskRecurrencePattern;
 	tRecurrencePattern TaskRecurrencePattern;
 	tRecurrenceRange RecurrenceRange;
@@ -2096,9 +2138,10 @@ struct tTaskRecurrence {
 /**
  * Types.xsd:2353
  */
-struct tItem : public NS_EWS_Types {
+struct GX_EXPORT tItem : public NS_Types {
 	static constexpr char NAME[] = "Item";
 
+	tItem() = default;
 	explicit tItem(const sShape&);
 	explicit tItem(const tinyxml2::XMLElement *);
 
@@ -2143,7 +2186,7 @@ struct tItem : public NS_EWS_Types {
 	std::optional<tItemId> ConversationId;
 	std::optional<tBody> UniqueBody;
 	std::optional<tFlagType> Flag;
-	//<xs:element name="StoreEntryId" type="xs:base64Binary" minOccurs="0" />
+	std::optional<sBase64Binary> StoreEntryId;
 	//<xs:element name="InstanceKey" type="xs:base64Binary" minOccurs="0" />
 	//<xs:element name="NormalizedBody" type="t:BodyType" minOccurs="0"/>
 	//<xs:element name="EntityExtractionResult" type="t:EntityExtractionResultType" minOccurs="0" />
@@ -2157,9 +2200,9 @@ struct tItem : public NS_EWS_Types {
 	//<xs:element name="BlockStatus" type="xs:boolean" minOccurs="0" />
 	//<xs:element name="HasBlockedImages" type="xs:boolean" minOccurs="0" />
 	std::optional<tBody> TextBody;
-	//<xs:element name="IconIndex" type="t:IconIndexType" minOccurs="0"/>
-	//<xs:element name="SearchKey" type="xs:base64Binary" minOccurs="0" />
-	//<xs:element name="SortKey" type="xs:long" minOccurs="0" />
+	std::optional<std::string> IconIndex; ///< PR_ICON_INDEX
+	std::optional<sBase64Binary> SearchKey; ///< PR_SEARCH_KEY
+	std::optional<int64_t> SortKey; ///< Only set by ExecuteSearch
 	//<xs:element name="Hashtags" type="t:ArrayOfStringsType" minOccurs="0" />
 	//<xs:element name="Mentions" type="t:ArrayOfRecipientsType" minOccurs="0" />
 	//<xs:element name="MentionedMe" type="xs:boolean" minOccurs="0" />
@@ -2183,9 +2226,10 @@ struct tItem : public NS_EWS_Types {
 /**
  * Types.xsd:4093
  */
-struct tTask : public tItem {
+struct GX_EXPORT tTask : public tItem {
 	static constexpr char NAME[] = "Task";
 
+	tTask() = default;
 	explicit tTask(const sShape&);
 	explicit tTask(const tinyxml2::XMLElement *);
 	void update(const sShape&);
@@ -2219,7 +2263,7 @@ struct tTask : public tItem {
  * Exchange keeps them in step whenever one of them is set, in the
  * order the fields arrive.
  */
-struct sTaskState {
+struct GX_EXPORT sTaskState {
 	void setPercent(double);
 	void setStatus(uint32_t);
 	void setCompleteDate(uint64_t);
@@ -2239,7 +2283,7 @@ struct sTaskState {
  * Only the Id attribute is read from requests. Responses carry the
  * periods and transitions when the rules are known.
  */
-struct tTimeZoneDefinition {
+struct GX_EXPORT tTimeZoneDefinition {
 	explicit tTimeZoneDefinition(const tinyxml2::XMLElement *);
 	explicit inline tTimeZoneDefinition(std::string_view id) : Id(id) {}
 
@@ -2256,7 +2300,7 @@ struct tTimeZoneDefinition {
  *
  * Types.xsd:6444
  */
-struct tServerTimeZone : public NS_EWS_Types {
+struct GX_EXPORT tServerTimeZone : public NS_Types {
 	static constexpr char NAME[] = "TimeZoneDefinition";
 
 	tServerTimeZone(TZDEF &&, bool);
@@ -2273,7 +2317,7 @@ struct tServerTimeZone : public NS_EWS_Types {
  * Bundles overlapping properties and functionality of tCalendarItem and
  * tMeetingRequestMessage.
  */
-struct sCalendarMeetingRequestCommon {
+struct GX_EXPORT sCalendarMeetingRequestCommon {
 	sCalendarMeetingRequestCommon() = default;
 	explicit sCalendarMeetingRequestCommon(const tinyxml2::XMLElement *);
 
@@ -2352,9 +2396,10 @@ struct sCalendarMeetingRequestCommon {
 /**
  * Types.xsd:4933
  */
-struct tCalendarItem : public tItem, public sCalendarMeetingRequestCommon {
+struct GX_EXPORT tCalendarItem : public tItem, public sCalendarMeetingRequestCommon {
 	static constexpr char NAME[] = "CalendarItem";
 
+	tCalendarItem() = default;
 	explicit tCalendarItem(const sShape&);
 	explicit tCalendarItem(const tinyxml2::XMLElement *);
 	void update(const sShape&);
@@ -2383,7 +2428,7 @@ struct tCalendarItem : public tItem, public sCalendarMeetingRequestCommon {
 /**
  * Types.xsd:4232
  */
-struct tCalendarView final : public tBasePagingType {
+struct GX_EXPORT tCalendarView final : public tBasePagingType {
 	explicit tCalendarView(const tinyxml2::XMLElement *);
 
 	std::optional<sTimePoint> StartDate; // Attribute
@@ -2391,16 +2436,17 @@ struct tCalendarView final : public tBasePagingType {
 
 	RESTRICTION* restriction(const sGetNameId&) const override;
 
-	static RESTRICTION* datefilter(const sTimePoint&, enum relop, const sGetNameId&);
+	static RESTRICTION *datefilter(const sTimePoint &, enum relop, const sGetNameId &);
+	static RESTRICTION *window(const sTimePoint *, const sTimePoint *, const sGetNameId &);
 
 	private:
-	RESTRICTION* recurfilter(const sGetNameId&) const;
+	static RESTRICTION *recurfilter(const sTimePoint *, const sTimePoint *, const sGetNameId &);
 };
 
 /**
  * Types.xsd:5317
  */
-struct tCompleteName : public NS_EWS_Types {
+struct GX_EXPORT tCompleteName : public NS_Types {
 	static constexpr char NAME[] = "CompleteName";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -2423,7 +2469,7 @@ struct tCompleteName : public NS_EWS_Types {
 /**
  * Types.xsd:5379
  */
-struct tPhysicalAddressDictionaryEntry : public NS_EWS_Types {
+struct GX_EXPORT tPhysicalAddressDictionaryEntry : public NS_Types {
 	static constexpr char NAME[] = "Entry";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -2444,9 +2490,10 @@ struct tPhysicalAddressDictionaryEntry : public NS_EWS_Types {
 /**
  * Types.xsd:5541
  */
-struct tContact : public tItem {
+struct GX_EXPORT tContact : public tItem {
 	static constexpr char NAME[] = "Contact";
 
+	tContact() = default;
 	explicit tContact(const sShape&);
 	explicit tContact(const tinyxml2::XMLElement *);
 	void update(const sShape&);
@@ -2552,7 +2599,7 @@ struct tContact : public tItem {
 	static void genFields(sShape&);
 };
 
-struct tItemChange {
+struct GX_EXPORT tItemChange {
 	static constexpr char NAME[] = "ItemChange";
 
 	tItemChange(const tinyxml2::XMLElement *);
@@ -2565,7 +2612,7 @@ struct tItemChange {
 /**
  * Types.xsd:1287
  */
-struct tItemResponseShape {
+struct GX_EXPORT tItemResponseShape {
 	tItemResponseShape() = default;
 	explicit tItemResponseShape(const tinyxml2::XMLElement *);
 
@@ -2615,13 +2662,13 @@ struct tItemResponseShape {
 		PR_LAST_MODIFIER_NAME, PR_IN_REPLY_TO_ID,
 		PR_READ_RECEIPT_REQUESTED};
 	static const std::array<std::pair<const PROPERTY_NAME *, proptype_t>, 42> namedTagsDefault;
-	static const std::array<std::pair<const PROPERTY_NAME *, proptype_t>, 10> namedTagsAllProperties;
+	static const std::array<std::pair<const PROPERTY_NAME *, proptype_t>, 13> namedTagsAllProperties;
 };
 
 /**
  * Types.xsd:2089
  */
-struct tTasksFolderType : public tBaseFolderType {
+struct GX_EXPORT tTasksFolderType : public tBaseFolderType {
 	static constexpr char NAME[] = "TasksFolder";
 	using tBaseFolderType::tBaseFolderType;
 };
@@ -2630,7 +2677,7 @@ struct tTasksFolderType : public tBaseFolderType {
 /**
  * Types.xsd:6372
  */
-struct tSerializableTimeZoneTime {
+struct GX_EXPORT tSerializableTimeZoneTime {
 	tSerializableTimeZoneTime() = default;
 	explicit tSerializableTimeZoneTime(const tinyxml2::XMLElement *);
 
@@ -2647,7 +2694,7 @@ struct tSerializableTimeZoneTime {
 /**
  * Types.xsd:1433
  */
-struct tSetFolderField : public tChangeDescription {
+struct GX_EXPORT tSetFolderField : public tChangeDescription {
 	static constexpr char NAME[] = "SetFolderField";
 
 	explicit tSetFolderField(const tinyxml2::XMLElement *);
@@ -2660,7 +2707,7 @@ struct tSetFolderField : public tChangeDescription {
 /**
  * Types.xsd:1409
  */
-struct tSetItemField : public tChangeDescription {
+struct GX_EXPORT tSetItemField : public tChangeDescription {
 	static constexpr char NAME[] = "SetItemField";
 
 	explicit tSetItemField(const tinyxml2::XMLElement *);
@@ -2673,7 +2720,7 @@ struct tSetItemField : public tChangeDescription {
 /**
  * Types.xsd:6383
  */
-struct tSerializableTimeZone {
+struct GX_EXPORT tSerializableTimeZone {
 	tSerializableTimeZone() = default;
 	explicit tSerializableTimeZone(const tinyxml2::XMLElement *);
 	explicit tSerializableTimeZone(int32_t bias) : Bias(bias) {}
@@ -2700,7 +2747,7 @@ using tSyncFolderHierarchyChange = std::variant<tSyncFolderHierarchyCreate, tSyn
  *
  * Types.xsd:6223
  */
-struct tSyncFolderHierarchyCU : public NS_EWS_Types {
+struct GX_EXPORT tSyncFolderHierarchyCU : public NS_Types {
 	tSyncFolderHierarchyCU(sFolder &&o) noexcept(noexcept(sFolder(std::move(o))));
 
 	sFolder folder;
@@ -2711,7 +2758,7 @@ struct tSyncFolderHierarchyCU : public NS_EWS_Types {
 /**
  * Types.xsd:6223
  */
-struct tSyncFolderHierarchyCreate : public tSyncFolderHierarchyCU {
+struct GX_EXPORT tSyncFolderHierarchyCreate : public tSyncFolderHierarchyCU {
 	using tSyncFolderHierarchyCU::tSyncFolderHierarchyCU;
 
 	static constexpr char NAME[] = "Create";
@@ -2720,7 +2767,7 @@ struct tSyncFolderHierarchyCreate : public tSyncFolderHierarchyCU {
 /**
  * Types.xsd:6223
  */
-struct tSyncFolderHierarchyUpdate : public tSyncFolderHierarchyCU {
+struct GX_EXPORT tSyncFolderHierarchyUpdate : public tSyncFolderHierarchyCU {
 	static constexpr char NAME[] = "Update";
 
 	using tSyncFolderHierarchyCU::tSyncFolderHierarchyCU;
@@ -2729,7 +2776,7 @@ struct tSyncFolderHierarchyUpdate : public tSyncFolderHierarchyCU {
 /**
  * Types.xsd:6233
  */
-struct tSyncFolderHierarchyDelete : public NS_EWS_Types {
+struct GX_EXPORT tSyncFolderHierarchyDelete : public NS_Types {
 	static constexpr char NAME[] = "Delete";
 
 	tSyncFolderHierarchyDelete(const sBase64Binary&);
@@ -2742,9 +2789,10 @@ struct tSyncFolderHierarchyDelete : public NS_EWS_Types {
 /**
  * Types.xsd:4031
  */
-struct tMessage : public tItem {
+struct GX_EXPORT tMessage : public tItem {
 	static constexpr char NAME[] = "Message";
 
+	tMessage() = default;
 	explicit tMessage(const sShape&);
 	explicit tMessage(const tinyxml2::XMLElement *);
 	void update(const sShape&);
@@ -2788,9 +2836,10 @@ struct tMessage : public tItem {
 /**
  * Types.xsd:5026
  */
-struct tMeetingMessage : public tMessage {
+struct GX_EXPORT tMeetingMessage : public tMessage {
 	static constexpr char NAME[] = "MeetingMessage";
 
+	tMeetingMessage() = default;
 	explicit tMeetingMessage(const sShape&);
 	explicit tMeetingMessage(const tinyxml2::XMLElement *);
 	void update(const sShape&);
@@ -2812,7 +2861,7 @@ struct tMeetingMessage : public tMessage {
 /**
  * Types.xsd:5053
  */
-struct tChangeHighlights : public NS_EWS_Types {
+struct GX_EXPORT tChangeHighlights : public NS_Types {
 	static constexpr char NAME[] = "ChangeHighlights";
 
 	tChangeHighlights() = default;
@@ -2830,9 +2879,11 @@ struct tChangeHighlights : public NS_EWS_Types {
 /**
  * Types.xsd:5064
  */
-struct tMeetingRequestMessage : public tMeetingMessage, public sCalendarMeetingRequestCommon {
+struct GX_EXPORT tMeetingRequestMessage :
+    public tMeetingMessage, public sCalendarMeetingRequestCommon {
 	static constexpr char NAME[] = "MeetingRequest";
 
+	tMeetingRequestMessage() = default;
 	explicit tMeetingRequestMessage(const sShape&);
 
 	explicit tMeetingRequestMessage(const tinyxml2::XMLElement *);
@@ -2848,7 +2899,7 @@ struct tMeetingRequestMessage : public tMeetingMessage, public sCalendarMeetingR
 /**
  * Types.xsd:5142
  */
-struct tMeetingResponseMessage : public tMeetingMessage {
+struct GX_EXPORT tMeetingResponseMessage : public tMeetingMessage {
 	static constexpr char NAME[] = "MeetingResponse";
 
 	using tMeetingMessage::tMeetingMessage;
@@ -2866,7 +2917,7 @@ struct tMeetingResponseMessage : public tMeetingMessage {
 /**
  * Types.xsd:5159
  */
-struct tMeetingCancellationMessage : public tMeetingMessage {
+struct GX_EXPORT tMeetingCancellationMessage : public tMeetingMessage {
 	static constexpr char NAME[] = "MeetingCancellation";
 
 	using tMeetingMessage::tMeetingMessage;
@@ -2883,11 +2934,12 @@ struct tMeetingCancellationMessage : public tMeetingMessage {
 /**
  * Types.xsd:3913
  */
-struct tAcceptItem : public tMessage {
+struct GX_EXPORT tAcceptItem : public tMessage {
 	static constexpr char NAME[] = "AcceptItem";
 
 	using tMessage::tMessage;
 
+	tAcceptItem() = default;
 	tAcceptItem(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -2895,11 +2947,12 @@ struct tAcceptItem : public tMessage {
 	std::optional<tItemId> ReferenceItemId;
 };
 
-struct tTentativelyAcceptItem : public tMessage {
+struct GX_EXPORT tTentativelyAcceptItem : public tMessage {
 	static constexpr char NAME[] = "TentativelyAcceptItem";
 
 	using tMessage::tMessage;
 
+	tTentativelyAcceptItem() = default;
 	tTentativelyAcceptItem(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -2907,11 +2960,12 @@ struct tTentativelyAcceptItem : public tMessage {
 	std::optional<tItemId> ReferenceItemId;
 };
 
-struct tDeclineItem : public tMessage {
+struct GX_EXPORT tDeclineItem : public tMessage {
 	static constexpr char NAME[] = "DeclineItem";
 
 	using tMessage::tMessage;
 
+	tDeclineItem() = default;
 	tDeclineItem(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -2922,11 +2976,12 @@ struct tDeclineItem : public tMessage {
 /**
  * Types.xsd:2330
  */
-struct tSuppressReadReceipt : public tMessage {
+struct GX_EXPORT tSuppressReadReceipt : public tMessage {
 	static constexpr char NAME[] = "SuppressReadReceipt";
 
 	using tMessage::tMessage;
 
+	tSuppressReadReceipt() = default;
 	tSuppressReadReceipt(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -2936,11 +2991,12 @@ struct tSuppressReadReceipt : public tMessage {
 /**
  * Types.xsd:3947
  */
-struct tCancelCalendarItem : public tMessage {
+struct GX_EXPORT tCancelCalendarItem : public tMessage {
 	static constexpr char NAME[] = "CancelCalendarItem";
 
 	using tMessage::tMessage;
 
+	tCancelCalendarItem() = default;
 	tCancelCalendarItem(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -2950,11 +3006,12 @@ struct tCancelCalendarItem : public tMessage {
 /**
  * Types.xsd:3925
  */
-struct tRemoveItem : public tMessage {
+struct GX_EXPORT tRemoveItem : public tMessage {
 	static constexpr char NAME[] = "RemoveItem";
 
 	using tMessage::tMessage;
 
+	tRemoveItem() = default;
 	tRemoveItem(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -2967,9 +3024,10 @@ struct tRemoveItem : public tMessage {
  * <t:Message> element alongside <t:ReferenceItemId>. Both are read into
  * Message.
  */
-struct tReplyToItem : public NS_EWS_Types {
+struct GX_EXPORT tReplyToItem : public NS_Types {
 	static constexpr char NAME[] = "ReplyToItem";
 
+	tReplyToItem() = default;
 	explicit tReplyToItem(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -2979,9 +3037,10 @@ struct tReplyToItem : public NS_EWS_Types {
 	bool Nested = false;
 };
 
-struct tReplyAllToItem : public NS_EWS_Types {
+struct GX_EXPORT tReplyAllToItem : public NS_Types {
 	static constexpr char NAME[] = "ReplyAllToItem";
 
+	tReplyAllToItem() = default;
 	explicit tReplyAllToItem(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -2992,9 +3051,10 @@ struct tReplyAllToItem : public NS_EWS_Types {
 	bool Nested = false;
 };
 
-struct tForwardItem : public NS_EWS_Types {
+struct GX_EXPORT tForwardItem : public NS_Types {
 	static constexpr char NAME[] = "ForwardItem";
 
+	tForwardItem() = default;
 	explicit tForwardItem(const tinyxml2::XMLElement *);
 	void serialize(tinyxml2::XMLElement *) const;
 
@@ -3007,7 +3067,7 @@ struct tForwardItem : public NS_EWS_Types {
 /**
  * Types.xsd:1611
  */
-struct tItemAttachment : public tAttachment {
+struct GX_EXPORT tItemAttachment : public tAttachment {
 	static constexpr char NAME[] = "ItemAttachment";
 
 	tItemAttachment() = default;
@@ -3044,24 +3104,24 @@ using tSyncFolderItemsChange = std::variant<tSyncFolderItemsCreate, tSyncFolderI
  *
  * Types.xsd:1634
  */
-struct tSyncFolderItemsCU : public NS_EWS_Types {
+struct GX_EXPORT tSyncFolderItemsCU : public NS_Types {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	sItem item;
 };
 
-struct tSyncFolderItemsCreate : public tSyncFolderItemsCU {
+struct GX_EXPORT tSyncFolderItemsCreate : public tSyncFolderItemsCU {
 	static constexpr char NAME[] = "Create";
 };
 
-struct tSyncFolderItemsUpdate : public tSyncFolderItemsCU {
+struct GX_EXPORT tSyncFolderItemsUpdate : public tSyncFolderItemsCU {
 	static constexpr char NAME[] = "Update";
 };
 
 /**
  * Types.xsd:6198
  */
-struct tSyncFolderItemsDelete : public NS_EWS_Types {
+struct GX_EXPORT tSyncFolderItemsDelete : public NS_Types {
 	static constexpr char NAME[] = "Delete";
 
 	tSyncFolderItemsDelete(const sBase64Binary&);
@@ -3074,7 +3134,7 @@ struct tSyncFolderItemsDelete : public NS_EWS_Types {
 /**
  * Types.xsd:6204
  */
-struct tSyncFolderItemsReadFlag : public NS_EWS_Types {
+struct GX_EXPORT tSyncFolderItemsReadFlag : public NS_Types {
 	static constexpr char NAME[] = "ReadFlagChange";
 
 	tItemId ItemId;
@@ -3086,7 +3146,7 @@ struct tSyncFolderItemsReadFlag : public NS_EWS_Types {
 /**
  * Types.xsd:1273
  */
-struct tFolderResponseShape {
+struct GX_EXPORT tFolderResponseShape {
 	tFolderResponseShape() = default;
 	explicit tFolderResponseShape(const tinyxml2::XMLElement *);
 
@@ -3110,9 +3170,9 @@ struct tFolderResponseShape {
 /**
  * Types.xsd:6400
  */
-struct tFreeBusyViewOptions;
+struct GX_EXPORT tFreeBusyViewOptions;
 
-struct tFreeBusyView {
+struct GX_EXPORT tFreeBusyView {
 	tFreeBusyView() = default;
 	tFreeBusyView(const char*, const char*, const char*, time_t, time_t,
 	              const tFreeBusyViewOptions&);
@@ -3128,7 +3188,7 @@ struct tFreeBusyView {
 /**
  * Types.xsd:6348
  */
-struct tFreeBusyViewOptions {
+struct GX_EXPORT tFreeBusyViewOptions {
 	tFreeBusyViewOptions() = default;
 	tFreeBusyViewOptions(const tinyxml2::XMLElement *);
 
@@ -3145,9 +3205,10 @@ struct tFreeBusyViewOptions {
  *
  * Types.xsd:6323
  */
-struct tMailbox {
+struct GX_EXPORT tMailbox {
 	static constexpr char NAME[] = "Mailbox";
 
+	tMailbox() = default;
 	explicit tMailbox(const tinyxml2::XMLElement *);
 
 	std::optional<std::string> Name;
@@ -3158,7 +3219,7 @@ struct tMailbox {
 /**
  * Types.xsd:1847
  */
-struct tDistinguishedFolderId : public NS_EWS_Types {
+struct GX_EXPORT tDistinguishedFolderId : public NS_Types {
 	static constexpr char NAME[] = "DistinguishedFolderId";
 
 	explicit tDistinguishedFolderId(const std::string_view&);
@@ -3171,7 +3232,7 @@ struct tDistinguishedFolderId : public NS_EWS_Types {
 	void serialize(tinyxml2::XMLElement *) const;
 };
 
-struct tFolderChange {
+struct GX_EXPORT tFolderChange {
 	static constexpr char NAME[] = "FolderChange";
 
 	explicit tFolderChange(const tinyxml2::XMLElement *);
@@ -3183,7 +3244,7 @@ struct tFolderChange {
 /**
  * Types.xsd:6409
  */
-struct tMailboxData {
+struct GX_EXPORT tMailboxData {
 	tMailboxData(const tinyxml2::XMLElement *);
 
 	tMailbox Email;
@@ -3196,7 +3257,7 @@ struct tMailboxData {
  *
  * Type.xsd:6538
  */
-struct tReplyBody {
+struct GX_EXPORT tReplyBody {
 	template<typename T> explicit tReplyBody(T &&m) : Message(std::forward<T>(m)) {}
 	explicit tReplyBody(const tinyxml2::XMLElement *);
 
@@ -3206,7 +3267,7 @@ struct tReplyBody {
 	void serialize(tinyxml2::XMLElement *) const;
 };
 
-struct tOutOfOfficeMailTip {
+struct GX_EXPORT tOutOfOfficeMailTip {
 	Enum::OofState OofState;
 	std::optional<tDuration> Duration;
 	std::optional<tReplyBody> OofReply;
@@ -3217,7 +3278,7 @@ struct tOutOfOfficeMailTip {
 /**
  * Types.xsd:6987
  */
-struct tMailTips {
+struct GX_EXPORT tMailTips {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	tEmailAddressType RecipientAddress;
@@ -3241,7 +3302,7 @@ struct tMailTips {
 /**
  * Types.xsd:6982
  */
-struct tSmtpDomain {
+struct GX_EXPORT tSmtpDomain {
 	static constexpr char NAME[] = "Domain";
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3255,7 +3316,7 @@ struct tSmtpDomain {
  *
  * Unlike the documentation, derives from tBaseSubscriptionRequest.
  */
-struct tStreamingSubscriptionRequest : public tBaseSubscriptionRequest {
+struct GX_EXPORT tStreamingSubscriptionRequest : public tBaseSubscriptionRequest {
 	static constexpr char NAME[] = "StreamingSubscriptionRequest";
 
 	using tBaseSubscriptionRequest::tBaseSubscriptionRequest;
@@ -3264,7 +3325,7 @@ struct tStreamingSubscriptionRequest : public tBaseSubscriptionRequest {
 /**
  * Types.xsd:7040
  */
-struct tMailTipsServiceConfiguration {
+struct GX_EXPORT tMailTipsServiceConfiguration {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::vector<tSmtpDomain> InternalDomains;
@@ -3283,7 +3344,7 @@ struct tMailTipsServiceConfiguration {
  * While defined only as "NonEmptyStringType" in the speciification, this
  * struct is used to provide additional internal logic.
  */
-struct tSubscriptionId {
+struct GX_EXPORT tSubscriptionId {
 	static constexpr char NAME[] = "SubscriptionId";
 
 	tSubscriptionId() = default;
@@ -3305,7 +3366,7 @@ struct tSubscriptionId {
 /**
  * Types.xsd:6067
  */
-struct tNotification : public NS_EWS_Messages {
+struct GX_EXPORT tNotification : public NS_Messages {
 	static constexpr char NAME[] = "Notification";
 
 	tSubscriptionId SubscriptionId;
@@ -3319,7 +3380,7 @@ struct tNotification : public NS_EWS_Messages {
 /**
  * Types.xsd:6432
  */
-struct tSuggestionsViewOptions {
+struct GX_EXPORT tSuggestionsViewOptions {
 	explicit tSuggestionsViewOptions(const tinyxml2::XMLElement *);
 
 	std::optional<int32_t> GoodThreshold;
@@ -3335,7 +3396,8 @@ struct tSuggestionsViewOptions {
 /**
  * Types.xsd:1898
  */
-struct tTargetFolderIdType {
+struct GX_EXPORT tTargetFolderIdType {
+	tTargetFolderIdType() = default;
 	explicit tTargetFolderIdType(sFolderId &&o) noexcept(noexcept(sFolderId(std::move(o))));
 	explicit tTargetFolderIdType(const tinyxml2::XMLElement *);
 
@@ -3349,7 +3411,7 @@ struct tTargetFolderIdType {
  *
  * Types.xsd:6551
  */
-struct tUserOofSettings {
+struct GX_EXPORT tUserOofSettings {
 	static constexpr char NAME[] = "UserOofSettings";
 
 	tUserOofSettings() = default;
@@ -3376,7 +3438,7 @@ struct tUserOofSettings {
 /**
  * Types.xsd:4264
  */
-struct tResolution {
+struct GX_EXPORT tResolution {
 	static constexpr char NAME[] = "Resolution";
 
 	tResolution() = default;
@@ -3389,7 +3451,7 @@ struct tResolution {
 /**
  * Types.xsd:4264
  */
-struct tResolutionSet : public tFindResponsePagingAttributes {
+struct GX_EXPORT tResolutionSet : public tFindResponsePagingAttributes {
 	std::vector<tResolution> Resolution;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3401,7 +3463,7 @@ struct tResolutionSet : public tFindResponsePagingAttributes {
  * Instead of directly mapping the XML data, it is cached to be directly
  * converted to the gromox RESTRICTION structure.
  */
-class tRestriction {
+class GX_EXPORT tRestriction {
 	public:
 	explicit tRestriction(const tinyxml2::XMLElement *);
 
@@ -3443,11 +3505,11 @@ struct tSearchParameters {
  *
  * Messages.xsd:550
  */
-struct mResponseMessageType : public NS_EWS_Messages {
+struct GX_EXPORT mResponseMessageType : public NS_Messages {
 	mResponseMessageType() = default;
 	explicit mResponseMessageType(const std::string&, const std::optional<std::string>& = std::nullopt,
 	                              const std::optional<std::string>& = std::nullopt);
-	explicit mResponseMessageType(const Exceptions::EWSError&);
+	explicit mResponseMessageType(const Exceptions::mb_error&);
 
 	std::string ResponseClass;
 	std::optional<std::string> MessageText;
@@ -3466,7 +3528,8 @@ struct mResponseMessageType : public NS_EWS_Messages {
 /**
  * Messages.xsd:861
  */
-struct mBaseMoveCopyFolder {
+struct GX_EXPORT mBaseMoveCopyFolder {
+	explicit mBaseMoveCopyFolder(bool c) : copy(c) {}
 	mBaseMoveCopyFolder(const tinyxml2::XMLElement *, bool);
 
 	tTargetFolderIdType ToFolderId;
@@ -3478,7 +3541,8 @@ struct mBaseMoveCopyFolder {
 /**
  * Messages.xsd:1080
  */
-struct mBaseMoveCopyItem {
+struct GX_EXPORT mBaseMoveCopyItem {
+	explicit mBaseMoveCopyItem(bool c) : copy(c) {}
 	mBaseMoveCopyItem(const tinyxml2::XMLElement *, bool);
 
 	tTargetFolderIdType ToFolderId;
@@ -3491,7 +3555,7 @@ struct mBaseMoveCopyItem {
 /**
  * Messages.xsd:2265
  */
-struct mConvertIdRequest {
+struct GX_EXPORT mConvertIdRequest {
 	explicit mConvertIdRequest(const tinyxml2::XMLElement *);
 
 	std::vector<sAlternateId> SourceIds;
@@ -3501,7 +3565,7 @@ struct mConvertIdRequest {
 /**
  * Messages.xsd:2293
  */
-struct mConvertIdResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mConvertIdResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "ConvertIdResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3514,7 +3578,7 @@ struct mConvertIdResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:2283
  */
-struct mConvertIdResponse {
+struct GX_EXPORT mConvertIdResponse {
 	std::vector<mConvertIdResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3524,7 +3588,7 @@ struct mConvertIdResponse {
 /**
  * Messages.xsd:799
  */
-struct mFolderInfoResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mFolderInfoResponseMessage : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	std::vector<sFolder> Folders;
@@ -3535,7 +3599,7 @@ struct mFolderInfoResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:990
  */
-struct mItemInfoResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mItemInfoResponseMessage : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	std::vector<sItem> Items;
@@ -3547,14 +3611,15 @@ struct mItemInfoResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:879
  */
-struct mCopyFolderRequest : public mBaseMoveCopyFolder {
+struct GX_EXPORT mCopyFolderRequest : public mBaseMoveCopyFolder {
+	mCopyFolderRequest() : mBaseMoveCopyFolder(true) {}
 	explicit mCopyFolderRequest(const tinyxml2::XMLElement *);
 };
 
 /**
  * Messages.xsd:580
  */
-struct mCopyFolderResponseMessage : public mFolderInfoResponseMessage {
+struct GX_EXPORT mCopyFolderResponseMessage : public mFolderInfoResponseMessage {
 	static constexpr char NAME[] = "CopyFolderResponseMessage";
 
 	using mFolderInfoResponseMessage::mFolderInfoResponseMessage;
@@ -3563,7 +3628,7 @@ struct mCopyFolderResponseMessage : public mFolderInfoResponseMessage {
 /**
  * Messages.xsd:919
  */
-struct mCopyFolderResponse {
+struct GX_EXPORT mCopyFolderResponse {
 	std::vector<mCopyFolderResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3572,11 +3637,12 @@ struct mCopyFolderResponse {
 /**
  * Messages.xsd:1099
  */
-struct mCopyItemRequest : public mBaseMoveCopyItem {
+struct GX_EXPORT mCopyItemRequest : public mBaseMoveCopyItem {
+	mCopyItemRequest() : mBaseMoveCopyItem(true) {}
 	explicit mCopyItemRequest(const tinyxml2::XMLElement *);
 };
 
-struct mCopyItemResponseMessage : public mItemInfoResponseMessage {
+struct GX_EXPORT mCopyItemResponseMessage : public mItemInfoResponseMessage {
 	static constexpr char NAME[] = "CopyItemResponseMessage";
 
 	using mItemInfoResponseMessage::mItemInfoResponseMessage;
@@ -3585,7 +3651,7 @@ struct mCopyItemResponseMessage : public mItemInfoResponseMessage {
 /**
  * Messages.xsd:1529
  */
-struct mCopyItemResponse {
+struct GX_EXPORT mCopyItemResponse {
 	std::vector<mCopyItemResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3594,7 +3660,8 @@ struct mCopyItemResponse {
 /**
  * Messages.xsd:768
  */
-struct mCreateFolderRequest {
+struct GX_EXPORT mCreateFolderRequest {
+	mCreateFolderRequest() = default;
 	explicit mCreateFolderRequest(const tinyxml2::XMLElement *);
 
 	tTargetFolderIdType ParentFolderId;
@@ -3604,7 +3671,7 @@ struct mCreateFolderRequest {
 /**
  * Messages.xsd:575
  */
-struct mCreateFolderResponseMessage : public mFolderInfoResponseMessage {
+struct GX_EXPORT mCreateFolderResponseMessage : public mFolderInfoResponseMessage {
 	static constexpr char NAME[] = "CreateFolderResponseMessage";
 
 	using mFolderInfoResponseMessage::mFolderInfoResponseMessage;
@@ -3613,7 +3680,7 @@ struct mCreateFolderResponseMessage : public mFolderInfoResponseMessage {
 /**
  * Messages.xsd:896
  */
-struct mCreateFolderResponse {
+struct GX_EXPORT mCreateFolderResponse {
 	std::vector<mCreateFolderResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3622,7 +3689,8 @@ struct mCreateFolderResponse {
 /**
  * Messages.xsd:959
  */
-struct mCreateItemRequest {
+struct GX_EXPORT mCreateItemRequest {
+	mCreateItemRequest() = default;
 	explicit mCreateItemRequest(const tinyxml2::XMLElement *);
 
 	std::optional<Enum::MessageDispositionType> MessageDisposition; // Attribute
@@ -3632,7 +3700,7 @@ struct mCreateItemRequest {
 	std::vector<sCreateItem> Items;
 };
 
-struct mCreateItemResponseMessage : public mItemInfoResponseMessage {
+struct GX_EXPORT mCreateItemResponseMessage : public mItemInfoResponseMessage {
 	static constexpr char NAME[] = "CreateItemResponseMessage";
 
 	using mItemInfoResponseMessage::mItemInfoResponseMessage;
@@ -3641,7 +3709,7 @@ struct mCreateItemResponseMessage : public mItemInfoResponseMessage {
 /**
  * Messages.xsd:990
  */
-struct mCreateItemResponse {
+struct GX_EXPORT mCreateItemResponse {
 	std::vector<mCreateItemResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3650,7 +3718,8 @@ struct mCreateItemResponse {
 /**
  * Messages.xsd:824
  */
-struct mDeleteFolderRequest {
+struct GX_EXPORT mDeleteFolderRequest {
+	mDeleteFolderRequest() = default;
 	explicit mDeleteFolderRequest(const tinyxml2::XMLElement *);
 
 	Enum::DisposalType DeleteType; // Attribute
@@ -3661,7 +3730,7 @@ struct mDeleteFolderRequest {
 /**
  * Messages.xsd:573
  */
-struct mDeleteFolderResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mDeleteFolderResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "DeleteFolderResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3670,7 +3739,7 @@ struct mDeleteFolderResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:836
  */
-struct mDeleteFolderResponse {
+struct GX_EXPORT mDeleteFolderResponse {
 	std::vector<mDeleteFolderResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3679,7 +3748,8 @@ struct mDeleteFolderResponse {
 /**
  * Messages.xsd:1040
  */
-struct mDeleteItemRequest {
+struct GX_EXPORT mDeleteItemRequest {
+	mDeleteItemRequest() = default;
 	explicit mDeleteItemRequest(const tinyxml2::XMLElement *);
 
 	Enum::DisposalType DeleteType; // Attribute
@@ -3693,7 +3763,7 @@ struct mDeleteItemRequest {
 /**
  * Messages.xsd:1545
  */
-struct mDeleteItemResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mDeleteItemResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "DeleteItemResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3702,7 +3772,7 @@ struct mDeleteItemResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:1537
  */
-struct mDeleteItemResponse {
+struct GX_EXPORT mDeleteItemResponse {
 	std::vector<mDeleteItemResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3711,11 +3781,12 @@ struct mDeleteItemResponse {
 /**
  * Messages.xsd:842
  */
-struct mEmptyFolderRequest {
+struct GX_EXPORT mEmptyFolderRequest {
+	mEmptyFolderRequest() = default;
 	explicit mEmptyFolderRequest(const tinyxml2::XMLElement *);
 
 	Enum::DisposalType DeleteType; // Attribute
-	bool DeleteSubFolders; // Attribute
+	bool DeleteSubFolders = false; // Attribute
 
 	std::vector<sFolderId> FolderIds;
 };
@@ -3723,7 +3794,7 @@ struct mEmptyFolderRequest {
 /**
  * Messages.xsd:574
  */
-struct mEmptyFolderResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mEmptyFolderResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "EmptyFolderResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3732,7 +3803,7 @@ struct mEmptyFolderResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:855
  */
-struct mEmptyFolderResponse {
+struct GX_EXPORT mEmptyFolderResponse {
 	std::vector<mEmptyFolderResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3741,7 +3812,7 @@ struct mEmptyFolderResponse {
 /**
  * Messages.xsd:781
  */
-struct mFindFolderRequest {
+struct GX_EXPORT mFindFolderRequest {
 	explicit mFindFolderRequest(const tinyxml2::XMLElement *);
 
 	tFolderResponseShape FolderShape;
@@ -3755,7 +3826,7 @@ struct mFindFolderRequest {
 /**
  * Messages.xsd:809
  */
-struct mFindFolderResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mFindFolderResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "FindFolderResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3768,7 +3839,7 @@ struct mFindFolderResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:818
  */
-struct mFindFolderResponse {
+struct GX_EXPORT mFindFolderResponse {
 	std::vector<mFindFolderResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3777,7 +3848,7 @@ struct mFindFolderResponse {
 /**
  * Messages.xsd:1154
  */
-struct mFindItemRequest {
+struct GX_EXPORT mFindItemRequest {
 	explicit mFindItemRequest(const tinyxml2::XMLElement *);
 
 	tItemResponseShape ItemShape;
@@ -3800,7 +3871,7 @@ struct mFindItemRequest {
 /**
  * Messages.xsd:1553
  */
-struct mFindItemResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mFindItemResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "FindItemResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3814,7 +3885,7 @@ struct mFindItemResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:1563
  */
-struct mFindItemResponse {
+struct GX_EXPORT mFindItemResponse {
 	std::vector<mFindItemResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3823,7 +3894,8 @@ struct mFindItemResponse {
 /**
  * Messages.xsd:1460
  */
-struct mCreateAttachmentRequest {
+struct GX_EXPORT mCreateAttachmentRequest {
+	mCreateAttachmentRequest() = default;
 	mCreateAttachmentRequest(const tinyxml2::XMLElement *);
 
 	tItemId ParentItemId;
@@ -3833,7 +3905,7 @@ struct mCreateAttachmentRequest {
 /**
  * Messages.xsd:1471
  */
-struct mCreateAttachmentResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mCreateAttachmentResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "CreateAttachmentResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3844,7 +3916,7 @@ struct mCreateAttachmentResponseMessage : public mResponseMessageType {
 	std::vector<sAttachment> Attachments;
 };
 
-struct mCreateAttachmentResponse {
+struct GX_EXPORT mCreateAttachmentResponse {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::vector<mCreateAttachmentResponseMessage> ResponseMessages;
@@ -3853,7 +3925,8 @@ struct mCreateAttachmentResponse {
 /**
  * Messages.xsd:1482
  */
-struct mGetAttachmentRequest {
+struct GX_EXPORT mGetAttachmentRequest {
+	mGetAttachmentRequest() = default;
 	mGetAttachmentRequest(const tinyxml2::XMLElement *);
 
 	//<xs:element name="AttachmentShape" type="t:AttachmentResponseShapeType" minOccurs="0"/>
@@ -3863,7 +3936,7 @@ struct mGetAttachmentRequest {
 /**
  * Messages.xsd:1492
  */
-struct mGetAttachmentResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mGetAttachmentResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "GetAttachmentResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3874,7 +3947,7 @@ struct mGetAttachmentResponseMessage : public mResponseMessageType {
 	std::vector<sAttachment> Attachments;
 };
 
-struct mGetAttachmentResponse {
+struct GX_EXPORT mGetAttachmentResponse {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::vector<mGetAttachmentResponseMessage> ResponseMessages;
@@ -3883,7 +3956,8 @@ struct mGetAttachmentResponse {
 /**
  * Messages.xsd:1502
  */
-struct mDeleteAttachmentRequest {
+struct GX_EXPORT mDeleteAttachmentRequest {
+	mDeleteAttachmentRequest() = default;
 	mDeleteAttachmentRequest(const tinyxml2::XMLElement *);
 
 	std::vector<tRequestAttachmentId> AttachmentIds;
@@ -3892,7 +3966,7 @@ struct mDeleteAttachmentRequest {
 /**
  * Messages.xsd:1512
  */
-struct mDeleteAttachmentResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mDeleteAttachmentResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "DeleteAttachmentResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3903,7 +3977,7 @@ struct mDeleteAttachmentResponseMessage : public mResponseMessageType {
 	std::optional<tRootItemId> RootItemId;
 };
 
-struct mDeleteAttachmentResponse {
+struct GX_EXPORT mDeleteAttachmentResponse {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::vector<mDeleteAttachmentResponseMessage> ResponseMessages;
@@ -3912,7 +3986,7 @@ struct mDeleteAttachmentResponse {
 /**
  * Messages.xsd:2002
  */
-struct mGetEventsRequest {
+struct GX_EXPORT mGetEventsRequest {
 	mGetEventsRequest(const tinyxml2::XMLElement *);
 
 	tSubscriptionId SubscriptionId;
@@ -3922,7 +3996,7 @@ struct mGetEventsRequest {
 /**
  * Messages.xsd:2016
  */
-struct mGetEventsResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mGetEventsResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "GetEventsResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3935,7 +4009,7 @@ struct mGetEventsResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:2025
  */
-struct mGetEventsResponse {
+struct GX_EXPORT mGetEventsResponse {
 	std::vector<mGetEventsResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -3944,14 +4018,15 @@ struct mGetEventsResponse {
 /**
  * Messages.xsd:692
  */
-struct mGetFolderRequest {
+struct GX_EXPORT mGetFolderRequest {
+	mGetFolderRequest() = default;
 	mGetFolderRequest(const tinyxml2::XMLElement *);
 
 	tFolderResponseShape FolderShape;
 	std::vector<sFolderId> FolderIds;
 };
 
-struct mGetFolderResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mGetFolderResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "GetFolderResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -3965,7 +4040,7 @@ struct mGetFolderResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:789
  */
-struct mGetFolderResponse {
+struct GX_EXPORT mGetFolderResponse {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::vector<mGetFolderResponseMessage> ResponseMessages;
@@ -3976,7 +4051,7 @@ struct mGetFolderResponse {
  *
  * Messages.xsg:1742
  */
-struct mGetMailTipsRequest {
+struct GX_EXPORT mGetMailTipsRequest {
 	explicit mGetMailTipsRequest(const tinyxml2::XMLElement *);
 
 	tEmailAddressType SendingAs;
@@ -3987,7 +4062,7 @@ struct mGetMailTipsRequest {
 /**
  * Messages.xsd:1776
  */
-struct mMailTipsResponseMessageType : public mResponseMessageType {
+struct GX_EXPORT mMailTipsResponseMessageType : public mResponseMessageType {
 	static constexpr char NAME[] = "MailTipsResponseMessageType";
 
 	using mResponseMessageType::success;
@@ -4002,7 +4077,7 @@ struct mMailTipsResponseMessageType : public mResponseMessageType {
  *
  * Messages.xsg:1760
  */
-struct mGetMailTipsResponse : public mResponseMessageType {
+struct GX_EXPORT mGetMailTipsResponse : public mResponseMessageType {
 	using mResponseMessageType::success;
 
 	std::vector<mMailTipsResponseMessageType> ResponseMessages;
@@ -4013,14 +4088,14 @@ struct mGetMailTipsResponse : public mResponseMessageType {
 /**
  * Messages.xsd:2685
  */
-struct mGetRoomListsRequest {
+struct GX_EXPORT mGetRoomListsRequest {
 	explicit mGetRoomListsRequest(const tinyxml2::XMLElement *);
 };
 
 /**
  * Messages.xsd:2696
  */
-struct mGetRoomListsResponse : public mResponseMessageType {
+struct GX_EXPORT mGetRoomListsResponse : public mResponseMessageType {
 	static constexpr char NAME[] = "GetRoomListsResponse";
 
 	using mResponseMessageType::success;
@@ -4033,7 +4108,7 @@ struct mGetRoomListsResponse : public mResponseMessageType {
 /**
  * Messages.xsd:2709
  */
-struct mGetRoomsRequest {
+struct GX_EXPORT mGetRoomsRequest {
 	explicit mGetRoomsRequest(const tinyxml2::XMLElement *);
 
 	tEmailAddressType RoomList;
@@ -4042,7 +4117,7 @@ struct mGetRoomsRequest {
 /**
  * Messages.xsd:2723
  */
-struct mGetRoomsResponse : public mResponseMessageType {
+struct GX_EXPORT mGetRoomsResponse : public mResponseMessageType {
 	static constexpr char NAME[] = "GetRoomsResponse";
 
 	using mResponseMessageType::success;
@@ -4055,12 +4130,13 @@ struct mGetRoomsResponse : public mResponseMessageType {
 /**
  * Messages.xsd:1929
  */
-struct mGetServerTimeZonesRequest {
-	struct Id : public std::string, public NS_EWS_Types {
+struct GX_EXPORT mGetServerTimeZonesRequest {
+	struct GX_EXPORT Id : public std::string, public NS_Types {
 		static constexpr char NAME[] = "Id";
 		using std::string::string;
 	};
 
+	mGetServerTimeZonesRequest() = default;
 	explicit mGetServerTimeZonesRequest(const tinyxml2::XMLElement *);
 
 	std::optional<std::vector<Id>> Ids;
@@ -4070,7 +4146,7 @@ struct mGetServerTimeZonesRequest {
 /**
  * Messages.xsd:1943
  */
-struct mGetServerTimeZonesResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mGetServerTimeZonesResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "GetServerTimeZonesResponseMessage";
 
 	using mResponseMessageType::success;
@@ -4080,7 +4156,7 @@ struct mGetServerTimeZonesResponseMessage : public mResponseMessageType {
 	void serialize(tinyxml2::XMLElement *) const;
 };
 
-struct mGetServerTimeZonesResponse {
+struct GX_EXPORT mGetServerTimeZonesResponse {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::vector<mGetServerTimeZonesResponseMessage> ResponseMessages;
@@ -4089,7 +4165,7 @@ struct mGetServerTimeZonesResponse {
 /**
  * Messages.xsd:2815
  */
-struct mGetServiceConfigurationRequest {
+struct GX_EXPORT mGetServiceConfigurationRequest {
 	explicit mGetServiceConfigurationRequest(const tinyxml2::XMLElement *);
 
 	std::optional<tEmailAddressType> ActingAs;
@@ -4100,7 +4176,8 @@ struct mGetServiceConfigurationRequest {
 /**
  * Messages.xsd:2831
  */
-struct mGetServiceConfigurationResponseMessageType : public mResponseMessageType {
+struct GX_EXPORT mGetServiceConfigurationResponseMessageType :
+    public mResponseMessageType {
 	static constexpr char NAME[] = "ServiceConfigurationResponseMessageType";
 
 	using mResponseMessageType::success;
@@ -4117,7 +4194,7 @@ struct mGetServiceConfigurationResponseMessageType : public mResponseMessageType
 /**
  * Messages.xsd:2831
  */
-struct mGetServiceConfigurationResponse : public mResponseMessageType {
+struct GX_EXPORT mGetServiceConfigurationResponse : public mResponseMessageType {
 	using mResponseMessageType::success;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4128,7 +4205,7 @@ struct mGetServiceConfigurationResponse : public mResponseMessageType {
 /**
  * Messages.xsd:2033
  */
-struct mGetStreamingEventsRequest {
+struct GX_EXPORT mGetStreamingEventsRequest {
 	explicit mGetStreamingEventsRequest(const tinyxml2::XMLElement *);
 
 	std::vector<tSubscriptionId> SubscriptionIds;
@@ -4138,7 +4215,7 @@ struct mGetStreamingEventsRequest {
 /**
  * Messages.xsd:2048
  */
-struct mGetStreamingEventsResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mGetStreamingEventsResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "GetStreamingEventsResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4153,7 +4230,7 @@ struct mGetStreamingEventsResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:2063
  */
-struct mGetStreamingEventsResponse {
+struct GX_EXPORT mGetStreamingEventsResponse {
 	std::vector<mGetStreamingEventsResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4162,7 +4239,8 @@ struct mGetStreamingEventsResponse {
 /**
  * Messages.xsd:2204
  */
-struct mGetUserAvailabilityRequest {
+struct GX_EXPORT mGetUserAvailabilityRequest {
+	mGetUserAvailabilityRequest() = default;
 	explicit mGetUserAvailabilityRequest(const tinyxml2::XMLElement *);
 
 	std::optional<tSerializableTimeZone> TimeZone;
@@ -4174,7 +4252,7 @@ struct mGetUserAvailabilityRequest {
 /**
  * Messages.xsd:2182
  */
-struct mFreeBusyResponse : public NS_EWS_Messages {
+struct GX_EXPORT mFreeBusyResponse : public NS_Messages {
 	static constexpr char NAME[] = "FreeBusyResponse";
 
 	mFreeBusyResponse() = default;
@@ -4189,7 +4267,7 @@ struct mFreeBusyResponse : public NS_EWS_Messages {
 /**
  * Messages.xsd:3486
  */
-struct mGetAppManifestsRequest {
+struct GX_EXPORT mGetAppManifestsRequest {
 	explicit inline mGetAppManifestsRequest(const tinyxml2::XMLElement *) {} // nothing to do here for now
 
 	//<xs:element name="ApiVersionSupported" type="xs:string" minOccurs="0" maxOccurs="1" />
@@ -4206,7 +4284,7 @@ struct mGetAppManifestsRequest {
 /**
  * Messages.xsd:3511
  */
-struct mGetAppManifestsResponse : public mResponseMessageType {
+struct GX_EXPORT mGetAppManifestsResponse : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4219,7 +4297,7 @@ struct mGetAppManifestsResponse : public mResponseMessageType {
 /**
  * Messages.xsd (GetAppMarketplaceUrlType)
  */
-struct mGetAppMarketplaceUrlRequest {
+struct GX_EXPORT mGetAppMarketplaceUrlRequest {
 	explicit inline mGetAppMarketplaceUrlRequest(const tinyxml2::XMLElement *) {} // nothing to do here for now
 
 	//<xs:element name="ApiVersionSupported" type="xs:string" minOccurs="0" maxOccurs="1"/>
@@ -4229,7 +4307,7 @@ struct mGetAppMarketplaceUrlRequest {
 /**
  * Messages.xsd (GetAppMarketplaceUrlResponseMessageType)
  */
-struct mGetAppMarketplaceUrlResponse : public mResponseMessageType {
+struct GX_EXPORT mGetAppMarketplaceUrlResponse : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4240,14 +4318,14 @@ struct mGetAppMarketplaceUrlResponse : public mResponseMessageType {
 /**
  * GetUnifiedGroupsSettingsType, not in the published Messages.xsd
  */
-struct mGetUnifiedGroupsSettingsRequest {
+struct GX_EXPORT mGetUnifiedGroupsSettingsRequest {
 	explicit inline mGetUnifiedGroupsSettingsRequest(const tinyxml2::XMLElement *) {}
 };
 
 /**
  * GetUnifiedGroupsSettingsResponseMessage, as Exchange SE sends it
  */
-struct mGetUnifiedGroupsSettingsResponse : public mResponseMessageType {
+struct GX_EXPORT mGetUnifiedGroupsSettingsResponse : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4282,7 +4360,7 @@ struct mGetUserRetentionPolicyTagsResponse : public mResponseMessageType {
 /**
  * Messages.xsd:2204
  */
-struct mGetUserAvailabilityResponse {
+struct GX_EXPORT mGetUserAvailabilityResponse {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::optional<std::vector<mFreeBusyResponse>> FreeBusyResponseArray;
@@ -4292,7 +4370,8 @@ struct mGetUserAvailabilityResponse {
 /**
  * Messages.xsd:4116
  */
-struct mGetUserPhotoRequest {
+struct GX_EXPORT mGetUserPhotoRequest {
+	mGetUserPhotoRequest() = default;
 	explicit mGetUserPhotoRequest(const tinyxml2::XMLElement *);
 
 	std::string Email;
@@ -4307,7 +4386,7 @@ struct mGetUserPhotoRequest {
  * Does not utilize ResponseMessages array indirection,
  * instead contains response data directly.
  */
-struct mGetUserPhotoResponse : public mResponseMessageType {
+struct GX_EXPORT mGetUserPhotoResponse : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	bool HasChanged = true; // There is currently no mechanism to determine this, so always return true.
@@ -4321,7 +4400,8 @@ struct mGetUserPhotoResponse : public mResponseMessageType {
  *
  * Messages.xsg:2215
  */
-struct mGetUserOofSettingsRequest {
+struct GX_EXPORT mGetUserOofSettingsRequest {
+	mGetUserOofSettingsRequest() = default;
 	explicit mGetUserOofSettingsRequest(const tinyxml2::XMLElement *);
 
 	tMailbox Mailbox;
@@ -4332,7 +4412,7 @@ struct mGetUserOofSettingsRequest {
  *
  * Messages.xsd:2228
  */
-struct mGetUserOofSettingsResponse {
+struct GX_EXPORT mGetUserOofSettingsResponse {
 	mResponseMessageType ResponseMessage;
 	std::optional<tUserOofSettings> OofSettings;
 
@@ -4345,7 +4425,7 @@ struct mGetUserOofSettingsResponse {
 /**
  * Types.xsd ReminderType
  */
-struct tReminder : public NS_EWS_Types {
+struct GX_EXPORT tReminder : public NS_Types {
 	static constexpr char NAME[] = "Reminder";
 
 	/* Columns a reminder is built from, resolved per store */
@@ -4459,7 +4539,7 @@ struct mMarkAllItemsAsReadResponse {
 /**
  * Messages.xsd:1968
  */
-struct mMarkAsJunkRequest {
+struct GX_EXPORT mMarkAsJunkRequest {
 	explicit mMarkAsJunkRequest(const tinyxml2::XMLElement *);
 
 	std::vector<sBaseItemId> ItemIds;
@@ -4470,7 +4550,7 @@ struct mMarkAsJunkRequest {
 /**
  * Messages.xsd:1980
  */
-struct mMarkAsJunkResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mMarkAsJunkResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "MarkAsJunkResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4483,7 +4563,7 @@ struct mMarkAsJunkResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:1975
  */
-struct mMarkAsJunkResponse {
+struct GX_EXPORT mMarkAsJunkResponse {
 	std::vector<mMarkAsJunkResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4492,14 +4572,15 @@ struct mMarkAsJunkResponse {
 /**
  * Messages.xsd:873
  */
-struct mMoveFolderRequest : public mBaseMoveCopyFolder {
+struct GX_EXPORT mMoveFolderRequest : public mBaseMoveCopyFolder {
+	mMoveFolderRequest() : mBaseMoveCopyFolder(false) {}
 	explicit mMoveFolderRequest(const tinyxml2::XMLElement *);
 };
 
 /**
  * Messages.xsd:579
  */
-struct mMoveFolderResponseMessage : public mFolderInfoResponseMessage {
+struct GX_EXPORT mMoveFolderResponseMessage : public mFolderInfoResponseMessage {
 	static constexpr char NAME[] = "MoveFolderResponseMessage";
 
 	using mFolderInfoResponseMessage::mFolderInfoResponseMessage;
@@ -4508,7 +4589,7 @@ struct mMoveFolderResponseMessage : public mFolderInfoResponseMessage {
 /**
  * Messages.xsd:914
  */
-struct mMoveFolderResponse {
+struct GX_EXPORT mMoveFolderResponse {
 	std::vector<mMoveFolderResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4517,14 +4598,15 @@ struct mMoveFolderResponse {
 /**
  * Messages.xsd:1093
  */
-struct mMoveItemRequest : public mBaseMoveCopyItem {
+struct GX_EXPORT mMoveItemRequest : public mBaseMoveCopyItem {
+	mMoveItemRequest() : mBaseMoveCopyItem(false) {}
 	explicit mMoveItemRequest(const tinyxml2::XMLElement *);
 };
 
 /**
  * Messages.xsd:597
  */
-struct mMoveItemResponseMessage : public mItemInfoResponseMessage {
+struct GX_EXPORT mMoveItemResponseMessage : public mItemInfoResponseMessage {
 	static constexpr char NAME[] = "MoveItemResponseMessage";
 
 	using mItemInfoResponseMessage::mItemInfoResponseMessage;
@@ -4533,7 +4615,7 @@ struct mMoveItemResponseMessage : public mItemInfoResponseMessage {
 /**
  * Messages.xsd:1524
  */
-struct mMoveItemResponse {
+struct GX_EXPORT mMoveItemResponse {
 	std::vector<mMoveItemResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4544,7 +4626,8 @@ struct mMoveItemResponse {
  *
  * Messages.xsd:2239
  */
-struct mSetUserOofSettingsRequest {
+struct GX_EXPORT mSetUserOofSettingsRequest {
+	mSetUserOofSettingsRequest() = default;
 	explicit mSetUserOofSettingsRequest(const tinyxml2::XMLElement *);
 
 	tMailbox Mailbox;
@@ -4556,7 +4639,7 @@ struct mSetUserOofSettingsRequest {
  *
  * Messages.xsd:2254
  */
-struct mSetUserOofSettingsResponse {
+struct GX_EXPORT mSetUserOofSettingsResponse {
 	mResponseMessageType ResponseMessage;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4565,7 +4648,7 @@ struct mSetUserOofSettingsResponse {
 /**
  * Messages.xsd:2098
  */
-struct mSyncFolderHierarchyRequest {
+struct GX_EXPORT mSyncFolderHierarchyRequest {
 	explicit mSyncFolderHierarchyRequest(const tinyxml2::XMLElement *);
 
 	tFolderResponseShape FolderShape;
@@ -4576,7 +4659,7 @@ struct mSyncFolderHierarchyRequest {
 /**
  * Messages.xsd:2111
  */
-struct mSyncFolderHierarchyResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mSyncFolderHierarchyResponseMessage : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	static constexpr char NAME[] = "SyncFolderHierarchyResponseMessage";
@@ -4591,7 +4674,7 @@ struct mSyncFolderHierarchyResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:2122
  */
-struct mSyncFolderHierarchyResponse {
+struct GX_EXPORT mSyncFolderHierarchyResponse {
 	std::vector<mSyncFolderHierarchyResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4600,7 +4683,7 @@ struct mSyncFolderHierarchyResponse {
 /**
  * Messages.xsd:2129
  */
-struct mSyncFolderItemsRequest {
+struct GX_EXPORT mSyncFolderItemsRequest {
 	explicit mSyncFolderItemsRequest(const tinyxml2::XMLElement *);
 
 	tItemResponseShape ItemShape;
@@ -4612,7 +4695,7 @@ struct mSyncFolderItemsRequest {
 	//<xs:element name="Ignore" type="t:ArrayOfBaseItemIdsType" minOccurs="0"/>
 };
 
-struct mSyncFolderItemsResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mSyncFolderItemsResponseMessage : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	static constexpr char NAME[] = "SyncFolderItemsResponseMessage";
@@ -4627,7 +4710,7 @@ struct mSyncFolderItemsResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:2156
  */
-struct mSyncFolderItemsResponse {
+struct GX_EXPORT mSyncFolderItemsResponse {
 	std::vector<mSyncFolderItemsResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4636,14 +4719,15 @@ struct mSyncFolderItemsResponse {
 /**
  * Messages.xsd:946
  */
-struct mGetItemRequest {
+struct GX_EXPORT mGetItemRequest {
+	mGetItemRequest() = default;
 	explicit mGetItemRequest(const tinyxml2::XMLElement *);
 
 	tItemResponseShape ItemShape;
 	std::vector<sBaseItemId> ItemIds;
 };
 
-struct mGetItemResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mGetItemResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "GetItemResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4656,7 +4740,7 @@ struct mGetItemResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:1519
  */
-struct mGetItemResponse {
+struct GX_EXPORT mGetItemResponse {
 	std::vector<mGetItemResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4665,7 +4749,8 @@ struct mGetItemResponse {
 /**
  * Messages.xsd:2781 (simplified)
  */
-struct mFindPeopleRequest {
+struct GX_EXPORT mFindPeopleRequest {
+	mFindPeopleRequest() = default;
 	explicit mFindPeopleRequest(const tinyxml2::XMLElement *);
 
 	std::string QueryString;
@@ -4683,7 +4768,7 @@ struct mFindPeopleRequest {
  * Mac silently discarded every prior (structurally over-nested) response
  * regardless of content correctness because of this.
  */
-struct mFindPeopleResponse : public mResponseMessageType {
+struct GX_EXPORT mFindPeopleResponse : public mResponseMessageType {
 	using mResponseMessageType::mResponseMessageType;
 
 	std::optional<std::vector<tPersona>> People;
@@ -4696,7 +4781,7 @@ struct mFindPeopleResponse : public mResponseMessageType {
 /**
  * Messages.xsd (AddEntityFeedbackType)
  */
-struct mAddEntityFeedbackRequest {
+struct GX_EXPORT mAddEntityFeedbackRequest {
 	explicit mAddEntityFeedbackRequest(const tinyxml2::XMLElement *);
 
 	size_t entries = 0;
@@ -4705,7 +4790,7 @@ struct mAddEntityFeedbackRequest {
 /**
  * Messages.xsd (AddEntityFeedbackResponseType)
  */
-struct mAddEntityFeedbackResponse : public mResponseMessageType {
+struct GX_EXPORT mAddEntityFeedbackResponse : public mResponseMessageType {
 	using mResponseMessageType::success;
 
 	int32_t ErrorCount = 0;
@@ -4715,9 +4800,155 @@ struct mAddEntityFeedbackResponse : public mResponseMessageType {
 };
 
 /**
+ * Types.xsd:9062
+ *
+ * Only scopes within the primary mailbox are evaluated.
+ */
+struct GX_EXPORT sSearchScope {
+	sSearchScope() = default;
+	explicit sSearchScope(const tinyxml2::XMLElement *);
+
+	struct Primary {
+		/* Types.xsd:9008. Neither set means the whole mailbox. */
+		std::optional<tDistinguishedFolderId> WellKnownFolder;
+		std::optional<std::string> FolderId; ///< Depends on IdFormat
+	};
+
+	bool any = false; ///< At least one scope is named
+	std::vector<Primary> PrimaryMailboxSearchScope;
+};
+
+/**
+ * Messages.xsd:4311
+ */
+struct GX_EXPORT mStartSearchSessionRequest {
+	explicit mStartSearchSessionRequest(const tinyxml2::XMLElement *);
+
+	std::optional<std::string> SearchSessionId;
+	std::optional<std::string> WarmupOptions;
+	//<xs:element name="SuggestionTypes" type="t:SuggestionKindType" minOccurs="1" maxOccurs="1" />
+	sSearchScope SearchScope;
+	std::optional<Enum::IdFormatType> IdFormat;
+	//<xs:element name="ApplicationId" type="xs:string" minOccurs="0" maxOccurs="1" />
+	//<xs:element name="Scenario" type="xs:string" minOccurs="0" maxOccurs="1" />
+};
+
+/**
+ * Messages.xsd:4337
+ */
+struct GX_EXPORT mGetSearchSuggestionsRequest {
+	explicit mGetSearchSuggestionsRequest(const tinyxml2::XMLElement *);
+
+	std::optional<std::string> SearchSessionId;
+	//<xs:element name="Query" type="xs:string" minOccurs="0" maxOccurs="1" />
+	std::optional<std::string> SuggestionTypes;
+	//<xs:element name="SuggestionsPrimer" type="xs:boolean" minOccurs="0" maxOccurs="1" />
+	std::optional<int64_t> MaxSuggestionsCountPerSuggestionType;
+	//<xs:element name="SearchScope" type="t:ArrayOfSearchScopeType" minOccurs="0" maxOccurs="1" />
+	//<xs:element name="Scenario" type="xs:string" minOccurs="0" maxOccurs="1"/>
+};
+
+/**
+ * Types.xsd:9136
+ */
+struct GX_EXPORT tSearchSuggestions {
+	int64_t TDSuggestionsBatchId = 0;
+	std::string TDSuggestionsInstanceId;
+	//<xs:element name="Suggestion" type="t:SuggestionType" minOccurs="0" maxOccurs="unbounded"/>
+	//<xs:element name="DiagnosticsData" type="t:SearchDiagnosticsType" minOccurs="0" maxOccurs="1" />
+
+	void serialize(tinyxml2::XMLElement *) const;
+};
+
+/**
+ * Messages.xsd:4354
+ */
+struct GX_EXPORT mGetSearchSuggestionsResponse : public mResponseMessageType {
+	using mResponseMessageType::success;
+
+	std::optional<tSearchSuggestions> SearchSuggestions;
+
+	void serialize(tinyxml2::XMLElement *) const;
+};
+
+/**
+ * Messages.xsd:4393
+ */
+struct GX_EXPORT mExecuteSearchRequest {
+	explicit mExecuteSearchRequest(const tinyxml2::XMLElement *);
+
+	//<xs:element name="ApplicationId" type="t:SearchApplicationIdType" minOccurs="1" maxOccurs="1"/>
+	//<xs:element name="Scenario" type="xs:string" minOccurs="1" maxOccurs="1"/>
+	std::optional<std::string> SearchSessionId;
+	sSearchScope SearchScope;
+	std::optional<std::string> Query;
+	//<xs:element name="AnalyzedQuery" type="t:AnalyzedQuery" minOccurs="0" maxOccurs="1" />
+	std::optional<int64_t> ResultRowCount;
+	std::optional<int64_t> ResultRowOffset;
+	//<xs:element name="MaxResultsCountHint" type="xs:long" minOccurs="0" maxOccurs="1" />
+	std::optional<int64_t> MaxPreviewLength;
+	//<xs:element name="SearchRefiners" minOccurs="0" maxOccurs="1">
+	//<xs:element name="ExtendedKeywords" minOccurs="0" maxOccurs="1">
+	//<xs:element name="RetrieveRefiners" type="xs:boolean" minOccurs="0" maxOccurs="1" />
+	//<xs:element name="MaxRefinersCountPerRefinerType" type="xs:long" minOccurs="0" maxOccurs="1" />
+	std::optional<Enum::IdFormatType> IdFormat;
+	std::optional<std::string> ItemTypes;
+	//<xs:element name="PropertySetName" type="t:SearchResultsPropertySetNameType" minOccurs="0" maxOccurs="1" />
+	std::optional<tRestriction> SearchRestrictions;
+	std::optional<bool> IncludeDeleted;
+	std::optional<std::string> SortOrder;
+	//<xs:element name="KeywordMatchOption" type="t:MatchOptionsType" default="Prefix" minOccurs="0" maxOccurs="1"/>
+	std::optional<bool> ReturnAdditionalIds;
+};
+
+/**
+ * Types.xsd:9255
+ * @hexIds: IdFormat of the request is HexEntryId
+ * @additionalIds: ReturnAdditionalIds of the request
+ */
+struct GX_EXPORT tSearchResults {
+	std::vector<sItem> Items;
+	//<xs:element name="Conversations" minOccurs="0" maxOccurs="1">
+	//<xs:element name="People" minOccurs="0" maxOccurs="1">
+	bool MoreResultsAvailable = false;
+	int32_t RefinerTelemetryBatchId = 0;
+	//<xs:element name="SearchRefiners" minOccurs="0" maxOccurs="1">
+	//<xs:element name="DiagnosticsData" type="t:SearchDiagnosticsType" minOccurs="0" maxOccurs="1" />
+	int32_t SearchResultsCount = 0;
+	int32_t TotalResultsCount = 0;
+	std::vector<std::string> SearchTerms;
+	std::string QueryId;
+	//<xs:element name="MailboxesInformation" minOccurs="0" maxOccurs="1">
+
+	bool hexIds = false, additionalIds = false;
+
+	void serialize(tinyxml2::XMLElement *) const;
+};
+
+/**
+ * Messages.xsd:4437
+ */
+struct GX_EXPORT mExecuteSearchResponse : public mResponseMessageType {
+	using mResponseMessageType::success;
+
+	std::optional<tSearchResults> SearchResults;
+
+	void serialize(tinyxml2::XMLElement *) const;
+};
+
+/**
+ * Messages.xsd:4449
+ */
+struct GX_EXPORT mEndSearchSessionRequest {
+	explicit mEndSearchSessionRequest(const tinyxml2::XMLElement *);
+
+	std::optional<std::string> SearchSessionId;
+};
+
+/**
  * Messages.xsd (simplified)
  */
-struct mGetPersonaRequest {
+struct GX_EXPORT mGetPersonaRequest {
 	explicit mGetPersonaRequest(const tinyxml2::XMLElement *);
 
 	std::optional<tEmailAddressType> EmailAddress;
@@ -4726,7 +4957,7 @@ struct mGetPersonaRequest {
 /**
  * Messages.xsd (simplified)
  */
-struct mGetPersonaResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mGetPersonaResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "GetPersonaResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4739,7 +4970,7 @@ struct mGetPersonaResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:1676
  */
-struct mResolveNamesRequest {
+struct GX_EXPORT mResolveNamesRequest {
 	explicit mResolveNamesRequest(const tinyxml2::XMLElement *);
 
 	std::optional<std::vector<sFolderId>> ParentFolderIds;
@@ -4753,7 +4984,7 @@ struct mResolveNamesRequest {
 /**
  * Messages.xsd:1706
  */
-struct mResolveNamesResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mResolveNamesResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "ResolveNamesResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4766,7 +4997,7 @@ struct mResolveNamesResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:1694
  */
-struct mResolveNamesResponse {
+struct GX_EXPORT mResolveNamesResponse {
 	std::vector<mResolveNamesResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4775,7 +5006,7 @@ struct mResolveNamesResponse {
 /**
  * MS-OXWSDLIST / Messages.xsd
  */
-struct mExpandDLRequest {
+struct GX_EXPORT mExpandDLRequest {
 	explicit mExpandDLRequest(const tinyxml2::XMLElement *);
 
 	tEmailAddressType Mailbox;
@@ -4784,7 +5015,7 @@ struct mExpandDLRequest {
 /**
  * MS-OXWSDLIST / Types.xsd
  */
-struct tDLExpansion : public tFindResponsePagingAttributes {
+struct GX_EXPORT tDLExpansion : public tFindResponsePagingAttributes {
 	std::vector<tEmailAddressType> Mailbox;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4793,7 +5024,7 @@ struct tDLExpansion : public tFindResponsePagingAttributes {
 /**
  * MS-OXWSDLIST / Messages.xsd
  */
-struct mExpandDLResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mExpandDLResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "ExpandDLResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4806,7 +5037,7 @@ struct mExpandDLResponseMessage : public mResponseMessageType {
 /**
  * MS-OXWSDLIST / Messages.xsd
  */
-struct mExpandDLResponse {
+struct GX_EXPORT mExpandDLResponse {
 	std::vector<mExpandDLResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4815,10 +5046,11 @@ struct mExpandDLResponse {
 /**
  * Messages.xsd:1121
  */
-struct mSendItemRequest {
+struct GX_EXPORT mSendItemRequest {
+	mSendItemRequest() = default;
 	explicit mSendItemRequest(const tinyxml2::XMLElement *);
 
-	bool SaveItemToFolder;  // Attribute
+	bool SaveItemToFolder = false;  // Attribute
 
 	std::vector<sBaseItemId> ItemIds;
 	std::optional<tTargetFolderIdType> SavedItemFolderId;
@@ -4827,7 +5059,7 @@ struct mSendItemRequest {
 /**
  * Messages.xsd:572
  */
-struct mSendItemResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mSendItemResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "SendItemResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4836,7 +5068,7 @@ struct mSendItemResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:1136
  */
-struct mSendItemResponse {
+struct GX_EXPORT mSendItemResponse {
 	std::vector<mSendItemResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4845,7 +5077,7 @@ struct mSendItemResponse {
 /**
  * Messages.xsd:1951
  */
-struct mSubscribeRequest {
+struct GX_EXPORT mSubscribeRequest {
 	static constexpr char NAME[] = "Subscribe";
 
 	explicit mSubscribeRequest(const tinyxml2::XMLElement *);
@@ -4856,7 +5088,7 @@ struct mSubscribeRequest {
 /**
  * Messages.xsd:1965
  */
-struct mSubscribeResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mSubscribeResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "SubscribeResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4870,7 +5102,8 @@ struct mSubscribeResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:886
  */
-struct mUpdateFolderRequest {
+struct GX_EXPORT mUpdateFolderRequest {
+	mUpdateFolderRequest() = default;
 	explicit mUpdateFolderRequest(const tinyxml2::XMLElement *);
 
 	std::vector<tFolderChange> FolderChanges;
@@ -4879,7 +5112,7 @@ struct mUpdateFolderRequest {
 /**
  * Messages.xsd:578
  */
-struct mUpdateFolderResponseMessage : public mFolderInfoResponseMessage {
+struct GX_EXPORT mUpdateFolderResponseMessage : public mFolderInfoResponseMessage {
 	static constexpr char NAME[] = "UpdateFolderResponseMessage";
 
 	using mFolderInfoResponseMessage::mFolderInfoResponseMessage;
@@ -4888,7 +5121,7 @@ struct mUpdateFolderResponseMessage : public mFolderInfoResponseMessage {
 /**
  * Messages.xsd:908
  */
-struct mUpdateFolderResponse {
+struct GX_EXPORT mUpdateFolderResponse {
 	std::vector<mUpdateFolderResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4897,7 +5130,7 @@ struct mUpdateFolderResponse {
 /**
  * Messages.xsd:1975
  */
-struct mSubscribeResponse {
+struct GX_EXPORT mSubscribeResponse {
 	std::vector<mSubscribeResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4906,7 +5139,7 @@ struct mSubscribeResponse {
 /**
  * Messages.xsd:1982
  */
-struct mUnsubscribeRequest {
+struct GX_EXPORT mUnsubscribeRequest {
 	mUnsubscribeRequest(const tinyxml2::XMLElement *);
 
 	tSubscriptionId SubscriptionId;
@@ -4915,7 +5148,7 @@ struct mUnsubscribeRequest {
 /**
  * Implicitly declared at Messages.xsd:1994
  */
-struct mUnsubscribeResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mUnsubscribeResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "UnsubscribeResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -4924,7 +5157,7 @@ struct mUnsubscribeResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsd:1994
  */
-struct mUnsubscribeResponse {
+struct GX_EXPORT mUnsubscribeResponse {
 	std::vector<mUnsubscribeResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4933,7 +5166,7 @@ struct mUnsubscribeResponse {
 /**
  * Messages.xsd:973
  */
-struct mUpdateItemRequest {
+struct GX_EXPORT mUpdateItemRequest {
 	explicit mUpdateItemRequest(const tinyxml2::XMLElement *);
 
 	//<xs:element name="SavedItemFolderId" type="t:TargetFolderIdType" minOccurs="0"/>
@@ -4947,7 +5180,7 @@ struct mUpdateItemRequest {
 /**
  * Messages.xsd:1000
  */
-struct mUpdateItemResponseMessage : public mItemInfoResponseMessage {
+struct GX_EXPORT mUpdateItemResponseMessage : public mItemInfoResponseMessage {
 	static constexpr char NAME[] = "UpdateItemResponseMessage";
 
 	using mItemInfoResponseMessage::mItemInfoResponseMessage;
@@ -4957,7 +5190,7 @@ struct mUpdateItemResponseMessage : public mItemInfoResponseMessage {
 	void serialize(tinyxml2::XMLElement *) const;
 };
 
-struct mUpdateItemResponse {
+struct GX_EXPORT mUpdateItemResponse {
 	std::vector<mUpdateItemResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -4966,7 +5199,7 @@ struct mUpdateItemResponse {
 /*
  * Types.xsd:7203
  */
-struct tUserConfigurationName : public tTargetFolderIdType {
+struct GX_EXPORT tUserConfigurationName : public tTargetFolderIdType {
 	explicit tUserConfigurationName(const tinyxml2::XMLElement *);
 
 	std::string Name; //Attribute
@@ -4977,7 +5210,7 @@ struct tUserConfigurationName : public tTargetFolderIdType {
 /**
  * Types.xsd:7227
  */
-struct tUserConfigurationDictionaryObject {
+struct GX_EXPORT tUserConfigurationDictionaryObject {
 	Enum::UserConfigurationDictionaryObjectTypesType Type;
 	std::vector<std::string> Value;
 
@@ -4987,7 +5220,7 @@ struct tUserConfigurationDictionaryObject {
 /**
  * Types.xsd:7234
  */
-struct tUserConfigurationDictionaryEntry {
+struct GX_EXPORT tUserConfigurationDictionaryEntry {
 	tUserConfigurationDictionaryObject DictionaryKey;
 	std::optional<tUserConfigurationDictionaryObject> DictionaryValue;
 
@@ -4997,7 +5230,7 @@ struct tUserConfigurationDictionaryEntry {
 /**
  * Types.xsd:7241
  */
-struct tUserConfigurationDictionary {
+struct GX_EXPORT tUserConfigurationDictionary {
 	std::vector<tUserConfigurationDictionaryEntry> DictionaryEntry;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -5006,7 +5239,7 @@ struct tUserConfigurationDictionary {
 /*
  * Types.xsd:7247
  */
-struct tUserConfiguration {
+struct GX_EXPORT tUserConfiguration {
 	explicit inline tUserConfiguration(const tUserConfigurationName& ucn) : UserConfigurationName(ucn) {}
 	explicit tUserConfiguration(const tinyxml2::XMLElement *);
 
@@ -5022,19 +5255,19 @@ struct tUserConfiguration {
 /**
  * Messages.xsd:2544
  */
-struct mCreateUserConfigurationRequest {
+struct GX_EXPORT mCreateUserConfigurationRequest {
 	explicit mCreateUserConfigurationRequest(const tinyxml2::XMLElement *);
 
 	tUserConfiguration UserConfiguration;
 };
 
-struct mCreateUserConfigurationResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mCreateUserConfigurationResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "CreateUserConfigurationResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
 };
 
-struct mCreateUserConfigurationResponse {
+struct GX_EXPORT mCreateUserConfigurationResponse {
 	std::vector<mCreateUserConfigurationResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -5043,7 +5276,7 @@ struct mCreateUserConfigurationResponse {
 /**
  * Messages.xsg:2557
  */
-struct mGetUserConfigurationRequest {
+struct GX_EXPORT mGetUserConfigurationRequest {
 	explicit mGetUserConfigurationRequest(const tinyxml2::XMLElement *);
 
 	tUserConfigurationName UserConfigurationName;
@@ -5053,7 +5286,7 @@ struct mGetUserConfigurationRequest {
 /**
  * Messages.xsg:2571
  */
-struct mGetUserConfigurationResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mGetUserConfigurationResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "GetUserConfigurationResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
@@ -5066,7 +5299,7 @@ struct mGetUserConfigurationResponseMessage : public mResponseMessageType {
 /**
  * Messages.xsg:2581
  */
-struct mGetUserConfigurationResponse {
+struct GX_EXPORT mGetUserConfigurationResponse {
 	std::vector<mGetUserConfigurationResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -5075,19 +5308,19 @@ struct mGetUserConfigurationResponse {
 /**
  * Messages.xsd:2590
  */
-struct mUpdateUserConfigurationRequest {
+struct GX_EXPORT mUpdateUserConfigurationRequest {
 	explicit mUpdateUserConfigurationRequest(const tinyxml2::XMLElement *);
 
 	tUserConfiguration UserConfiguration;
 };
 
-struct mUpdateUserConfigurationResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mUpdateUserConfigurationResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "UpdateUserConfigurationResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
 };
 
-struct mUpdateUserConfigurationResponse {
+struct GX_EXPORT mUpdateUserConfigurationResponse {
 	std::vector<mUpdateUserConfigurationResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -5096,19 +5329,19 @@ struct mUpdateUserConfigurationResponse {
 /**
  * Messages.xsd:2605
  */
-struct mDeleteUserConfigurationRequest {
+struct GX_EXPORT mDeleteUserConfigurationRequest {
 	explicit mDeleteUserConfigurationRequest(const tinyxml2::XMLElement *);
 
 	tUserConfigurationName UserConfigurationName;
 };
 
-struct mDeleteUserConfigurationResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mDeleteUserConfigurationResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "DeleteUserConfigurationResponseMessage";
 
 	using mResponseMessageType::mResponseMessageType;
 };
 
-struct mDeleteUserConfigurationResponse {
+struct GX_EXPORT mDeleteUserConfigurationResponse {
 	std::vector<mDeleteUserConfigurationResponseMessage> ResponseMessages;
 
 	void serialize(tinyxml2::XMLElement *) const;
@@ -5117,7 +5350,7 @@ struct mDeleteUserConfigurationResponse {
 /**
  * Messages.xsd:2321
  */
-struct mGetDelegateRequest {
+struct GX_EXPORT mGetDelegateRequest {
 	explicit mGetDelegateRequest(const tinyxml2::XMLElement *);
 
 	tEmailAddressType Mailbox;
@@ -5125,7 +5358,7 @@ struct mGetDelegateRequest {
 	std::optional<bool> IncludePermissions;
 };
 
-struct mDelegateUserResponseMessage : public mResponseMessageType {
+struct GX_EXPORT mDelegateUserResponseMessage : public mResponseMessageType {
 	static constexpr char NAME[] = "DelegateUserResponseMessageType";
 
 	tDelegateUser DelegateUser;
@@ -5133,7 +5366,7 @@ struct mDelegateUserResponseMessage : public mResponseMessageType {
 	void serialize(tinyxml2::XMLElement *) const;
 };
 
-struct mGetDelegateResponse : public mResponseMessageType {
+struct GX_EXPORT mGetDelegateResponse : public mResponseMessageType {
 	using mResponseMessageType::success;
 
 	std::vector<mDelegateUserResponseMessage> ResponseMessages;
@@ -5144,7 +5377,7 @@ struct mGetDelegateResponse : public mResponseMessageType {
 /**
  * Messages.xsd:2274
  */
-struct mAddDelegateRequest {
+struct GX_EXPORT mAddDelegateRequest {
 	explicit mAddDelegateRequest(const tinyxml2::XMLElement *);
 
 	tEmailAddressType Mailbox;
@@ -5154,7 +5387,7 @@ struct mAddDelegateRequest {
 /**
  * Messages.xsd:2295
  */
-struct mRemoveDelegateRequest {
+struct GX_EXPORT mRemoveDelegateRequest {
 	explicit mRemoveDelegateRequest(const tinyxml2::XMLElement *);
 
 	tEmailAddressType Mailbox;
@@ -5164,7 +5397,7 @@ struct mRemoveDelegateRequest {
 /**
  * Messages.xsd:2305
  */
-struct mUpdateDelegateRequest {
+struct GX_EXPORT mUpdateDelegateRequest {
 	explicit mUpdateDelegateRequest(const tinyxml2::XMLElement *);
 
 	tEmailAddressType Mailbox;
@@ -5176,7 +5409,8 @@ struct mUpdateDelegateRequest {
  *
  * Messages.xsg:2935
  */
-struct mGetInboxRulesRequest {
+struct GX_EXPORT mGetInboxRulesRequest {
+	mGetInboxRulesRequest() = default;
 	explicit mGetInboxRulesRequest(const tinyxml2::XMLElement *);
 
 	std::optional<std::string> MailboxSmtpAddress;
@@ -5187,7 +5421,7 @@ struct mGetInboxRulesRequest {
  *
  * Messages.xsg:2959
  */
-struct mGetInboxRulesResponse : public mResponseMessageType {
+struct GX_EXPORT mGetInboxRulesResponse : public mResponseMessageType {
 	static constexpr char NAME[] = "GetInboxRulesResponse";
 
 	using mResponseMessageType::success;
@@ -5203,7 +5437,8 @@ struct mGetInboxRulesResponse : public mResponseMessageType {
  *
  * MS-OXWSRULES v9.0 §3.1.4.2.3.1
  */
-struct mUpdateInboxRulesRequest {
+struct GX_EXPORT mUpdateInboxRulesRequest {
+	mUpdateInboxRulesRequest() = default;
 	explicit mUpdateInboxRulesRequest(const tinyxml2::XMLElement *);
 
 	std::optional<std::string> MailboxSmtpAddress;
@@ -5216,7 +5451,7 @@ struct mUpdateInboxRulesRequest {
  *
  * MS-OXWSRULES v9.0 §3.1.4.2.3.2
  */
-struct mUpdateInboxRulesResponse : public mResponseMessageType {
+struct GX_EXPORT mUpdateInboxRulesResponse : public mResponseMessageType {
 	static constexpr char NAME[] = "UpdateInboxRulesResponse";
 
 	using mResponseMessageType::success;
@@ -5227,5 +5462,12 @@ struct mUpdateInboxRulesResponse : public mResponseMessageType {
 };
 
 #undef ALIAS
+
+extern GX_EXPORT void putBody(const Enum::BodyTypeType &, const char *text, sShape &, bool text_form = true);
+extern GX_EXPORT void putBodyText(std::string_view html, sShape &);
+extern GX_EXPORT void putSensitivity(uint32_t idx, sShape &);
+extern GX_EXPORT void putDate(proptag_t, time_point, bool local, sShape &);
+extern GX_EXPORT void putPercentComplete(double pc, sShape &);
+extern GX_EXPORT void putStrArray(proptag_t, const std::vector<std::string> &, sShape &);
 
 }

@@ -231,7 +231,7 @@ BOOL exmdb_server::get_content_sync(const char *dir,
 	uint64_t rcv_cutoff = 0;
 	std::unordered_set<uint64_t> rcv_scope;
 	bool b_rcv_fast = false;
-	if (eas_time_search(prestriction) && timeindex_present(pdb->psqlite)) try {
+	if (eas_time_search(prestriction) && pdb->timeindex_present()) try {
 		rcv_cutoff = *static_cast<const int64_t *>(prestriction->prop->propval.pvalue);
 		snprintf(sql_string, std::size(sql_string), "SELECT message_id "
 		         "FROM msgtime_index WHERE folder_id=%llu AND rcvtime>=%lld",
@@ -688,6 +688,9 @@ BOOL exmdb_server::get_hierarchy_sync(const char *dir,
 	                      "SELECT folder_id FROM changes ORDER BY idx ASC");
 	if (stm_select_chg == nullptr)
 		return FALSE;
+	if (!pdb->begin_optim())
+		return FALSE;
+	auto cl_1 = HX::make_scope_exit([&]() { pdb->end_optim(); });
 	for (size_t i = 0; i < pfldchgs->count; ++i) {
 		if (stm_select_chg.step() != SQLITE_ROW)
 			return FALSE;

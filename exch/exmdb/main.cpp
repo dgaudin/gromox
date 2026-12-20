@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2021–2026 grommunio GmbH
 // This file is part of Gromox.
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,7 @@
 #include <gromox/textmaps.hpp>
 #include <gromox/util.hpp>
 #include "db_engine.hpp"
+#include "fts.hpp"
 #include "parser.hpp"
 
 using namespace std::string_literals;
@@ -69,6 +71,11 @@ static constexpr cfg_directive exmdb_cfg_defaults[] = {
 	{"exmdb_body_autosynthesis", "1", CFG_BOOL},
 	{"exmdb_eph_prefix", ""},
 	{"exmdb_file_compression", "zstd-6"},
+	{"exmdb_fts_batch", "100", CFG_SIZE, "1", "10000"},
+	{"exmdb_fts_index", "1", CFG_BOOL},
+	{"exmdb_fts_interval", "30s", CFG_TIME, "1s"},
+	{"exmdb_fts_max_text", "1M", CFG_SIZE, "4K"},
+	{"exmdb_fts_threads", "1", CFG_SIZE, "1", "64"},
 	{"exmdb_hosts_allow", ""}, /* ::1 default set later during startup */
 	{"exmdb_max_sqlite_spares", "3", CFG_SIZE},
 	{"exmdb_pf_read_per_user", "1"},
@@ -76,9 +83,6 @@ static constexpr cfg_directive exmdb_cfg_defaults[] = {
 	{"exmdb_private_folder_softdelete", "1", CFG_BOOL},
 	{"exmdb_schema_upgrades", "auto"},
 	{"exmdb_search_nice", "0"},
-	{"exmdb_search_pacing", "250", CFG_SIZE},
-	{"exmdb_search_pacing_time", "0.5s", CFG_TIME_NS},
-	{"exmdb_search_yield", "0", CFG_BOOL},
 	{"exrpc_debug", "0"},
 	{"listen_port", "exmdb_listen_port", CFG_ALIAS},
 	{"max_ext_rule_number", "20", CFG_SIZE},
@@ -124,13 +128,11 @@ static bool exmdb_provider_reload(std::shared_ptr<config_file> gxcfg = nullptr,
 	exmdb_pf_read_per_user = pconfig->get_ll("exmdb_pf_read_per_user");
 	exmdb_pf_read_states = pconfig->get_ll("exmdb_pf_read_states");
 	g_exmdb_pvt_folder_softdel = pconfig->get_ll("exmdb_private_folder_softdelete");
-	g_exmdb_search_pacing = pconfig->get_ll("exmdb_search_pacing");
-	g_exmdb_search_yield = pconfig->get_ll("exmdb_search_yield");
 	g_exmdb_search_nice = pconfig->get_ll("exmdb_search_nice");
-	g_exmdb_search_pacing_time = pconfig->get_ll("exmdb_search_pacing_time");
 	g_exmdb_max_sqlite_spares = pconfig->get_ll("exmdb_max_sqlite_spares");
 	g_sqlite_busy_timeout_ns = pconfig->get_ll("sqlite_busy_timeout");
 	exmdb_eph_prefix = pconfig->get_value("exmdb_eph_prefix");
+	fts_reload(*pconfig);
 	gx_sql_deep_backtrace = gxcfg->get_ll("exmdb_deep_backtrace");
 	gx_force_write_txn = gxcfg->get_ll("exmdb_force_write_txn");
 	auto s = gxcfg->get_value("exmdb_ics_log_file");
@@ -269,6 +271,11 @@ bool SVC_exmdb_provider(enum plugin_op reason, const struct dlfuncs &ppdata)
 		if (0 != db_engine_run()) {
 			mlog(LV_ERR, "exmdb_provider: failed to start db engine");
 			db_engine_stop();
+			return false;
+		}
+		if (run_parser && fts_run() != 0) {
+			mlog(LV_ERR, "exmdb_provider: failed to start fts indexer");
+			db_engine_stop();
 			return FALSE;
 		}
 		g_host_id = znul(get_host_ID());
@@ -282,6 +289,7 @@ bool SVC_exmdb_provider(enum plugin_op reason, const struct dlfuncs &ppdata)
 			mlog(LV_ERR, "exmdb_provider: failed to start exmdb listener");
 			exmdb_listener_stop();
 			exmdb_parser_stop();
+			fts_stop();
 			db_engine_stop();
 			return FALSE;
 		}
@@ -289,6 +297,7 @@ bool SVC_exmdb_provider(enum plugin_op reason, const struct dlfuncs &ppdata)
 			mlog(LV_ERR, "exmdb_provider: failed to start exmdb client");
 			exmdb_listener_stop();
 			exmdb_parser_stop();
+			fts_stop();
 			db_engine_stop();
 			return FALSE;
 		}
@@ -301,6 +310,7 @@ bool SVC_exmdb_provider(enum plugin_op reason, const struct dlfuncs &ppdata)
 #undef EXMIDU
 #undef IDLOUT
 		register_service("exmdb_client_register_proc", exmdb_server::register_proc);
+		register_service("exmdb_client_register_rearm", exmdb_server::register_rearm);
 		register_service("pass_service", common_util_pass_service);
 		register_service("exmdb_pickup_run", exmdb_pickup_run);
 		register_service("exmdb_pickup_running", exmdb_pickup_running);
@@ -328,6 +338,7 @@ bool SVC_exmdb_provider(enum plugin_op reason, const struct dlfuncs &ppdata)
 		exmdb_listener_stop();
 		exmdb_client.reset();
 		exmdb_parser_stop();
+		fts_stop();
 		db_engine_stop();
 		return TRUE;
 	default:
@@ -353,8 +364,10 @@ static thread_local std::optional<std::string> g_public_username_key;
 namespace exmdb_server {
 
 using evproc_t = void (*)(const char *, BOOL, uint32_t, const DB_NOTIFY *);
+using rearm_t = void (*)(const char *);
 static thread_local std::unique_ptr<env_context> g_env_key;
 static std::vector<evproc_t> event_proc_handlers;
+static std::vector<rearm_t> rearm_handlers;
 
 void build_env(unsigned int flags, const char *dir) try
 {
@@ -466,6 +479,40 @@ void event_proc(const char *dir, BOOL is_table,
 {
 	for (auto f : event_proc_handlers)
 		f(dir, is_table, notify_id, datagram);
+}
+
+/**
+ * Plugins that keep notification subscriptions register here to be told
+ * when the notify channel for a store was re-established (e.g. after a
+ * restart of a standalone istore), so they can renew their subscriptions.
+ * The handlers run in the listener thread and must not issue EXRPCs.
+ */
+void register_rearm(void *f)
+{
+	/* Startup only, like register_proc, so rearm_proc can run lock-free. */
+	rearm_handlers.emplace_back(reinterpret_cast<rearm_t>(f));
+	/*
+	 * Only hook up once someone listens, so that a process without any
+	 * rearm-capable plugin still logs that its subscriptions went stale.
+	 */
+	if (exmdb_client.has_value())
+		exmdb_client->set_async_rearm(rearm_proc);
+}
+
+void rearm_proc(const char *dir)
+{
+	for (auto f : rearm_handlers)
+		f(dir);
+	if (rearm_handlers.size() >= event_proc_handlers.size())
+		return;
+	static std::atomic<time_point> last_log;
+	auto prev = last_log.load();
+	auto now = tp_now();
+	if (prev + std::chrono::minutes(1) <= now &&
+	    last_log.compare_exchange_strong(prev, now))
+		mlog(LV_NOTICE, "exmdb_provider: Notify channel re-established after a drop. "
+			"Subscriptions of %zu plugin(s) may be stale until clients reconnect.",
+			event_proc_handlers.size() - rearm_handlers.size());
 }
 
 }

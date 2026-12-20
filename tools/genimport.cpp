@@ -86,16 +86,9 @@ void gi_dump_name_map(const gi_name_map &map)
 		return;
 	fprintf(stderr, "Prologue's named property map (%zu entries):\n", map.size());
 	fprintf(stderr, "\t# proptag (hex) -> MAPINAMEID definition:\n");
-	for (const auto &[proptag, propname] : map) {
-		char g[40];
-		propname.guid.to_str(g, std::size(g), 38);
-		if (propname.kind == MNID_ID)
-			fprintf(stderr, "\t%08xh -> {MNID_ID, %s, %xh}\n",
-				proptag, g, static_cast<unsigned int>(propname.lid));
-		else if (propname.kind == MNID_STRING)
-			fprintf(stderr, "\t%08xh -> {MNID_STRING, %s, %s}\n",
-				proptag, g, propname.name.c_str());
-	}
+	for (const auto &[proptag, propname] : map)
+		fprintf(stderr, "\t%08xh -> %s\n",
+			proptag, propname.repr(16).c_str());
 }
 
 void gi_folder_map_read(const void *buf, size_t bufsize, gi_folder_map_t &map)
@@ -152,13 +145,7 @@ void gi_name_map_read(const void *buf, size_t bufsize, gi_name_map &map)
 		if (ep.g_uint32(&proptag) != pack_result::ok ||
 		    ep.g_propname(&propname) != pack_result::ok)
 			throw YError("PG-1109");
-		try {
-			map.insert_or_assign(proptag, propname);
-		} catch (const std::bad_alloc &) {
-			free(propname.pname);
-			throw;
-		}
-		free(propname.pname);
+		map.insert_or_assign(proptag, std::move(propname));
 	}
 }
 
@@ -185,15 +172,11 @@ void gi_name_map_write(const gi_name_map &map)
 
 uint16_t gi_resolve_namedprop(const PROPERTY_XNAME &xpn_req)
 {
-	PROPERTY_NAME pn_req(xpn_req);
-	PROPNAME_ARRAY pna_req;
-	pna_req.count = 1;
-	pna_req.ppropname = &pn_req;
-
+	const property_name pna_req[] = {static_cast<property_name>(xpn_req)};
 	PROPID_ARRAY pid_rsp{};
-	if (!exmdb_client->get_named_propids(g_storedir, TRUE, &pna_req, &pid_rsp))
+	if (!exmdb_client->get_named_propids(g_storedir, TRUE, pna_req, &pid_rsp))
 		throw YError("PF-1047: request to server for propname mapping failed");
-	if (pid_rsp.size() != 1)
+	if (pid_rsp.size() != std::size(pna_req))
 		throw YError("PF-1048");
 	return pid_rsp[0];
 }

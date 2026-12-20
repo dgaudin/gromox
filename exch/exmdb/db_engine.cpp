@@ -23,7 +23,6 @@
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <fmt/format.h>
@@ -49,6 +48,7 @@
 #include <gromox/util.hpp>
 #include <gromox/fileio.h>
 #include "db_engine.hpp"
+#include "fts.hpp"
 #include "notification_agent.hpp"
 #define MAX_DYNAMIC_NODES				100
 
@@ -56,10 +56,6 @@ using LLD = long long;
 using LLU = unsigned long long;
 using GCV_ARRAY = LONGLONG_ARRAY;
 using namespace gromox;
-
-struct db_close {
-	STATIC_IN_CXX23 void operator()(sqlite3 *x) CONST_BEFORE_CXX23;
-};
 
 namespace {
 
@@ -71,9 +67,10 @@ struct POPULATING_NODE {
 	std::string dir;
 	uint64_t folder_id = 0;
 	cpid_t cpid = CP_ACP;
-	BOOL b_recursive = false;
+	uint32_t search_flags = 0;
 	RESTRICTION *prestriction = nullptr;
 	std::vector<uint64_t> scope_list;
+	gromox::atomic_bool cancel{false};
 };
 
 struct rowinfo_node {
@@ -107,9 +104,7 @@ static std::unordered_map<std::string, db_maint_mode> g_maint_table; /* protecte
 /* List of queued searchcriteria, and list of searchcriteria evaluated right now */
 static std::list<POPULATING_NODE> g_populating_list, g_populating_list_active;
 static std::optional<std::counting_semaphore<>> g_autoupg_limiter;
-std::atomic<unsigned int> g_exmdb_schema_upgrades, g_exmdb_search_pacing;
-std::atomic<unsigned long long> g_exmdb_search_pacing_time = 2000000000;
-std::atomic<unsigned int> g_exmdb_search_yield, g_exmdb_search_nice;
+std::atomic<unsigned int> g_exmdb_schema_upgrades, g_exmdb_search_nice;
 std::atomic<unsigned int> g_exmdb_pvt_folder_softdel, g_exmdb_max_sqlite_spares;
 std::atomic<unsigned long long> g_sqlite_busy_timeout_ns;
 std::string exmdb_eph_prefix;
@@ -131,8 +126,13 @@ static void db_engine_load_dynamic_list(db_base *dbase, sqlite3* psqlite) try
 	if (pstmt == nullptr)
 		return;
 	while (pstmt.step() == SQLITE_ROW) {
-		if (dbase->dynamic_list.size() >= MAX_DYNAMIC_NODES)
+		if (dbase->dynamic_list.size() >= MAX_DYNAMIC_NODES) {
+			mlog(LV_WARN, "W-2462: %s: more than %u live search folders. "
+				"The remaining ones will not be updated until "
+				"their search criteria are set again.",
+				znul(exmdb_server::get_dir()), MAX_DYNAMIC_NODES);
 			break;
+		}
 		search_flags = sqlite3_column_int64(pstmt, 1);
 		if (search_flags == 0 || (search_flags & (STATIC_SEARCH | STOP_SEARCH)))
 			continue;
@@ -352,6 +352,8 @@ BOOL db_engine_vacuum(const char *path)
 
 BOOL db_engine_unload_db(const char *path)
 {
+	/* The indexer would hold the store for the length of its run. */
+	fts_cancel(path);
 	for (unsigned int i = 0; i < 20; ++i) {
 		std::unique_lock hhold(g_hash_lock);
 		auto it = g_hash_table.find(path);
@@ -384,6 +386,7 @@ void db_engine_release(const char *path)
  */
 bool db_engine_claim(const char *path)
 {
+	fts_cancel(path);
 	for (unsigned int i = 0; i < 20; ++i) {
 		std::unique_lock hhold(g_hash_lock);
 		auto it = g_hash_table.find(path);
@@ -555,6 +558,14 @@ BOOL db_engine_cgkreset(const char *dir, uint32_t flags)
 	auto succ = cgkreset_save_param(db->psqlite, last_cn);
 	if (!succ)
 		return false;
+	/* The watermark of the full-text index means nothing anymore. */
+	if (!fts_invalidate(dir))
+		return false;
+	/*
+	 * A content table load holds the base lock. It must not read the old
+	 * numbers from the store and then an index that has the new ones.
+	 */
+	auto dbase = db->lock_base_wr();
 	return xact.commit() == SQLITE_OK;
 }
 
@@ -819,7 +830,10 @@ db_conn &db_conn::operator=(db_conn &&o) noexcept
 bool db_conn::open(const char *dir) try
 {
 	m_base->get_dbs(dir, psqlite, m_sqlite_eph);
-	return psqlite && m_sqlite_eph;
+	if (!psqlite || !m_sqlite_eph)
+		return false;
+	fts_touch(dir);
+	return true;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __PRETTY_FUNCTION__);
 	return false;
@@ -845,6 +859,106 @@ db_base_wr_ptr db_conn::lock_base_wr()
 	assert(m_base != nullptr);
 	m_base->giant_lock.lock();
 	return db_base_wr_ptr(m_base);
+}
+
+/*
+ * A handle ID names a subscription, a table or an instance. Its low
+ * HID_SEQ_BITS bits are a sequence number of 1 or more. The bits above are
+ * the low 24 bits of the generation count of the store. A db_base hands out
+ * no more IDs once the count is 2^24 past its first generation, because its
+ * own IDs would repeat from there.
+ */
+static constexpr unsigned int HID_SEQ_BITS = 8;
+
+/**
+ * Store the next generation count in the database and return it, 0 on failure.
+ */
+static uint64_t hid_new_generation(sqlite3 *db)
+{
+	auto xact = gx_sql_begin(db, txn_mode::write);
+	if (!xact)
+		return 0;
+	auto stm = gx_sql_prep(db, "SELECT config_value FROM configurations WHERE config_id=?");
+	if (stm == nullptr)
+		return 0;
+	stm.bind_int64(1, CONFIG_ID_LAST_HANDLE_GENERATION);
+	auto ret = stm.step();
+	if (ret != SQLITE_ROW && ret != SQLITE_DONE)
+		return 0;
+	auto gen = ret == SQLITE_ROW ? stm.col_uint64(0) + 1 : 1;
+	stm.finalize();
+	stm = gx_sql_prep(db, "REPLACE INTO configurations VALUES (?, ?)");
+	if (stm == nullptr)
+		return 0;
+	stm.bind_int64(1, CONFIG_ID_LAST_HANDLE_GENERATION);
+	stm.bind_int64(2, gen);
+	if (stm.step() != SQLITE_DONE)
+		return 0;
+	stm.finalize();
+	return xact.commit() == SQLITE_OK ? gen : 0;
+}
+
+/**
+ * Hand out an ID for a subscription, table or instance, 0 on failure.
+ *
+ * A db_base draws a generation for its first ID and when the sequence numbers
+ * of the current one are used up. The generation is in the database before
+ * one of its IDs is handed out, so a later draw always yields a higher one,
+ * in another process and after a crash as well.
+ *
+ * Drawing a generation is a write transaction on the main database. The
+ * caller must not have a transaction open on the db_conn and must not hold
+ * the base lock, because functions that write begin their transaction before
+ * they take the base lock.
+ */
+uint32_t db_conn::alloc_handle_id()
+{
+	static constexpr uint32_t seq_mask = (1U << HID_SEQ_BITS) - 1;
+	auto fails = m_base->hid_fails.load();
+	std::lock_guard hold(m_base->hid_lock);
+	auto &next = m_base->hid_next;
+	if ((next & seq_mask) != 0)
+		return next++;
+	if (m_base->hid_spent)
+		return 0;
+	/*
+	 * A caller that waited for hid_lock while a draw failed fails with
+	 * that draw, so that it does not wait for the write lock of the
+	 * store once more.
+	 */
+	if (fails != m_base->hid_fails)
+		return 0;
+	auto gen = hid_new_generation(psqlite);
+	if (gen == 0) {
+		++m_base->hid_fails;
+		return 0;
+	}
+	if (m_base->hid_first == 0)
+		m_base->hid_first = gen;
+	if (gen - m_base->hid_first > UINT32_MAX >> HID_SEQ_BITS) {
+		m_base->hid_spent = true;
+		mlog(LV_ERR, "E-1270: %s: handle IDs exhausted until the store is unloaded",
+			znul(sqlite3_db_filename(psqlite, nullptr)));
+		return 0;
+	}
+	next = static_cast<uint32_t>(gen << HID_SEQ_BITS) | 1;
+	return next++;
+}
+
+/*
+ * Stores below schema EV-22 do not have the table. Only its presence is
+ * cached, because a schema upgrade can add the table later.
+ */
+bool db_conn::timeindex_present() const
+{
+	if (m_base->timeindex_seen.load(std::memory_order_relaxed))
+		return true;
+	auto stm = prep("SELECT 1 FROM sqlite_master WHERE "
+	           "type='table' AND name='msgtime_index'");
+	if (stm == nullptr || stm.step() != SQLITE_ROW)
+		return false;
+	m_base->timeindex_seen.store(true, std::memory_order_relaxed);
+	return true;
 }
 
 db_base::~db_base()
@@ -940,7 +1054,8 @@ void dg_notify(db_conn::NOTIFQ &&notifq)
 
 static bool db_engine_search_folder(const char *dir, cpid_t cpid,
     uint64_t search_fid, uint64_t scope_fid, const RESTRICTION *prestriction,
-    db_conn &db) try
+    db_conn &db, const std::optional<fts_candidates> &fts_cand,
+    const gromox::atomic_bool &cancel) try
 {
 	char sql_string[128];
 	auto sql_transact = gx_sql_begin(db.psqlite, txn_mode::read); // ends before writes take place
@@ -967,8 +1082,12 @@ static bool db_engine_search_folder(const char *dir, cpid_t cpid,
 		return FALSE;
 
 	std::vector<uint64_t> pmessage_ids;
-	while (pstmt.step() == SQLITE_ROW)
-		pmessage_ids.emplace_back(pstmt.col_int64(0));
+	while (pstmt.step() == SQLITE_ROW) {
+		uint64_t mid = pstmt.col_int64(0);
+		if (fts_cand.has_value() && !fts_cand->contains(mid))
+			continue;
+		pmessage_ids.emplace_back(mid);
+	}
 	pstmt.finalize();
 	auto t_start = tp_now();
 	auto cl_1 = HX::make_scope_exit([&]() {
@@ -980,51 +1099,87 @@ static bool db_engine_search_folder(const char *dir, cpid_t cpid,
 	});
 	sql_transact = xtransaction();
 	bool b_linked = false;
-	for (auto msgid : pmessage_ids) {
-		if (g_dbeng_stop)
+	static constexpr size_t batch_size = 64;
+	std::vector<uint64_t> matched, linked;
+	bool stop = false;
+	for (size_t pos = 0; pos < pmessage_ids.size() && !stop; ) {
+		if (g_dbeng_stop || cancel)
 			break;
+		matched.clear();
+		{
+			auto rd = gx_sql_begin(db.psqlite, txn_mode::read);
+			if (!rd)
+				return false;
+			auto end = std::min(pos + batch_size,
+			           pmessage_ids.size());
+			for (; pos < end; ++pos)
+				if (cu_eval_msg_restriction(db, cpid,
+				    pmessage_ids[pos], prestriction))
+					matched.push_back(pmessage_ids[pos]);
+		}
+		if (matched.empty())
+			continue;
 		auto sql_transact1 = gx_sql_begin(db.psqlite, txn_mode::write);
 		if (!sql_transact1)
 			return false;
-		if (!cu_eval_msg_restriction(db,
-		    cpid, msgid, prestriction))
-			continue;
-		snprintf(sql_string, std::size(sql_string), "INSERT OR IGNORE INTO search_result "
-		         "(folder_id, message_id) VALUES (%llu, %llu)",
-		         LLU{search_fid}, LLU{msgid});
-		auto ret = db.exec(sql_string, SQLEXEC_SILENT_CONSTRAINT);
-		if (ret == SQLITE_CONSTRAINT)
-			/*
-			 * Search folder is closed (deleted) already, INSERT
-			 * does not succeed (FK violation), and neither will
-			 * subsequent queries.
-			 */
+		/* Only now, see db_engine_cancel_populating */
+		if (cancel)
 			break;
-		else if (ret != SQLITE_OK)
-			continue;
-		if (sqlite3_changes(db.psqlite) == 0)
-			/*
-			 * Message was already linked by a concurrent dynamic
-			 * evaluation or an overlapping populate run. A second
-			 * add_row would trip UNIQUE t$id.inst_id, so skip.
-			 */
+		linked.clear();
+		for (auto msgid : matched) {
+			/* It may have changed since the first pass */
+			if (!cu_eval_msg_restriction(db, cpid, msgid,
+			    prestriction))
+				continue;
+			snprintf(sql_string, std::size(sql_string),
+			         "INSERT OR IGNORE INTO search_result "
+			         "(folder_id, message_id) VALUES (%llu, %llu)",
+			         LLU{search_fid}, LLU{msgid});
+			auto ret = db.exec(sql_string,
+			           SQLEXEC_SILENT_CONSTRAINT);
+			if (ret == SQLITE_CONSTRAINT) {
+				/*
+				 * Search folder is closed (deleted) already,
+				 * INSERT does not succeed (FK violation), and
+				 * neither will subsequent queries.
+				 */
+				stop = true;
+				break;
+			} else if (ret != SQLITE_OK) {
+				continue;
+			}
+			if (sqlite3_changes(db.psqlite) == 0)
+				/*
+				 * Message was already linked by a concurrent
+				 * dynamic evaluation or an overlapping populate
+				 * run. A second add_row would trip UNIQUE
+				 * t$id.inst_id, so skip.
+				 */
+				continue;
+			linked.push_back(msgid);
+		}
+		if (linked.empty())
 			continue;
 		if (sql_transact1.commit() != SQLITE_OK)
 			return false;
-		/*
-		 * Update other search folders (seems like it is allowed to
-		 * have a search folder have a scope containing another search
-		 * folder; exmdb_provider only does a descendant check).
-		 */
-		db_conn::NOTIFQ notifq;
-		auto dbase = db.lock_base_wr();
-		db.proc_dynamic_event(cpid, dynamic_event::new_msg,
-			search_fid, msgid, 0, *dbase, notifq);
-		/*
-		 * Regular notifications
-		 */
-		db.notify_link_creation(search_fid, msgid, *dbase, notifq, false);
-		dg_notify(std::move(notifq));
+		/* Lock per message to let table readers in */
+		for (auto msgid : linked) {
+			db_conn::NOTIFQ notifq;
+			auto dbase = db.lock_base_wr();
+			/*
+			 * Update other search folders (seems like it is
+			 * allowed to have a search folder have a scope
+			 * containing another search folder; exmdb_provider
+			 * only does a descendant check).
+			 */
+			db.proc_dynamic_event(cpid, dynamic_event::new_msg,
+				search_fid, msgid, 0, *dbase, notifq);
+			/* Regular notifications */
+			db.notify_link_creation(search_fid, msgid, *dbase,
+				notifq, false);
+			dbase.reset();
+			dg_notify(std::move(notifq));
+		}
 		b_linked = true;
 	}
 	if (b_linked) {
@@ -1040,37 +1195,26 @@ static bool db_engine_search_folder(const char *dir, cpid_t cpid,
 	return false;
 }
 
+/**
+ * Appends all folders below @folder_id, at any depth, to @pfolder_ids.
+ */
 static bool db_engine_load_folder_descendant(const char *dir, bool b_recursive,
     uint64_t folder_id, std::vector<uint64_t> &pfolder_ids) try
 {
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
 		return FALSE;
-	/* One snapshot, so that a concurrent move cannot hide a subtree */
-	auto sql_transact = gx_sql_begin(pdb->psqlite, txn_mode::read);
-	if (!sql_transact)
-		return false;
-	auto pstmt = pdb->prep("SELECT folder_id FROM folders "
-	             "WHERE parent_id=?");
+	/* UNION instead of UNION ALL terminates on a parent loop. */
+	auto sql_string = fmt::format("WITH RECURSIVE d(fid) AS ("
+	                  "SELECT folder_id FROM folders WHERE parent_id={0} "
+	                  "UNION SELECT f.folder_id FROM folders AS f "
+	                  "JOIN d ON f.parent_id=d.fid) SELECT fid FROM d",
+	                  LLU{folder_id});
+	auto pstmt = pdb->prep(sql_string);
 	if (pstmt == nullptr)
 		return FALSE;
-	/* A damaged hierarchy with a cycle must not make this endless */
-	std::unordered_set<uint64_t> seen{folder_id};
-	std::vector<uint64_t> todo{folder_id};
-	while (!todo.empty()) {
-		auto parent = todo.back();
-		todo.pop_back();
-		pstmt.bind_int64(1, parent);
-		while (pstmt.step() == SQLITE_ROW) {
-			uint64_t fid = pstmt.col_int64(0);
-			if (!seen.insert(fid).second)
-				continue;
-			pfolder_ids.emplace_back(fid);
-			if (b_recursive)
-				todo.emplace_back(fid);
-		}
-		sqlite3_reset(pstmt);
-	}
+	while (pstmt.step() == SQLITE_ROW)
+		pfolder_ids.emplace_back(pstmt.col_int64(0));
 	return TRUE;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __func__);
@@ -1181,25 +1325,36 @@ static void *sf_popul_thread(void *param)
 		auto cl_2 = HX::make_scope_exit(exmdb_server::free_env);
 		for (auto le_folder : psearch->scope_list) {
 			pfolder_ids.emplace_back(le_folder);
-			if (!psearch->b_recursive)
+			if (!(psearch->search_flags & RECURSIVE_SEARCH))
 				continue;
 			if (!db_engine_load_folder_descendant(psearch->dir.c_str(),
-			    psearch->b_recursive, le_folder, pfolder_ids))
+			    true, le_folder, pfolder_ids))
 				goto NEXT_SEARCH;
 		}
 		auto pdb = db_engine_get_db(psearch->dir.c_str());
 		if (!pdb)
 			continue;
+		std::optional<fts_candidates> fts_cand;
+		if (!(psearch->search_flags & NON_CONTENT_INDEXED_SEARCH))
+			fts_cand = fts_narrow(*pdb, psearch->dir.c_str(),
+			           psearch->cpid, psearch->prestriction);
+		auto method = fts_cand.has_value() ? CI_TOTALLY : TWIR_TOTALLY;
+		/* Do not restore what set_search_criteria dropped */
+		if (auto dbase = pdb->lock_base_wr(); !psearch->cancel)
+			dbase->search_method[psearch->folder_id] = method;
 		for (auto fld : pfolder_ids) {
-			if (g_dbeng_stop)
+			if (g_dbeng_stop || psearch->cancel)
 				break;
 			if (!db_engine_search_folder(psearch->dir.c_str(),
-			    psearch->cpid, psearch->folder_id,
-			    fld, psearch->prestriction, *pdb))
+			    psearch->cpid, psearch->folder_id, fld,
+			    psearch->prestriction, *pdb, fts_cand,
+			    psearch->cancel))
 				break;
 		}
 		if (g_dbeng_stop)
 			break;
+		if (psearch->cancel)
+			continue;
 		db_conn::NOTIFQ notifq;
 		auto dbase = pdb->lock_base_wr();
 		/* Stop animation (does nothing else in OL really) */
@@ -1298,7 +1453,14 @@ static void async_db_clean(size_t tid, decltype(g_hash_table)::iterator iter, si
 void db_engine_stop()
 {
 	if (!g_dbeng_stop) {
-		g_dbeng_stop = true;
+		{
+			/*
+			 * sf_popul_thread tests the flag under this lock
+			 * and then waits.
+			 */
+			std::lock_guard lk(g_list_lock);
+			g_dbeng_stop = true;
+		}
 		g_waken_cond.notify_all();
 		for (auto tid : g_sfpop_thrids) {
 			pthread_kill(tid, SIGALRM);
@@ -1346,7 +1508,7 @@ void db_engine_stop()
 }
 
 bool db_engine_enqueue_populating_criteria(const char *dir, cpid_t cpid,
-    uint64_t folder_id, bool b_recursive, const RESTRICTION *prestriction,
+    uint64_t folder_id, uint32_t search_flags, const RESTRICTION *prestriction,
     std::vector<uint64_t> &&scope_list) try
 {
 	std::list<POPULATING_NODE> holder;
@@ -1359,7 +1521,7 @@ bool db_engine_enqueue_populating_criteria(const char *dir, cpid_t cpid,
 	psearch->scope_list = std::move(scope_list);
 	psearch->cpid = cpid;
 	psearch->folder_id = folder_id;
-	psearch->b_recursive = b_recursive;
+	psearch->search_flags = search_flags;
 
 	size_t dropped;
 	{
@@ -1380,6 +1542,24 @@ bool db_engine_enqueue_populating_criteria(const char *dir, cpid_t cpid,
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __func__);
 	return false;
+}
+
+/**
+ * Drop the queued populations of a search folder and stop the one that
+ * runs. The caller holds the write transaction in which it empties the
+ * folder. The running population tests the flag only after it has
+ * begun a write transaction of its own, so it cannot link a message
+ * after the folder was emptied.
+ */
+void db_engine_cancel_populating(const char *dir, uint64_t folder_id)
+{
+	std::lock_guard lhold(g_list_lock);
+	std::erase_if(g_populating_list, [&](const POPULATING_NODE &n) {
+		return n.folder_id == folder_id && n.dir == dir;
+	});
+	for (auto &n : g_populating_list_active)
+		if (n.folder_id == folder_id && n.dir == dir)
+			n.cancel = true;
 }
 
 bool db_engine_check_populating(const char *dir, uint64_t folder_id)
@@ -1424,7 +1604,8 @@ void db_conn::delete_dynamic(uint64_t folder_id, db_base *dbase)
 
 static void dbeng_dynevt_1(db_conn &db, cpid_t cpid, uint64_t id1,
     uint64_t id2, uint64_t id3, uint32_t folder_type,
-    const dynamic_node *pdynamic, size_t i, db_base &dbase, db_conn::NOTIFQ &notifq)
+    const dynamic_node *pdynamic, size_t i, db_base &dbase,
+    db_conn::NOTIFQ &notifq) try
 {
 	auto pdb = &db;
 	BOOL b_included, b_included1;
@@ -1441,12 +1622,33 @@ static void dbeng_dynevt_1(db_conn &db, cpid_t cpid, uint64_t id1,
 		mlog(LV_DEBUG, "db_engine: fatal error in %s", __PRETTY_FUNCTION__);
 		return;
 	}
-	if (b_included == b_included1)
+	/* normalize old BOOL */
+	if (!!b_included == !!b_included1)
 		return;
-	snprintf(sql_string, std::size(sql_string), folder_type == FOLDER_SEARCH ?
-		 "SELECT message_id FROM search_result WHERE folder_id=%llu" :
-		 "SELECT message_id FROM messages WHERE parent_fid=%llu", LLU{id3});
-	auto pstmt = pdb->prep(sql_string);
+	if (b_included) {
+		for (auto scope_fid : pdynamic->scope_list) {
+			BOOL b_still = false;
+			if (cu_is_descendant_folder(pdb->psqlite, id3,
+			    scope_fid, &b_still) && b_still)
+				return;
+		}
+	}
+	/*
+	 * Subfolders of a generic folder move along. Those which are scope
+	 * entries themselves remain in scope and are skipped.
+	 */
+	std::string scopes;
+	for (auto scope_fid : pdynamic->scope_list)
+		scopes += fmt::format("{}{}", scopes.empty() ? "" : ",", LLU{scope_fid});
+	auto qstr = folder_type == FOLDER_SEARCH ?
+	            fmt::format("SELECT message_id FROM search_result "
+	            "WHERE folder_id={}", LLU{id3}) :
+	            fmt::format("WITH RECURSIVE d(fid) AS (SELECT {} UNION "
+	            "SELECT f.folder_id FROM folders AS f JOIN d "
+	            "ON f.parent_id=d.fid WHERE f.folder_id NOT IN ({})) "
+	            "SELECT message_id FROM messages "
+	            "WHERE parent_fid IN (SELECT fid FROM d)", LLU{id3}, scopes);
+	auto pstmt = pdb->prep(qstr);
 	if (pstmt == nullptr)
 		return;
 	while (pstmt.step() == SQLITE_ROW) {
@@ -1457,8 +1659,8 @@ static void dbeng_dynevt_1(db_conn &db, cpid_t cpid, uint64_t id1,
 			mlog(LV_DEBUG, "db_engine: failed to check item in search_result");
 			return;
 		}
-		if (b_included != b_exist)
-			return;
+		if (!!b_included != b_exist)
+			continue;
 		if (b_included) {
 			pdb->notify_link_deletion(pdynamic->folder_id, message_id, dbase, notifq);
 			pdb->proc_dynamic_event(cpid, dynamic_event::del_msg,
@@ -1472,7 +1674,7 @@ static void dbeng_dynevt_1(db_conn &db, cpid_t cpid, uint64_t id1,
 		}
 		if (!cu_eval_msg_restriction(db,
 		    cpid, message_id, pdynamic->prestriction))
-			return;
+			continue;
 		snprintf(sql_string, std::size(sql_string), "INSERT INTO search_result "
 			"(folder_id, message_id) VALUES (%llu, %llu)",
 			LLU{pdynamic->folder_id}, LLU{message_id});
@@ -1482,6 +1684,8 @@ static void dbeng_dynevt_1(db_conn &db, cpid_t cpid, uint64_t id1,
 				pdynamic->folder_id, message_id, 0, dbase, notifq);
 		}
 	}
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __func__);
 }
 
 static void dbeng_dynevt_2(db_conn &db, cpid_t cpid, dynamic_event event_type,

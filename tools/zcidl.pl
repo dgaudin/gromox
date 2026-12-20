@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 # SPDX-License-Identifier: MIT
-# SPDX-FileCopyrightText: 2021–2025 grommunio GmbH
+# SPDX-FileCopyrightText: 2021–2026 grommunio GmbH
 # This file is part of Gromox.
 use Getopt::Long;
 use strict;

@@ -1,0 +1,4291 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2022–2026 grommunio GmbH
+// This file is part of Gromox.
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <compare>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <list>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <variant>
+#include <vector>
+#include <libHX/ctype_helper.h>
+#include <libHX/scope.hpp>
+#include <libHX/string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <gromox/ab_tree.hpp>
+#include <gromox/algorithm.hpp>
+#include <gromox/clock.hpp>
+#include <gromox/element_data.hpp>
+#include <gromox/fileio.h>
+#include <gromox/freebusy.hpp>
+#include <gromox/json.hpp>
+#include <gromox/mapitags.hpp>
+#include <gromox/mapidefs.h>
+#include <gromox/mysql_adaptor.hpp>
+#include <gromox/namedtags.hpp>
+#include <gromox/propval.hpp>
+#include <gromox/rop_util.hpp>
+#include <gromox/usercvt.hpp>
+#include <gromox/util.hpp>
+#include "exceptions.hpp"
+#include "ops.hpp"
+#include "search.hpp"
+
+namespace gromox::wsbase::Requests {
+
+using namespace gromox;
+using namespace gromox::wsbase::Exceptions;
+using namespace gromox::wsbase::Structures;
+
+/**
+ * @brief      Answer for one element whose store access failed
+ *
+ * Like Exchange, answer ErrorInternalServerTransientError for that element
+ * and go on with the others, rather than fail the whole request with an
+ * HTTP 500 that hides what was already done. A failed exmdb call is most
+ * often passing; clients such as Quatrelle try a transient error again,
+ * and drop the change on ErrorInternalServerError.
+ *
+ * @param      op         Operation, for the log
+ * @param      err        Failure
+ * @param      transient  False when the element may have taken effect
+ *                        already, a mail sent or an item created: trying
+ *                        it again would send or create it twice
+ *
+ * @return     Error for the response message of the element
+ */
+mb_error storeFailure(const char *op, const DispatchError &err, bool transient)
+{
+	mlog(LV_ERR, "ews: %s: %s", op, err.what());
+	return transient ? mb_error::InternalServerTransientError(err.what()) :
+	       mb_error::InternalServerError(err.what());
+}
+
+static inline std::string &tolower_inplace(std::string &str)
+{
+	std::transform(str.begin(), str.end(), str.begin(), HX_tolower);
+	return str;
+}
+
+/**
+ * @brief      Returns whether a folder is a calendar folder
+ */
+bool isCalendar(const context &ctx, const std::string &dir,
+    uint64_t fid)
+{
+	static constexpr proptag_t tags[] = {PR_CONTAINER_CLASS};
+	auto cls = ctx.getFolderProps(dir, fid, tags).get<const char>(PR_CONTAINER_CLASS);
+	return cls != nullptr && class_match_prefix(cls, "IPF.Appointment") == 0;
+}
+
+/**
+ * @brief      Returns the rights of the user on a folder for reading its items
+ *
+ * frightsFreeBusySimple and frightsFreeBusyDetailed only grant access to
+ * the items of calendar folders. Without frightsReadAny they are removed
+ * from the rights on any other folder. frightsReadAny grants more than
+ * both on every folder, so with it the rights are returned unchanged and
+ * the folder class is not looked up.
+ */
+uint32_t itemRights(const context &ctx, const std::string &dir,
+    uint64_t fid)
+{
+	auto rights = ctx.permissions(dir, fid);
+	if (rights & frightsReadAny)
+		return rights;
+	if (rights & fbRights && !isCalendar(ctx, dir, fid))
+		rights &= ~fbRights;
+	return rights;
+}
+
+/**
+ * @brief      Get the property tags a restriction leaf tests
+ *
+ * @return     Number of tags stored in @p tags
+ */
+static size_t leafTags(RESTRICTION &r, proptag_t *tags[2])
+{
+	switch (r.rt) {
+	case mapi_rtype::content:
+		tags[0] = &r.cont->proptag;
+		return 1;
+	case mapi_rtype::property:
+		tags[0] = &r.prop->proptag;
+		return 1;
+	case mapi_rtype::propcmp:
+		tags[0] = &r.pcmp->proptag1;
+		tags[1] = &r.pcmp->proptag2;
+		return 2;
+	case mapi_rtype::bitmask:
+		tags[0] = &r.bm->proptag;
+		return 1;
+	case mapi_rtype::exist:
+		tags[0] = &r.exist->proptag;
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/**
+ * @brief      Copy a restriction leaf so its tags can be changed
+ */
+static RESTRICTION copyLeaf(const RESTRICTION &r)
+{
+	RESTRICTION c;
+	c.rt = r.rt;
+	switch (r.rt) {
+	case mapi_rtype::content:
+		c.cont = context::construct<RESTRICTION_CONTENT>(*r.cont);
+		break;
+	case mapi_rtype::property:
+		c.prop = context::construct<RESTRICTION_PROPERTY>(*r.prop);
+		break;
+	case mapi_rtype::propcmp:
+		c.pcmp = context::construct<RESTRICTION_PROPCOMPARE>(*r.pcmp);
+		break;
+	case mapi_rtype::bitmask:
+		c.bm = context::construct<RESTRICTION_BITMASK>(*r.bm);
+		break;
+	default:
+		c.exist = context::construct<RESTRICTION_EXIST>(*r.exist);
+		break;
+	}
+	return c;
+}
+
+/**
+ * @brief      Build a restriction matching the private or the public items
+ *
+ * Private items have PR_SENSITIVITY set to SENSITIVITY_PRIVATE, public
+ * items are all others.
+ */
+static RESTRICTION *matchPrivate(bool priv)
+{
+	auto eq = context::construct<RESTRICTION_PROPERTY>();
+	eq->relop = priv ? relop::eq : relop::ne;
+	eq->proptag = eq->propval.proptag = PR_SENSITIVITY;
+	eq->propval.pvalue = context::construct<uint32_t>(SENSITIVITY_PRIVATE);
+	auto res = context::construct<RESTRICTION>();
+	res->rt = mapi_rtype::property;
+	res->prop = eq;
+	return res;
+}
+
+/**
+ * @brief      Limit a restriction to the properties the reader may read
+ *
+ * A property that the reader may not read in an item is treated as absent
+ * from that item, so the result never depends on its value.
+ *
+ * - A node on a property that is readable in no item gets property ID 0
+ *   in its tag. No message has a property with that ID.
+ * - A node on a property that is readable in public items only, see
+ *   sShape::Query, becomes (public AND node) OR (private AND node0). In
+ *   node0 that property has ID 0.
+ * - A node that tests no single property is replaced by RES_EXIST on
+ *   property ID 0, which matches no item, unless the reader may read
+ *   every property of every item. tRestriction builds no such nodes.
+ *   The AQS translator of EWS builds RES_SUBRESTRICTION nodes for the
+ *   recipients and the attachments of an item. They are replaced as
+ *   well. For a reader with limited rights such a node is false for
+ *   every item, and its negation is true for every item.
+ */
+static void limitRestriction(const sShape &shape, RESTRICTION &r)
+{
+	switch (r.rt) {
+	case mapi_rtype::r_and:
+	case mapi_rtype::r_or:
+		for (auto &sub : *r.andor)
+			limitRestriction(shape, sub);
+		return;
+	case mapi_rtype::r_not:
+		return limitRestriction(shape, r.xnot->res);
+	default:
+		break;
+	}
+	proptag_t *tags[2];
+	auto n = leafTags(r, tags);
+	if (n == 0) {
+		if (!shape.allReadable()) {
+			r.rt = mapi_rtype::exist;
+			r.exist = context::construct<RESTRICTION_EXIST>();
+		}
+		return;
+	}
+	bool publicOnly = false;
+	for (size_t i = 0; i < n; ++i) {
+		auto q = shape.queryable(*tags[i]);
+		if (q == sShape::Query::none)
+			*tags[i] = PROP_TAG(PROP_TYPE(*tags[i]), 0);
+		else if (q == sShape::Query::publicOnly)
+			publicOnly = true;
+	}
+	if (!publicOnly)
+		return;
+	auto node0 = context::construct<RESTRICTION>(copyLeaf(r));
+	n = leafTags(*node0, tags);
+	for (size_t i = 0; i < n; ++i)
+		if (shape.queryable(*tags[i]) == sShape::Query::publicOnly)
+			*tags[i] = PROP_TAG(PROP_TYPE(*tags[i]), 0);
+	auto node = context::construct<RESTRICTION>(r);
+	r = *tRestriction::any(tRestriction::all(matchPrivate(false), node),
+	    tRestriction::all(matchPrivate(true), node0));
+}
+
+/**
+ * @brief      Limit filter and sort order to the properties the reader may read
+ *
+ * The filter is edited by limitRestriction(). Each sort key is handled
+ * by the items in which the reader may read its property, see
+ * sShape::Query.
+ *
+ * - In all items: the key is kept.
+ * - In public items only: the key is kept. Private items then come from
+ *   a table of their own, sorted by the keys readable in all items, and
+ *   are listed after the others.
+ * - In no item: the key is removed.
+ *
+ * Private items never reveal more than public ones, so no key is readable
+ * in private items only.
+ *
+ * @param      shape     Shape restricted to the folder
+ * @param      res       Restriction to limit
+ * @param      sort      Sort order to limit
+ * @param      privSort  Set to the order of the private items
+ *
+ * @return     Whether private items need a table of their own
+ */
+static bool limitQuery(const sShape &shape, RESTRICTION *&res,
+    SORTORDER_SET *&sort, SORTORDER_SET *&privSort)
+{
+	privSort = nullptr;
+	if (res != nullptr)
+		limitRestriction(shape, *res);
+	if (sort == nullptr)
+		return false;
+	auto keep   = context::construct<SORTORDER_SET>();
+	keep->psort = context::alloc<SORT_ORDER>(sort->count);
+	auto priv   = context::construct<SORTORDER_SET>();
+	priv->psort = context::alloc<SORT_ORDER>(sort->count);
+	for (const auto &key : *sort) {
+		auto q = shape.queryable(PROP_TAG(key.type, key.propid));
+		if (q == sShape::Query::none)
+			continue;
+		keep->psort[keep->count++] = key;
+		if (q == sShape::Query::all)
+			priv->psort[priv->count++] = key;
+	}
+	sort = keep->count > 0 ? keep : nullptr;
+	if (priv->count == keep->count)
+		return false;
+	privSort = priv->count > 0 ? priv : nullptr;
+	return true;
+}
+
+/**
+ * @brief      Search grommunio-web's recipient history for FindPeople matches
+ *
+ * FindPeople's QuerySources typically ask for both "Directory", referring the
+ * ab_tree GAL and handled by the caller, and "Mailbox", referring to people
+ * the user has actually corresponded with, regardless of whether they are in
+ * any directory. Gromox itself does not track recently-used recipients.
+ *
+ * g-web maintains PSETID_Gromox:websettings_recipienthistory as a JSON blob of
+ * {display_name, smtp_address, count, last_used} entries, updated whenever the
+ * user sends mail. Reusing it here means Outlook's autocomplete benefits from
+ * the exact same history that g-web webapp already builds, it just never gets
+ * contributed to by non-gweb send actions.
+ */
+void findpeople_search_recipient_history(const context &ctx,
+    const std::string &query, std::vector<tPersona> &out) try
+{
+	const char *user = znul(ctx.auth_info().username);
+	std::string dir = ctx.get_maildir(user);
+	const property_name propNames[] = {{MNID_STRING, PSETID_Gromox, 0, deconst("websettings_recipienthistory")}};
+	PROPID_ARRAY propIds = ctx.getNamedPropIds(dir, propNames);
+	if (propIds.size() != 1)
+		return;
+	const proptag_t tag = PROP_TAG(PT_UNICODE, propIds[0]);
+	TPROPVAL_ARRAY props;
+	if (!ctx.be().exmdb.get_store_properties(dir.c_str(), CP_ACP, {&tag, 1}, &props))
+		return;
+	auto json_str = props.get<const char>(tag);
+	if (json_str == nullptr || *json_str == '\0')
+		return;
+	Json::Value root;
+	if (!gromox::str_to_json(json_str, root) || !root.isMember("recipients"))
+		return;
+
+	for (const auto &entry : root["recipients"]) {
+		auto name  = entry.get("display_name", "").asString();
+		auto email = entry.get("smtp_address", "").asString();
+		if (email.empty())
+			continue;
+		if (strcasestr(name.c_str(), query.c_str()) == nullptr &&
+		    strcasestr(email.c_str(), query.c_str()) == nullptr)
+			continue;
+
+		tPersona persona;
+		persona.PersonaType = "Person";
+		if (!name.empty()) {
+			persona.DisplayName = name;
+			/*
+			 * Outlook Mac's FindPeople request explicitly asks for
+			 * persona:GivenName/persona:Surname
+			 * (AdditionalProperties). Exchange always sends both,
+			 * even for a simple two-word display name. Leaving
+			 * them unset might cause Outlook to silently drop the
+			 * whole persona since it asked for fields that never
+			 * show up in the response.
+			 */
+			auto space = name.find(' ');
+			if (space != std::string::npos) {
+				persona.GivenName = name.substr(0, space);
+				persona.Surname = name.substr(space + 1);
+			} else {
+				persona.GivenName = name;
+			}
+		}
+
+		tEmailAddressType addr;
+		addr.Name = persona.DisplayName;
+		addr.EmailAddress = email;
+		addr.RoutingType  = "SMTP";
+		addr.MailboxType  = Enum::Mailbox;
+		persona.EmailAddress = std::move(addr);
+
+		tPersonaId pid;
+		pid.Id = base64_encode(email);
+		persona.PersonaId = std::move(pid);
+		persona.RelevanceScore = std::min(entry.get("count", 1).asUInt(),
+		                         static_cast<unsigned int>(INT32_MAX));
+		out.emplace_back(std::move(persona));
+	}
+} catch (const std::exception &e) {
+	mlog(LV_ERR, "%s: %s", __func__, e.what());
+}
+
+/**
+ * @brief      Search the requesting user's own Contacts folder for FindPeople matches
+ *
+ * This function will match PR_DISPLAY_NAME or any of Email1/2/3EmailAddress by
+ * substring, using the same restriction as g-web's own ResolveNamesModule::
+ * searchContactsFolders()/getAmbigiousContactRestriction().
+ */
+static void findpeople_search_contacts(const context &ctx,
+    const std::string &query, std::vector<tPersona> &out) try
+{
+	if (query.empty())
+		return;
+	const char *user = znul(ctx.auth_info().username);
+	std::string dir = ctx.get_maildir(user);
+
+	std::array<PROPERTY_NAME, 3> names = {NtEmailAddress1, NtEmailAddress2, NtEmailAddress3};
+	PROPID_ARRAY propIds = ctx.getNamedPropIds(dir, names);
+	if (propIds.size() != names.size())
+		return;
+	std::array<proptag_t, 3> emailTags = {PROP_TAG(PT_UNICODE, propIds[0]),
+		PROP_TAG(PT_UNICODE, propIds[1]), PROP_TAG(PT_UNICODE, propIds[2])};
+
+	TAGGED_PROPVAL matchValue = {0, deconst(query.c_str())};
+	std::array<RESTRICTION_CONTENT, 4> contentRestrictions{};
+	std::array<RESTRICTION, 4> childRestrictions{};
+	contentRestrictions[0].fuzzy_level = FL_SUBSTRING | FL_IGNORECASE;
+	contentRestrictions[0].proptag = PR_DISPLAY_NAME;
+	contentRestrictions[0].propval.proptag = PR_DISPLAY_NAME;
+	contentRestrictions[0].propval.pvalue = matchValue.pvalue;
+	childRestrictions[0].rt = RES_CONTENT;
+	childRestrictions[0].cont = &contentRestrictions[0];
+	for (size_t i = 0; i < emailTags.size(); ++i) {
+		auto &cr = contentRestrictions[i + 1];
+		cr.fuzzy_level = FL_SUBSTRING | FL_IGNORECASE;
+		cr.proptag = emailTags[i];
+		cr.propval.proptag = emailTags[i];
+		cr.propval.pvalue = matchValue.pvalue;
+		childRestrictions[i + 1].rt = RES_CONTENT;
+		childRestrictions[i + 1].cont = &cr;
+	}
+	RESTRICTION_AND_OR orGroup = {static_cast<uint32_t>(childRestrictions.size()), childRestrictions.data()};
+	RESTRICTION restriction = {RES_OR, {&orGroup}};
+
+	uint32_t tableId = 0, rowCount = 0;
+	eid_t contactsFid(1, PRIVATE_FID_CONTACTS);
+	if (!ctx.be().exmdb.load_content_table(dir.c_str(), CP_ACP,
+	    contactsFid, nullptr, TABLE_FLAG_NONOTIFICATIONS, &restriction,
+	    nullptr, &tableId, &rowCount))
+		return;
+	auto cl_tbl = HX::make_scope_exit([&]() {
+		ctx.be().exmdb.unload_table(dir.c_str(), tableId);
+	});
+	if (rowCount == 0)
+		return;
+
+	static constexpr uint32_t maxResults = 50;
+	std::array<proptag_t, 4> cols = {PR_DISPLAY_NAME, emailTags[0], emailTags[1], emailTags[2]};
+	TARRAY_SET rows{};
+	if (!ctx.be().exmdb.query_table(dir.c_str(), nullptr, CP_ACP,
+	    tableId, cols, 0, std::min(rowCount, maxResults), &rows))
+		return;
+
+	for (const auto &row : rows) {
+		auto name = row.get<const char>(PR_DISPLAY_NAME);
+		const char *email = nullptr;
+		for (auto tag : emailTags) {
+			email = row.get<const char>(tag);
+			if (email != nullptr && *email != '\0')
+				break;
+		}
+		if (email == nullptr || *email == '\0')
+			continue;
+
+		std::string dispName = name != nullptr ? name : "";
+		tPersona persona;
+		persona.PersonaType = "Person";
+		if (!dispName.empty()) {
+			persona.DisplayName = dispName;
+			auto space = dispName.find(' ');
+			if (space != std::string::npos) {
+				persona.GivenName = dispName.substr(0, space);
+				persona.Surname = dispName.substr(space + 1);
+			} else {
+				persona.GivenName = dispName;
+			}
+		}
+
+		tEmailAddressType addr;
+		addr.Name = persona.DisplayName;
+		addr.EmailAddress = email;
+		addr.RoutingType  = "SMTP";
+		addr.MailboxType  = Enum::Mailbox;
+		persona.EmailAddress = std::move(addr);
+
+		tPersonaId pid;
+		pid.Id = base64_encode(email);
+		persona.PersonaId = std::move(pid);
+		persona.RelevanceScore = 1;
+		out.emplace_back(std::move(persona));
+	}
+} catch (const std::exception &e) {
+	mlog(LV_ERR, "%s: %s", __func__, e.what());
+}
+
+/**
+ * @brief      Process FindPeople
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mFindPeopleResponse execute(mFindPeopleRequest &&request, const context &ctx)
+{
+	mFindPeopleResponse data;
+	auto &msg = data;
+	const char *user = znul(ctx.auth_info().username);
+	const char *at = strchr(user, '@');
+	std::string domain = at ? at + 1 : user;
+
+	std::vector<ab_tree::minid> results;
+	try {
+		uint32_t domId = ctx.getAccountId(domain, true);
+		auto base = ab_tree::AB.get(-static_cast<int32_t>(domId));
+		if (base && ab_tree::resolvename(*base, request.QueryString.c_str(), results)) {
+			for (auto mid : results) {
+				ab_tree::ab_node node(base.get(), mid);
+				tPersona persona;
+				std::string val;
+				/*
+				 * Outlook Mac silently discards personas with
+				 * no PersonaType, even when DisplayName/
+				 * EmailAddress are populated - it has no way
+				 * to classify the suggestion, so it never
+				 * offers it in the autocomplete list.
+				 */
+				persona.PersonaType = "Person";
+				if (node.fetch_prop(PR_DISPLAY_NAME, val) == ecSuccess)
+					persona.DisplayName = std::move(val);
+				if (node.fetch_prop(PR_GIVEN_NAME, val) == ecSuccess)
+					persona.GivenName = std::move(val);
+				if (node.fetch_prop(PR_SURNAME, val) == ecSuccess)
+					persona.Surname = std::move(val);
+				std::string email;
+				if (node.fetch_prop(PR_SMTP_ADDRESS, email) == ecSuccess) {
+					tEmailAddressType addr;
+					addr.Name         = persona.DisplayName;
+					addr.EmailAddress = email;
+					addr.RoutingType  = "SMTP";
+					addr.MailboxType  = Enum::Mailbox;
+					persona.EmailAddress = std::move(addr);
+					/*
+					 * Exchange also always includes a PersonaId.
+					 * This will not be a real MAPI EntryID here,
+					 * just a stable opaque handle derived from the
+					 * address, enough for Outlook to accept the
+					 * entry as resolvable/insertable.
+					 */
+					tPersonaId pid;
+					pid.Id = base64_encode(std::move(email));
+					persona.PersonaId = std::move(pid);
+					persona.RelevanceScore = INT32_MAX;
+				}
+				if (node.fetch_prop(PR_TITLE, val) == ecSuccess)
+					persona.Title = std::move(val);
+				if (node.fetch_prop(PR_NICKNAME, val) == ecSuccess)
+					persona.Nickname = std::move(val);
+				if (node.fetch_prop(PR_PRIMARY_TELEPHONE_NUMBER, val) == ecSuccess)
+					persona.BusinessPhoneNumber = std::move(val);
+				if (node.fetch_prop(PR_MOBILE_TELEPHONE_NUMBER, val) == ecSuccess)
+					persona.MobilePhoneNumber = std::move(val);
+				if (node.fetch_prop(PR_HOME_ADDRESS_STREET, val) == ecSuccess)
+					persona.HomeAddress = std::move(val);
+				if (node.fetch_prop(PR_COMMENT, val) == ecSuccess)
+					persona.Comment = std::move(val);
+				if (persona.DisplayName || persona.EmailAddress ||
+				    persona.Title || persona.Nickname ||
+				    persona.BusinessPhoneNumber ||
+				    persona.MobilePhoneNumber ||
+				    persona.HomeAddress || persona.Comment) {
+					if (!msg.People)
+						msg.People.emplace();
+					msg.People->emplace_back(std::move(persona));
+				}
+			}
+		}
+
+		/* Merge in "Mailbox" source results */
+		std::vector<tPersona> history;
+		findpeople_search_recipient_history(ctx, request.QueryString, history);
+		findpeople_search_contacts(ctx, request.QueryString, history);
+		if (!history.empty()) {
+			if (!msg.People)
+				msg.People.emplace();
+			auto &people = *msg.People;
+			for (auto &persona : history) {
+				const std::string *addr = persona.EmailAddress ? &*persona.EmailAddress->EmailAddress : nullptr;
+				bool dup = addr && std::any_of(people.begin(), people.end(),
+				           [&](const tPersona &p) {
+				                   return p.EmailAddress && p.EmailAddress->EmailAddress &&
+				                          strcasecmp(p.EmailAddress->EmailAddress->c_str(), addr->c_str()) == 0;
+				           });
+				if (!dup)
+					people.emplace_back(std::move(persona));
+			}
+		}
+		if (msg.People) {
+			msg.TotalNumberOfPeopleInView = msg.People->size();
+			/*
+			 * Outlook Mac's autocomplete always requests a paged
+			 * view (IndexedPageItemView). Capturing Exchange shows
+			 * EXC always includes FirstMatchingRowIndex/
+			 * FirstLoadedRowIndex alongside
+			 * TotalNumberOfPeopleInView, even for a single-page
+			 * result. We do not implement actual paging, so both
+			 * are always the start of (and only) page.
+			 */
+			msg.FirstMatchingRowIndex = 0;
+			msg.FirstLoadedRowIndex = 0;
+		}
+	} catch (const mb_error &err) {
+		mFindPeopleResponse errdata(err);
+		return errdata;
+	}
+
+	msg.success();
+	return data;
+}
+
+/**
+ * @brief      Process CreateFolder
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mCreateFolderResponse execute(mCreateFolderRequest &&request, const context &ctx,
+    res_builder build_search)
+{
+	mCreateFolderResponse data;
+
+	sFolderSpec parent = ctx.resolveFolder(request.ParentFolderId.FolderId);
+	std::string dir = ctx.getDir(parent);
+	bool hasAccess = ctx.permissions(dir, parent.folderId) &
+	                 frightsCreateSubfolder;
+
+	for (const sFolder &folder : request.Folders) try {
+		if (!hasAccess)
+			throw mb_error::AccessDenied(E3191);
+		mCreateFolderResponseMessage msg;
+		const auto *sf = std::get_if<tSearchFolderType>(&folder);
+		msg.Folders.emplace_back(ctx.create(dir, parent, folder, build_search,
+			sf != nullptr ? sf->SearchParameters.get() : nullptr));
+		data.ResponseMessages.emplace_back(std::move(msg)).success();
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("CreateFolder", err));
+	}
+
+	return data;
+}
+
+static void updateOccRef(const context &ctx, const tItemId &refId,
+    uint32_t resp, bool send_message, std::optional<sOccurrenceId> &declinedOcc)
+{
+	sOccurrenceId oid(refId.Id.data(), refId.Id.size());
+	sFolderSpec pf = ctx.resolveFolder(oid);
+	std::string rdir = ctx.getDir(pf);
+	ctx.validate(rdir, oid);
+	auto rights = ctx.permissions(rdir, pf.folderId);
+	if (!(rights & frightsEditAny))
+		throw mb_error::AccessDenied(E3525);
+	/* The response is built from the content of the referenced item */
+	if (!(rights & frightsReadAny))
+		throw mb_error::AccessDenied(E3602);
+	ctx.assertCanReadPrivate(rdir, pf, rights, oid.messageId());
+	ctx.checkOccurrence(rdir, oid.messageId(), oid.basedate);
+	/* A declined occurrence goes once the reply is out */
+	if (resp == respDeclined && send_message) {
+		if (!(rights & frightsDeleteAny))
+			throw mb_error::AccessDenied(E3131);
+		declinedOcc.emplace(oid);
+		return;
+	}
+	uint64_t now = rop_util_current_nttime();
+	uint32_t busy = resp == respAccepted ? olBusy :
+	                resp == respTentative ? olTentative : olFree;
+	auto pid = [&](const PROPERTY_NAME &name) {
+		return ctx.getNamedPropId(rdir, name, true);
+	};
+	TAGGED_PROPVAL props[] = {
+		{PROP_TAG(PT_LONG, pid(NtResponseStatus)), &resp},
+		{PROP_TAG(PT_SYSTIME, pid(NtAppointmentReplyTime)), &now},
+		{PROP_TAG(PT_LONG, pid(NtBusyStatus)), &busy},
+	};
+	const TPROPVAL_ARRAY proplist{std::size(props), props};
+	ctx.updateOccurrence(rdir, pf.folderId, oid.messageId(),
+		oid.basedate, proplist, {});
+}
+
+/**
+ * @brief      Put the current ChangeKey of a message into its response item
+ *
+ * @param      ctx   Request context
+ * @param      dir   Store directory
+ * @param      mid   Message ID
+ * @param      item  Response item of the message
+ */
+static void refresh_changekey(const context &ctx, const std::string &dir,
+    uint64_t mid, sItem &item) try
+{
+	auto ck = ctx.getItemProp<const BINARY>(dir, mid, PR_CHANGE_KEY);
+	if (ck == nullptr)
+		return;
+	std::visit([&](auto &i) {
+		if constexpr (std::is_base_of_v<tItem, std::decay_t<decltype(i)>>)
+			if (i.ItemId)
+				i.ItemId->ChangeKey.emplace(ck);
+	}, item);
+} catch (const DispatchError &) {
+	/*
+	 * The mails are out, so keep the older ChangeKey rather than fail.
+	 * The client then needs to fetch the item again before an update.
+	 */
+}
+
+static void updateRef(const context &ctx, const tItemId &refId,
+    uint32_t resp, std::string &refDir, std::optional<sMessageEntryId> &refMid,
+    bool send_message, std::optional<sOccurrenceId> &declinedOcc,
+    std::optional<std::pair<std::string, uint64_t>> *calItem = nullptr,
+    uint32_t *calDate = nullptr)
+{
+	if (refId.type == tItemId::ID_OCCURRENCE)
+		return updateOccRef(ctx, refId, resp, send_message, declinedOcc);
+	ctx.assertIdType(refId.type, tItemId::ID_ITEM);
+	sMessageEntryId mid(refId.Id.data(), refId.Id.size());
+	sFolderSpec pf = ctx.resolveFolder(mid);
+	std::string rdir = ctx.getDir(pf);
+	ctx.validate(rdir, mid);
+	auto rights = ctx.permissions(rdir, pf.folderId);
+	if (!(rights & frightsEditAny))
+		throw mb_error::AccessDenied(E3526);
+	if (!(rights & frightsReadAny))
+		throw mb_error::AccessDenied(E3602);
+	ctx.assertCanReadPrivate(rdir, pf, rights, mid.messageId());
+	/* Accepting writes the meeting into the calendar of the same store */
+	if ((resp == respAccepted || resp == respTentative) &&
+	    pf.location == sFolderSpec::PRIVATE) {
+		auto cal = ctx.permissions(rdir, eid_t(1, PRIVATE_FID_CALENDAR));
+		if (!(cal & frightsOwner) &&
+		    (cal & (frightsCreate | frightsEditAny)) != (frightsCreate | frightsEditAny))
+			throw mb_error::AccessDenied(E3600);
+	}
+	const char *username = ctx.effectiveUser(pf);
+	/*
+	 * A delegate answering its copy acts for the principal, in the
+	 * principal's calendar, see MS-OXOCAL v22.1 §3.1.5.1. Check the rights
+	 * before anything is touched.
+	 */
+	std::optional<std::string> principal;
+	if (pf.location == sFolderSpec::PRIVATE) {
+		static constexpr proptag_t dtags[] = {
+			PR_DELEGATED_BY_RULE, PR_RCVD_REPRESENTING_ADDRTYPE,
+			PR_RCVD_REPRESENTING_EMAIL_ADDRESS,
+		};
+		principal = ctx.delegatePrincipal(ctx.getItemProps(rdir,
+		            mid.messageId(), dtags), *pf.target);
+	}
+	if (principal) {
+		ctx.checkPrincipalCalendar(*principal);
+		if (send_message)
+			ctx.validate_sendas_perms(*principal);
+	}
+	auto now   = context::construct<uint64_t>(rop_util_current_nttime());
+	auto rstat = context::construct<uint32_t>(resp);
+	uint32_t state = asfMeeting | asfReceived;
+	auto astat = context::construct<uint32_t>(state);
+	uint32_t busyValue = resp == respAccepted ? olBusy :
+	                     resp == respTentative ? olTentative : olFree;
+	auto bstat     = context::construct<uint32_t>(busyValue);
+	auto processed = context::construct<uint8_t>(1);
+	auto pidResp  = ctx.getNamedPropId(rdir, NtResponseStatus, true);
+	auto pidReply = ctx.getNamedPropId(rdir, NtAppointmentReplyTime, true);
+	auto pidState = ctx.getNamedPropId(rdir, NtAppointmentStateFlags, true);
+	auto pidBusy  = ctx.getNamedPropId(rdir, NtBusyStatus, true);
+	TAGGED_PROPVAL props[] = {
+		{PROP_TAG(PT_LONG, pidResp), rstat},
+		{PROP_TAG(PT_SYSTIME, pidReply), now},
+		{PROP_TAG(PT_LONG, pidState), astat},
+		{PROP_TAG(PT_LONG, pidBusy), bstat},
+		{PR_PROCESSED, processed},
+	};
+	TPROPVAL_ARRAY proplist{std::size(props), props};
+	auto cls = ctx.getItemProp<char>(rdir, mid.messageId(), PR_MESSAGE_CLASS);
+	/*
+	 * A declined Meeting object leaves the calendar once the reply is out.
+	 * For a delegate copy that is the principal's calendar only.
+	 */
+	std::optional<uint64_t> declinedCal;
+	std::string calDir = rdir;
+	bool isRequest = class_match_prefix(cls, "IPM.Schedule.Meeting.Request") == 0;
+	if (resp == respDeclined && send_message && calItem != nullptr &&
+	    pf.location == sFolderSpec::PRIVATE) {
+		uint64_t calFid = pf.folderId;
+		if (class_match_prefix(cls, "IPM.Appointment") == 0) {
+			if (pf.folderId != eid_t(1, PRIVATE_FID_DELETED_ITEMS))
+				declinedCal = mid.messageId();
+		} else if (isRequest) {
+			declinedCal = ctx.findMeetingObject(refId,
+			              principal ? &*principal : nullptr);
+			if (principal)
+				calDir = ctx.get_maildir(*principal);
+			calFid = eid_t(1, PRIVATE_FID_CALENDAR);
+		}
+		auto calRights = declinedCal ? ctx.permissions(calDir, calFid) : 0;
+		if (declinedCal && !(calRights & frightsDeleteAny))
+			throw mb_error::AccessDenied(E3131);
+		/* The response status is also written to the calendar item */
+		if (declinedCal && (calDir != rdir || *declinedCal != mid.messageId()) &&
+		    !(calRights & frightsEditAny))
+			throw mb_error::AccessDenied(E3603);
+	}
+	if (!ctx.setItemProps(rdir, username, mid.messageId(), proplist))
+		throw mb_error::ItemSave(E3409);
+	if (resp == respAccepted || resp == respTentative) {
+		auto cal = ctx.createCalendarItemFromMeetingRequest(refId, resp,
+		           principal ? &*principal : nullptr, calDate);
+		if (cal && calItem != nullptr)
+			calItem->emplace(principal ? ctx.get_maildir(*principal) : rdir, *cal);
+	}
+	if (declinedCal) {
+		if (calDir != rdir || *declinedCal != mid.messageId()) {
+			/* All but PR_PROCESSED, which is for the request */
+			auto cpid = [&](const PROPERTY_NAME &name) {
+				return ctx.getNamedPropId(calDir, name, true);
+			};
+			TAGGED_PROPVAL cprops[] = {
+				{PROP_TAG(PT_LONG, cpid(NtResponseStatus)), rstat},
+				{PROP_TAG(PT_SYSTIME, cpid(NtAppointmentReplyTime)), now},
+				{PROP_TAG(PT_LONG, cpid(NtAppointmentStateFlags)), astat},
+				{PROP_TAG(PT_LONG, cpid(NtBusyStatus)), bstat},
+			};
+			TPROPVAL_ARRAY calProps{std::size(cprops), cprops};
+			if (!ctx.setItemProps(calDir, username, *declinedCal, calProps))
+				throw mb_error::ItemSave(E3582);
+		}
+		calItem->emplace(calDir, *declinedCal);
+	}
+	if (pf.location == sFolderSpec::PRIVATE && rights & frightsDeleteAny &&
+	    isRequest) {
+		refDir = std::move(rdir);
+		refMid = std::move(mid);
+	}
+}
+
+/*
+ * Reply/forward and meeting response objects are treated the same way as a
+ * regular tMessage for persistence and sender identity purposes.
+ */
+static bool is_message_like(const sCreateItem &item)
+{
+	return std::holds_alternative<tMessage>(item) ||
+	       std::holds_alternative<tReplyToItem>(item) ||
+	       std::holds_alternative<tReplyAllToItem>(item) ||
+	       std::holds_alternative<tForwardItem>(item) ||
+	       std::holds_alternative<tAcceptItem>(item) ||
+	       std::holds_alternative<tTentativelyAcceptItem>(item) ||
+	       std::holds_alternative<tDeclineItem>(item);
+}
+
+/*
+ * Exchange keeps a SaveOnly message as a draft until it is sent. Importers
+ * opt out by setting PR_MESSAGE_FLAGS themselves.
+ */
+static bool client_sets_msgflags(const sCreateItem &item)
+{
+	auto &base = std::visit([](const auto &i) -> const tItem & {
+		if constexpr (std::is_base_of_v<tItem, std::decay_t<decltype(i)>>)
+			return i;
+		else
+			return i.Message;
+	}, item);
+	return base.IsDraft || std::any_of(base.ExtendedProperty.begin(),
+	       base.ExtendedProperty.end(), [](const tExtendedProperty &p) {
+	       	return p.propval.proptag == PR_MESSAGE_FLAGS;
+	       });
+}
+
+/*
+ * Folder for CreateItem when no SavedItemFolderId is given. Exchange keeps
+ * the copy of a sent message in Sent Items and an unsent one in Drafts.
+ * Calendar items, contacts and tasks go to their own default folder.
+ */
+static const char *default_folder(const sCreateItem &item,
+    const Enum::MessageDispositionType &disp)
+{
+	if (std::holds_alternative<tCalendarItem>(item))
+		return Enum::calendar;
+	if (std::holds_alternative<tContact>(item))
+		return Enum::contacts;
+	if (std::holds_alternative<tTask>(item))
+		return Enum::tasks;
+	if (is_message_like(item)) {
+		if (disp == Enum::SendAndSaveCopy)
+			return Enum::sentitems;
+		if (disp == Enum::SaveOnly)
+			return Enum::drafts;
+	}
+	return Enum::outbox;
+}
+
+/**
+ * @brief      Process CreateItem
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mCreateItemResponse execute(mCreateItemRequest &&request, const context &ctx)
+{
+	mCreateItemResponse data;
+
+	std::optional<sFolderSpec> savedFolder;
+	if (request.SavedItemFolderId)
+		savedFolder = ctx.resolveFolder(request.SavedItemFolderId->FolderId);
+
+	if (!request.MessageDisposition)
+		request.MessageDisposition = Enum::SaveOnly;
+	if (!request.SendMeetingInvitations)
+		request.SendMeetingInvitations = Enum::SendToNone;
+	bool send_message = request.MessageDisposition == Enum::SendOnly ||
+	                    request.MessageDisposition == Enum::SendAndSaveCopy;
+
+	data.ResponseMessages.reserve(request.Items.size());
+	for (sCreateItem &item : request.Items) try {
+		auto targetFolder = savedFolder;
+		if (!targetFolder)
+			targetFolder = ctx.resolveFolder(tDistinguishedFolderId(
+			               default_folder(item, *request.MessageDisposition)));
+		std::string dir = ctx.getDir(*targetFolder);
+		if (!(ctx.permissions(dir, targetFolder->folderId) &
+		    (frightsOwner | frightsCreate)))
+			throw mb_error::AccessDenied(E3130);
+
+		if (auto srr = std::get_if<tSuppressReadReceipt>(&item)) {
+			/* Response object, nothing is stored or sent */
+			if (srr->ReferenceItemId)
+				ctx.suppressReadReceipt(*srr->ReferenceItemId);
+			data.ResponseMessages.emplace_back().success();
+			continue;
+		}
+		if (auto ccl = std::get_if<tCancelCalendarItem>(&item)) {
+			/* Response object, the cancellation is built from the meeting */
+			if (ccl->ReferenceItemId)
+				ctx.cancelCalendarItem(*ccl->ReferenceItemId,
+					request.MessageDisposition == Enum::SendAndSaveCopy);
+			data.ResponseMessages.emplace_back().success();
+			continue;
+		}
+
+		if (auto remove = std::get_if<tRemoveItem>(&item)) {
+			/* Response object: nothing is stored and nothing is sent */
+			if (remove->ReferenceItemId)
+				ctx.removeMeetingCancellation(*remove->ReferenceItemId);
+			data.ResponseMessages.emplace_back().success();
+			continue;
+		}
+
+		mCreateItemResponseMessage msg;
+		bool isMessageLike = is_message_like(item);
+		bool persist = !(isMessageLike && request.MessageDisposition == Enum::SendOnly);
+
+		auto content = ctx.toContent(dir, *targetFolder, item, persist);
+
+		if (isMessageLike &&
+		    request.MessageDisposition == Enum::SaveOnly &&
+		    !client_sets_msgflags(item)) {
+			auto flags = content->proplist.get<uint32_t>(PR_MESSAGE_FLAGS);
+			uint32_t newFlags = (flags != nullptr ? *flags : 0) | MSGFLAG_UNSENT;
+			if (content->proplist.set(PR_MESSAGE_FLAGS, &newFlags) == ecServerOOM)
+				throw mb_error::NotEnoughMemory(E3358);
+		}
+
+		if (isMessageLike &&
+		    request.MessageDisposition == Enum::SaveOnly &&
+		    !content->proplist.has(PR_SENT_REPRESENTING_EMAIL_ADDRESS)) {
+			/*
+			 * Only fall back to the mailbox owner's default
+			 * identity if the client did not already supply one.
+			 */
+			const char *sender = ctx.effectiveUser(*targetFolder);
+			if (sender == nullptr || *sender == '\0')
+				sender = ctx.auth_info().username;
+
+			if (sender != nullptr && *sender != '\0') {
+				content->proplist.set(PR_SENT_REPRESENTING_ADDRTYPE, "SMTP");
+				content->proplist.set(PR_SENDER_ADDRTYPE, "SMTP");
+				content->proplist.set(PR_SENT_REPRESENTING_EMAIL_ADDRESS, sender);
+				content->proplist.set(PR_SENDER_EMAIL_ADDRESS, sender);
+				content->proplist.set(PR_SENT_REPRESENTING_SMTP_ADDRESS, sender);
+				content->proplist.set(PR_SENDER_SMTP_ADDRESS, sender);
+				content->proplist.set(PR_SENT_REPRESENTING_NAME, sender);
+				content->proplist.set(PR_SENDER_NAME, sender);
+			}
+		}
+
+		bool isResponse = std::holds_alternative<tAcceptItem>(item) ||
+		                  std::holds_alternative<tTentativelyAcceptItem>(item) ||
+		                  std::holds_alternative<tDeclineItem>(item);
+		/* Responses carry the attendee identity, see sendMeetingResponse */
+		if (isMessageLike && !isResponse && send_message)
+			ctx.stampSubmitIdentity(dir, *content);
+		if (send_message || (std::holds_alternative<tCalendarItem>(item) &&
+		    request.SendMeetingInvitations != Enum::SendToNone))
+			ctx.validate_sendas_perms(*content);
+
+		const tItemId *responseRef = nullptr;
+		if (auto acc = std::get_if<tAcceptItem>(&item))
+			responseRef = acc->ReferenceItemId ?
+			              &*acc->ReferenceItemId : nullptr;
+		else if (auto tent = std::get_if<tTentativelyAcceptItem>(&item))
+			responseRef = tent->ReferenceItemId ?
+			              &*tent->ReferenceItemId : nullptr;
+		else if (auto dec = std::get_if<tDeclineItem>(&item))
+			responseRef = dec->ReferenceItemId ?
+			              &*dec->ReferenceItemId : nullptr;
+		if (send_message && responseRef != nullptr) {
+			auto refFolder = ctx.resolveFolder(sMessageEntryId(
+			                 responseRef->Id.data(), responseRef->Id.size()));
+			if (refFolder.location == sFolderSpec::PRIVATE)
+				ctx.validate_sendas_perms(*refFolder.target);
+		}
+
+		std::optional<sMessageEntryId> refMid;
+		std::string refDir;
+		std::optional<sOccurrenceId> declinedOcc;
+		std::optional<std::pair<std::string, uint64_t>> calItem;
+		uint32_t calDate = 0;
+		if (auto acc = std::get_if<tAcceptItem>(&item)) {
+			if (acc->ReferenceItemId)
+				updateRef(ctx, *acc->ReferenceItemId,
+				          respAccepted, refDir, refMid,
+				          send_message, declinedOcc, &calItem, &calDate);
+		} else if (auto tent = std::get_if<tTentativelyAcceptItem>(&item)) {
+			if (tent->ReferenceItemId)
+				updateRef(ctx, *tent->ReferenceItemId,
+				          respTentative, refDir, refMid,
+				          send_message, declinedOcc, &calItem, &calDate);
+		} else if (auto dec = std::get_if<tDeclineItem>(&item)) {
+			if (dec->ReferenceItemId)
+				updateRef(ctx, *dec->ReferenceItemId,
+				          respDeclined, refDir, refMid,
+				          send_message, declinedOcc, &calItem);
+		}
+		if (isResponse) {
+			bool sent = responseRef != nullptr &&
+			            ctx.sendMeetingResponse(*responseRef,
+			            *content, send_message);
+			/* Keep no copy of a response that was not sent */
+			if (send_message && !sent)
+				persist = false;
+		}
+		/*
+		 * Exchange returns the calendar item of the attendee along with
+		 * the response. macOS Calendar keys its event to the first item.
+		 */
+		if (calItem) {
+			uint64_t calFid = eid_t(1, PRIVATE_FID_CALENDAR);
+			/* A declined one is returned from Deleted Items */
+			if (std::holds_alternative<tDeclineItem>(item)) {
+				auto eid = ctx.getItemEntryId(calItem->first, calItem->second);
+				auto bin = static_cast<const BINARY *>(eid.pvalue);
+				sMessageEntryId calMeid(bin->pb, bin->cb);
+				calFid = eid_t(1, PRIVATE_FID_DELETED_ITEMS);
+				calItem->second = ctx.moveCopyItem(calItem->first,
+				                  calMeid, calFid, false);
+			}
+			sShape calShape;
+			calShape.add(PR_ENTRYID, sShape::FL_FIELD).add(PR_CHANGE_KEY, sShape::FL_FIELD).add(PR_MESSAGE_CLASS);
+			/* The CalendarItemType of a series is derived from these */
+			calShape.add(NtAppointmentRecur, PT_BINARY, sShape::FL_FIELD)
+			        .add(NtRecurring, PT_BOOLEAN, sShape::FL_FIELD)
+			        .add(NtExceptionReplaceTime, PT_SYSTIME, sShape::FL_FIELD);
+			/* For one occurrence, Exchange returns that occurrence */
+			if (calDate != 0) {
+				/* The occurrence times need the series start and zone */
+				calShape.add(PR_START_DATE, sShape::FL_FIELD)
+				        .add(NtAppointmentTimeZoneDefinitionRecur, PT_BINARY);
+				msg.Items.emplace_back(ctx.loadOccurrence(calItem->first,
+					calFid, calItem->second, calDate, calShape));
+			} else
+				msg.Items.emplace_back(ctx.loadItem(calItem->first,
+					calFid, calItem->second, calShape));
+		}
+		/* Exchange moves an answered request to Deleted Items */
+		if (refMid)
+			ctx.moveCopyItem(refDir, *refMid, eid_t(1, PRIVATE_FID_DELETED_ITEMS), false);
+		if (declinedOcc) {
+			sFolderSpec pf = ctx.resolveFolder(*declinedOcc);
+			ctx.deleteOccurrence(ctx.getDir(pf), pf.folderId,
+				declinedOcc->messageId(), declinedOcc->basedate);
+		}
+		if (isMessageLike &&
+		    request.MessageDisposition == Enum::SendAndSaveCopy) {
+			auto flags = content->proplist.get<uint32_t>(PR_MESSAGE_FLAGS);
+			if (flags != nullptr)
+				*flags &= ~(MSGFLAG_SUBMITTED | MSGFLAG_UNSENT);
+			content->proplist.set(PR_READ, &byte_value_one);
+		}
+		/*
+		 * Like Exchange, keep the delivery time a client gives and
+		 * default it to now. Sending stamps the submit time over the
+		 * one the client gave, which also becomes the Date header.
+		 */
+		auto now = context::construct<uint64_t>(rop_util_current_nttime());
+		if (!content->proplist.has(PR_MESSAGE_DELIVERY_TIME) &&
+		    content->proplist.set(PR_MESSAGE_DELIVERY_TIME, now) == ecServerOOM)
+			throw mb_error::NotEnoughMemory(E3358);
+		if ((send_message && isMessageLike) ||
+		    !content->proplist.has(PR_CLIENT_SUBMIT_TIME))
+			if (content->proplist.set(PR_CLIENT_SUBMIT_TIME, now) == ecServerOOM)
+				throw mb_error::NotEnoughMemory(E3358);
+		static constexpr uint32_t normal = IMPORTANCE_NORMAL;
+		if (!content->proplist.has(PR_IMPORTANCE) &&
+		    content->proplist.set(PR_IMPORTANCE, &normal) == ecServerOOM)
+			throw mb_error::NotEnoughMemory(E3358);
+		/* Send first so that a failed send leaves no copy behind */
+		if (isMessageLike && !isResponse && send_message)
+			ctx.send(dir, 0, *content);
+		if (persist) {
+			/* Exchange returns the IDs of attachments it was given */
+			bool atts = std::visit([](const auto &i) {
+				if constexpr (std::is_base_of_v<tItem, std::decay_t<decltype(i)>>)
+					return i.Attachments.has_value();
+				else
+					return false;
+			}, item);
+			msg.Items.emplace_back(ctx.create(dir, *targetFolder, *content, atts));
+		}
+		/* Like Exchange, only save an appointment without attendees */
+		bool cal_invite = std::holds_alternative<tCalendarItem>(item) &&
+		                  ctx.has_rcpt_address(*content);
+		if (cal_invite &&
+		    request.SendMeetingInvitations == Enum::SendToAllAndSaveCopy) {
+			sFolderSpec sentitems = ctx.resolveFolder(tDistinguishedFolderId(Enum::sentitems));
+			uint64_t newMid;
+			if (!ctx.be().exmdb.allocate_message_id(dir.c_str(),
+				sentitems.folderId, &newMid))
+				throw mb_error::InternalServerError(E3424);
+			BOOL result;
+			auto messageId = *content->proplist.get<const uint64_t>(PidTagMid);
+			if (!ctx.be().exmdb.movecopy_message(dir.c_str(), CP_ACP,
+				messageId, sentitems.folderId, newMid, false, &result)
+				|| !result)
+				throw mb_error::InternalServerError(E3427);
+			const char* username = ctx.effectiveUser(sentitems);
+			TAGGED_PROPVAL props[] = {
+				{PR_MESSAGE_CLASS, deconst("IPM.Schedule.Meeting.Request")},
+				{PR_RESPONSE_REQUESTED, deconst(&byte_value_one)},
+				{PR_CLIENT_SUBMIT_TIME, now},
+				{PR_MESSAGE_DELIVERY_TIME, now},
+			};
+			TPROPVAL_ARRAY proplist{std::size(props), props};
+			if (!ctx.setItemProps(dir, username, newMid, proplist))
+				throw mb_error::ItemSave(E3410);
+			MESSAGE_CONTENT *sendcontent = nullptr;
+			if (!ctx.be().exmdb.read_message(dir.c_str(),
+				username, CP_ACP, newMid, &sendcontent)
+				|| sendcontent == nullptr)
+				throw mb_error::ItemNotFound(E3391);
+			ctx.send(dir, messageId, *sendcontent);
+			/* Exchange reports MeetingRequestWasSent from now on */
+			ctx.markInvited(dir, *targetFolder, messageId);
+			if (!msg.Items.empty())
+				refresh_changekey(ctx, dir, messageId, msg.Items.back());
+		}
+		if (cal_invite &&
+		    request.SendMeetingInvitations == Enum::SendOnlyToAll) {
+			content->proplist.set(PR_MESSAGE_CLASS, "IPM.Schedule.Meeting.Request");
+			content->proplist.set(PR_CLIENT_SUBMIT_TIME, now);
+			content->proplist.set(PR_MESSAGE_DELIVERY_TIME, now);
+			ctx.send(dir, 0, *content);
+		}
+		msg.success();
+		data.ResponseMessages.emplace_back(std::move(msg));
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("CreateItem", err, false));
+	}
+	return data;
+}
+
+/**
+ * @brief      Process CreateAttachment
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mCreateAttachmentResponse execute(mCreateAttachmentRequest &&request, const context &ctx)
+{
+	mCreateAttachmentResponse data;
+	try {
+		ctx.assertIdType(request.ParentItemId.type, tFolderId::ID_ITEM);
+		sMessageEntryId mid(request.ParentItemId.Id.data(), request.ParentItemId.Id.size());
+		sFolderSpec parentFolder = ctx.resolveFolder(mid);
+		std::string dir = ctx.getDir(parentFolder);
+		ctx.validate(dir, mid);
+		// XXX: Permission check is wrong; we must check whether message can be modified
+		auto rights = ctx.permissions(dir, parentFolder.folderId);
+		if (!(rights & frightsEditAny))
+			throw mb_error::AccessDenied(E3190);
+		ctx.assertCanReadPrivate(dir, parentFolder, rights, mid.messageId());
+
+		for (const tFileAttachment &att : request.Attachments) try {
+			auto mInst = ctx.be().loadCurrentMessageInstance(dir,
+			             parentFolder.folderId, mid.messageId());
+			uint32_t aInstId = 0, aNum = 0;
+			if (!ctx.be().exmdb.create_attachment_instance(dir.c_str(),
+			    mInst->instanceId, &aInstId, &aNum))
+				throw mb_error::ItemSave(E3094);
+
+			static constexpr uint32_t rendpos = UINT32_MAX;
+			mapitime_t modtime = rop_util_current_nttime();
+			const TAGGED_PROPVAL initProps[] = {
+				{PR_ATTACH_NUM, &aNum},
+				{PR_RENDERING_POSITION, deconst(&rendpos)},
+				{PR_CREATION_TIME, &modtime},
+				{PR_LAST_MODIFICATION_TIME, &modtime},
+			};
+			const TPROPVAL_ARRAY initList = {std::size(initProps), deconst(initProps)};
+			PROBLEM_ARRAY initProblems;
+			if (!ctx.be().exmdb.set_instance_properties(dir.c_str(),
+			    aInstId, &initList, &initProblems))
+				throw mb_error::ItemSave(E3429);
+
+			ATTACHMENT_CONTENT ac{};
+			auto props = att.props();
+			ac.proplist.count = props.size();
+			ac.proplist.ppropval = props.data();
+			ac.pembedded = nullptr;
+			PROBLEM_ARRAY problems;
+			if (!ctx.be().exmdb.write_attachment_instance(dir.c_str(),
+			    aInstId, &ac, false, &problems))
+				throw mb_error::ItemSave(E3430);
+			ec_error_t err;
+			if (!ctx.be().exmdb.flush_instance(dir.c_str(),
+			    aInstId, &err) || err != ecSuccess)
+				throw mb_error::ItemSave(E3431);
+			ctx.stampInstance(dir, mid.messageId(), mInst->instanceId);
+			if (!ctx.be().exmdb.flush_instance(dir.c_str(),
+			    mInst->instanceId, &err) || err != ecSuccess)
+				throw mb_error::ItemSave(E3476);
+
+			mCreateAttachmentResponseMessage msg;
+			sAttachmentId aid(ctx.getItemEntryId(dir, mid.messageId()), aNum);
+			msg.Attachments.emplace_back(ctx.loadAttachment(dir, aid));
+			msg.success();
+			data.ResponseMessages.emplace_back(std::move(msg));
+		} catch (const mb_error &err) {
+			data.ResponseMessages.emplace_back(err);
+		} catch (const DispatchError &err) {
+			data.ResponseMessages.emplace_back(storeFailure("CreateAttachment", err));
+		}
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("CreateAttachment", err));
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Process DeleteAttachment
+ *
+ * Delete one or more attachments from existing items.
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mDeleteAttachmentResponse execute(mDeleteAttachmentRequest &&request, const context &ctx)
+{
+	mDeleteAttachmentResponse data;
+	data.ResponseMessages.reserve(request.AttachmentIds.size());
+	for (const tRequestAttachmentId &raid : request.AttachmentIds) try {
+		sAttachmentId aid(raid.Id.data(), raid.Id.size());
+		sFolderSpec parentFolder = ctx.resolveFolder(aid);
+		std::string dir = ctx.getDir(parentFolder);
+		ctx.validate(dir, aid);
+		// XXX: Permission check is wrong; we must check whether message can be modified
+		auto rights = ctx.permissions(dir, parentFolder.folderId);
+		if (!(rights & frightsEditAny))
+			throw mb_error::AccessDenied(E3444);
+		ctx.assertCanReadPrivate(dir, parentFolder, rights, aid.messageId());
+
+		auto mInst = ctx.be().loadCurrentMessageInstance(dir,
+		             parentFolder.folderId, aid.messageId(), true);
+		if (!ctx.be().exmdb.delete_message_instance_attachment(dir.c_str(),
+		    mInst->instanceId, aid.attachment_num))
+			throw mb_error::ItemSave(E3432);
+		ctx.stampInstance(dir, aid.messageId(), mInst->instanceId);
+		ec_error_t err;
+		if (!ctx.be().exmdb.flush_instance(dir.c_str(),
+		    mInst->instanceId, &err) || err != ecSuccess)
+			throw mb_error::ItemSave(E3433);
+		/*
+		 * Keep the message instance. A reload would renumber the
+		 * attachments and shift the AttachmentIds the client holds.
+		 */
+		ctx.be().unloadAttachmentInstance(dir, aid.messageId(),
+			aid.attachment_num);
+
+		static constexpr proptag_t propids[] = {PR_ENTRYID, PR_CHANGE_KEY};
+		static constexpr PROPTAG_ARRAY proptags = {std::size(propids), deconst(propids)};
+		TPROPVAL_ARRAY props = ctx.getItemProps(dir, aid.messageId(), proptags);
+		auto entryId   = props.get<const BINARY>(PR_ENTRYID);
+		auto changeKey = props.get<const BINARY>(PR_CHANGE_KEY);
+
+		mDeleteAttachmentResponseMessage msg;
+		if(entryId && changeKey) {
+			auto &rootItemId = msg.RootItemId.emplace();
+			rootItemId.RootItemId = sMessageEntryId(entryId->pv, entryId->cb).serialize();
+			rootItemId.RootItemChangeKey = sBase64Binary(changeKey);
+		}
+		msg.success();
+		data.ResponseMessages.emplace_back(std::move(msg));
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("DeleteAttachment", err));
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Process DeleteFolder
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mDeleteFolderResponse execute(mDeleteFolderRequest &&request, const context &ctx)
+{
+	static constexpr proptag_t parentFidTag = PidTagParentFolderId;
+	static constexpr PROPTAG_ARRAY parentTags = {1, deconst(&parentFidTag)};
+
+	mDeleteFolderResponse data;
+	data.ResponseMessages.reserve(request.FolderIds.size());
+
+	for (const sFolderId &folderId : request.FolderIds) try {
+		sFolderSpec folder = ctx.resolveFolder(folderId);
+		if (folder.isDistinguished())
+			throw mb_error::DeleteDistinguishedFolder(E3156);
+		std::string dir = ctx.getDir(folder);
+		TPROPVAL_ARRAY parentProps = ctx.getFolderProps(dir, folder.folderId, parentTags);
+		auto parentFolderId = parentProps.get<const uint64_t>(parentFidTag);
+		if (!parentFolderId)
+			throw DispatchError(E3166);
+		sFolderSpec parentFolder = folder;
+		parentFolder.folderId = *parentFolderId;
+
+		if (request.DeleteType == Enum::MoveToDeletedItems) {
+			if (folder.location == folder.PUBLIC)
+				throw mb_error::MoveCopyFailed(E3158);
+			uint32_t accountId = ctx.getAccountId(ctx.auth_info().username, false);
+			uint64_t newParentId = eid_t(1, PRIVATE_FID_DELETED_ITEMS);
+			ctx.moveCopyFolder(dir, folder, newParentId, accountId, false);
+		} else {
+			if (!(ctx.permissions(dir, folder.folderId) & frightsOwner))
+				throw mb_error::AccessDenied(E3573);
+			bool hard = request.DeleteType == Enum::HardDelete;
+			/* exmdb only deletes empty folders, Exchange takes the content along */
+			uint32_t flags = DEL_MESSAGES | DEL_FOLDERS | DEL_ASSOCIATED |
+			                 (hard ? DELETE_HARD_DELETE : 0);
+			BOOL partial;
+			if (!ctx.be().exmdb.empty_folder(dir.c_str(), CP_ACP,
+			    ctx.effectiveUser(folder), folder.folderId, flags,
+			    &partial) || partial)
+				throw mb_error::CannotDeleteObject(E3574);
+			BOOL result;
+			if (!ctx.be().exmdb.delete_folder(dir.c_str(), CP_ACP,
+			    folder.folderId, hard ? TRUE : false, &result) || !result)
+				throw mb_error::CannotDeleteObject(E3165);
+		}
+		data.ResponseMessages.emplace_back().success();
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("DeleteFolder", err));
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Process DeleteItem
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mDeleteItemResponse execute(mDeleteItemRequest &&request, const context &ctx)
+{
+	mDeleteItemResponse data;
+	data.ResponseMessages.reserve(request.ItemIds.size());
+	auto &exmdb = ctx.be().exmdb;
+
+	for (const auto &id : request.ItemIds) try {
+		tItemId itemId = id.itemId();
+		sMessageEntryId meid(itemId.Id.data(), itemId.Id.size());
+		sFolderSpec parent = ctx.resolveFolder(meid);
+		std::string dir = ctx.getDir(parent);
+		ctx.validate(dir, meid);
+		auto rights = ctx.permissions(dir, parent.folderId);
+		if (!(rights & frightsDeleteAny))
+			throw mb_error::AccessDenied(E3131);
+		ctx.assertCanReadPrivate(dir, parent, rights, meid.messageId());
+
+		std::optional<uint32_t> basedate;
+		if (auto occ = std::get_if<tOccurrenceItemId>(&id.asVariant())) {
+			basedate = ctx.resolveOccurrenceIndex(dir,
+			           meid.messageId(), occ->InstanceIndex);
+		} else if (itemId.type == tItemId::ID_OCCURRENCE) {
+			basedate = sOccurrenceId(itemId.Id.data(),
+			           itemId.Id.size()).basedate;
+			ctx.checkOccurrence(dir, meid.messageId(), *basedate);
+		}
+
+		if (request.SendMeetingCancellations &&
+		    *request.SendMeetingCancellations != Enum::SendToNone &&
+		    (basedate || itemId.type == tItemId::ID_ITEM) &&
+		    ctx.isOrganizer(dir, meid.messageId()))
+			ctx.sendMeetingCancellation(dir, meid, parent,
+				*request.SendMeetingCancellations == Enum::SendToAllAndSaveCopy,
+				basedate);
+
+		if (basedate) {
+			ctx.deleteOccurrence(dir, parent.folderId,
+				meid.messageId(), *basedate);
+			data.ResponseMessages.emplace_back().success();
+		} else if (request.DeleteType == Enum::MoveToDeletedItems) {
+			uint64_t newMid = 0;
+			if (!exmdb.allocate_message_id(dir.c_str(), parent.folderId, &newMid))
+				throw mb_error::MoveCopyFailed(E3425);
+
+			sFolderSpec deletedItems = ctx.resolveFolder(tDistinguishedFolderId(Enum::deleteditems));
+			BOOL result = false;
+			if (!exmdb.movecopy_message(dir.c_str(), CP_ACP,
+			    meid.messageId(), deletedItems.folderId, newMid,
+			    TRUE, &result) || !result)
+				throw mb_error::MoveCopyFailed(E3133);
+
+			data.ResponseMessages.emplace_back().success();
+		} else {
+			auto eid = meid.messageId();
+			auto fid = meid.folderId();
+			BOOL hardDelete = request.DeleteType == Enum::HardDelete ? TRUE : false;
+			BOOL partial = false;
+			if (!ctx.be().exmdb.delete_messages(dir.c_str(),
+			    CP_ACP, ctx.effectiveUser(parent), fid, {&eid, 1},
+			    hardDelete, &partial) || partial)
+				throw mb_error::CannotDeleteObject(E3134);
+
+			data.ResponseMessages.emplace_back().success();
+		}
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("DeleteItem", err));
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Process EmptyFolder
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mEmptyFolderResponse execute(mEmptyFolderRequest &&request, const context &ctx)
+{
+	mEmptyFolderResponse data;
+	data.ResponseMessages.reserve(request.FolderIds.size());
+
+	if (request.DeleteType == Enum::MoveToDeletedItems)
+		throw DispatchError(E3181);
+	uint32_t deleteFlags = DEL_MESSAGES | DEL_ASSOCIATED;
+	deleteFlags |= (request.DeleteType == Enum::HardDelete ? DELETE_HARD_DELETE : 0) |
+	               (request.DeleteSubFolders ? DEL_FOLDERS : 0);
+	for (const sFolderId &folderId : request.FolderIds) try {
+		sFolderSpec folder = ctx.resolveFolder(folderId);
+		std::string dir = ctx.getDir(folder);
+		if (!(ctx.permissions(dir, folder.folderId) & frightsDeleteAny))
+			throw mb_error::AccessDenied(E3179);
+		const char* username = ctx.effectiveUser(folder);
+		BOOL partial;
+		if (!ctx.be().exmdb.empty_folder(dir.c_str(), CP_ACP,
+		    username, folder.folderId, deleteFlags, &partial) || partial)
+			throw mb_error::CannotEmptyFolder(E3180);
+		data.ResponseMessages.emplace_back().success();
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("EmptyFolder", err));
+	}
+
+	return data;
+}
+
+/**
+ * Return a resolver object that translates SMTP addresses to ESSDNs, for use
+ * with restrictions/evaluations.
+ */
+static sGetEssdn essdnResolver(const context &ctx)
+{
+	return [&ctx](const char *addr) {
+		std::string essdn;
+		if (cvt_username_to_essdn(addr, ctx.be().x500_org_name.c_str(),
+		    mysql_adaptor_get_user_ids, mysql_adaptor_get_domain_ids,
+		    essdn) != ecSuccess)
+			essdn.clear();
+		return essdn;
+	};
+}
+
+/**
+ * List the subfolders of a folder.
+ *
+ * @ctx:         Request context
+ * @q:           Query
+ * @shape:       Requested folder shape
+ * @tableFlags:  Flags for the hierarchy table
+ * @paging:      SOAP paging view or nullptr
+ * @attr:        Paging attributes of the SOAP response or nullptr
+ *
+ * A SOAP paging view replaces the offset of the query, because its offset
+ * can depend on the row count. Its response attributes are filled in.
+ * Returns folders in the requested range.
+ */
+folder_result find_folders(const context &ctx, const folder_query &q,
+    sShape &shape, uint8_t tableFlags, const tBasePagingType *paging,
+    tFindResponsePagingAttributes *attr)
+{
+	auto &exmdb = ctx.be().exmdb;
+	const sFolderSpec &folder = q.parent;
+	std::string dir = ctx.getDir(folder);
+	if (!(itemRights(ctx, dir, folder.folderId) & (frightsVisible | fbRights)))
+		throw mb_error::AccessDenied(E3218);
+
+	/* Named properties differ per store */
+	sGetNameId getId = [&](const PROPERTY_NAME &name) { return ctx.getNamedPropId(dir, name); };
+	const RESTRICTION *res = q.restriction != nullptr ?
+	                         q.restriction(q.arg, getId, {}) : nullptr;
+	uint32_t tableId = 0, rowCount = 0;
+	const char *username = ctx.effectiveUser(folder);
+	if (!exmdb.load_hierarchy_table(dir.c_str(), folder.folderId,
+	    username, tableFlags, res, &tableId, &rowCount))
+		throw mb_error::FolderPropertyRequestFailed(E3219);
+	auto unloadTable = HX::make_scope_exit([&, tableId]{exmdb.unload_table(dir.c_str(), tableId);});
+	folder_result out;
+	if (!rowCount) {
+		if (paging != nullptr)
+			paging->update(*attr, 0, 0);
+		return out;
+	}
+	ctx.getNamedTags(dir, shape);
+
+	PROPTAG_ARRAY tags = shape.proptags();
+	TARRAY_SET table{};
+	uint32_t offset  = std::min(paging != nullptr ? paging->offset(rowCount) : q.offset, rowCount);
+	uint32_t results = rowCount - offset;
+	if (q.limit)
+		results = std::min(q.limit, results);
+	if (!exmdb.query_table(dir.c_str(), ctx.auth_info().username,
+	    CP_UTF8, tableId, tags, offset, results, &table))
+		throw mb_error::InternalServerError(E3608);
+	out.folders.reserve(results);
+
+	for (const TPROPVAL_ARRAY &props : table) {
+		shape.clean();
+		shape.properties(props);
+		sFolder &child = out.folders.emplace_back(tBaseFolderType::create(shape));
+		const auto &fid = std::visit([](auto &&f) STATIC_IN_CXX23 -> std::optional<tFolderId> & {
+		                  	return f.FolderId;
+		                  }, child);
+		if (shape.special && fid)
+			std::visit([&](auto &f) {
+				ctx.loadSpecial(dir, sFolderEntryId(fid->Id.data(),
+					fid->Id.size()).folderId(), f, shape.special);
+			}, child);
+	}
+	if (paging != nullptr)
+		paging->update(*attr, results, rowCount);
+	out.last  = results + offset >= rowCount;
+	out.total = rowCount;
+	return out;
+}
+
+/**
+ * List the subfolders of a folder
+ *
+ * @ctx:    Request context
+ * @q:      Query
+ * @shape:  Requested folder shape
+ *
+ * Returns folders in the requested range.
+ */
+folder_result find_folders(const context &ctx, const folder_query &q,
+    sShape &shape)
+{
+	return find_folders(ctx, q, shape, q.deep ? TABLE_FLAG_DEPTH : 0,
+	       nullptr, nullptr);
+}
+
+/**
+ * @brief      Reload binary row values that exmdb clamped to 510 bytes
+ *
+ * @param      ctx    Request context
+ * @param      dir    Store directory
+ * @param      props  Table row
+ */
+static void unclamp_binaries(const context &ctx, const std::string &dir,
+    TPROPVAL_ARRAY &props)
+{
+	std::vector<proptag_t> tags;
+	for (const auto &pv : props)
+		if (PROP_TYPE(pv.proptag) == PT_BINARY &&
+		    static_cast<const BINARY *>(pv.pvalue)->cb == 510)
+			tags.emplace_back(pv.proptag);
+	if (tags.empty())
+		return;
+	auto eid = props.get<const BINARY>(PR_ENTRYID);
+	if (eid == nullptr)
+		return;
+	sMessageEntryId meid(eid->pb, eid->cb);
+	for (const auto &pv : ctx.getItemProps(dir, meid.messageId(), tags))
+		if (auto tp = props.find(pv.proptag))
+			tp->pvalue = pv.pvalue;
+}
+
+/**
+ * List the items of a folder
+ *
+ * @ctx:     Request context
+ * @q:       Query
+ * @shape:   Requested item shape
+ * @paging:  SOAP paging view or nullptr
+ * @attr:    Paging attributes of the SOAP response or nullptr
+ *
+ * A SOAP paging view replaces the offset of the query, because its offset
+ * can depend on the row count. It applies to table rows, also with a
+ * calendar view. The restriction builder of such a caller supplies the
+ * window restriction of a calendar view. The response attributes of the
+ * view are filled in. Returns items in the requested range.
+ */
+find_result find_items(const context &ctx, const find_query &q,
+    sShape &shape, const tBasePagingType *paging,
+    tFindResponsePagingAttributes *attr)
+{
+	shape.special &= ~sShape::AssociatedCalendarItemId;
+	shape.x500Org  = ctx.be().x500_org_name.c_str();
+	auto &exmdb    = ctx.be().exmdb;
+	/*
+	 * A calendar view must report the individual occurrences of a series
+	 * rather than the series itself. Therefore, recurring masters are
+	 * expanded below. Other queries keep returning rows verbatim.
+	 */
+	bool calView     = q.calendar_view.has_value();
+	time_t viewStart = calView ? q.calendar_view->first : 0;
+	time_t viewEnd   = calView ? q.calendar_view->second : std::numeric_limits<time_t>::max();
+
+	const sFolderSpec &folder = q.folder;
+	std::string dir = ctx.getDir(folder);
+	auto rights = itemRights(ctx, dir, folder.folderId);
+	if (!(rights & itemReadRights))
+		throw mb_error::AccessDenied(E3244);
+
+	/* Such a table spans the store and ignores folder rights */
+	if (q.table_flags & TABLE_FLAG_CONVERSATIONMEMBERS && !ctx.actsAsOwner(dir))
+		throw mb_error::AccessDenied(E3628);
+	ctx.restrictShape(dir, folder, rights, shape);
+
+	/* Named properties differ per store */
+	sGetNameId getId = [&](const PROPERTY_NAME &name) { return ctx.getNamedPropId(dir, name); };
+	auto res = q.restriction != nullptr ?
+		q.restriction(q.arg, getId, essdnResolver(ctx)) : nullptr;
+	if (calView && paging == nullptr) {
+		/* Zero and the maximum leave that side of the window open */
+		std::optional<sTimePoint> start, end;
+		if (viewStart > 0)
+			start = sTimePoint::fromNT(rop_util_unix_to_nttime(viewStart));
+		if (viewEnd < std::numeric_limits<time_t>::max())
+			end = sTimePoint::fromNT(rop_util_unix_to_nttime(viewEnd));
+		res = tRestriction::all(res, tCalendarView::window(start ? &*start : nullptr,
+		      end ? &*end : nullptr, getId));
+	}
+	auto sort = q.sort != nullptr ? q.sort(q.arg, getId) : nullptr;
+
+	/* Table of the private items, see limitQuery */
+	const RESTRICTION *privRes = nullptr;
+	SORTORDER_SET *privSort;
+	bool split = limitQuery(shape, res, sort, privSort);
+	if (split) {
+		auto copy = res != nullptr ? context::construct<RESTRICTION>(*res) : nullptr;
+		privRes = tRestriction::all(copy, matchPrivate(true));
+		res = tRestriction::all(res, matchPrivate(false));
+	}
+
+	uint32_t tableId = 0, rowCount = 0, privTable = 0, privCount = 0;
+	if (!exmdb.load_content_table(dir.c_str(), CP_UTF8, folder.folderId,
+	    "", q.table_flags, res, sort, &tableId, &rowCount))
+		throw mb_error::ItemPropertyRequestFailed(E3245);
+	auto unloadTable = HX::make_scope_exit([&, tableId]{exmdb.unload_table(dir.c_str(), tableId);});
+	if (split && !exmdb.load_content_table(dir.c_str(), CP_UTF8,
+	    folder.folderId, "", q.table_flags, privRes, privSort,
+	    &privTable, &privCount))
+		throw mb_error::ItemPropertyRequestFailed(E3245);
+	auto unloadPriv = HX::make_scope_exit([&, privTable] {
+		if (split)
+			exmdb.unload_table(dir.c_str(), privTable);
+	});
+
+	/* Rows of the private table come after those of the other */
+	uint32_t pubCount = rowCount;
+	rowCount += privCount;
+	find_result out;
+	if (!rowCount) {
+		if (paging != nullptr)
+			paging->update(*attr, 0, 0);
+		return out;
+	}
+	ctx.getNamedTags(dir, shape);
+	/*
+	 * Expansion needs the recurrence blob and the entry id of every row.
+	 * They are appended to the query rather than to the shape, so item
+	 * construction, and therefore the response for single appointments,
+	 * stays exactly as the client requested it.
+	 */
+	std::vector<proptag_t> tagvec(shape.proptags_vec());
+	proptag_t recurTag = 0, startTag = 0;
+	if (calView) {
+		recurTag = PROP_TAG(PT_BINARY, ctx.getNamedPropId(dir, NtAppointmentRecur));
+		startTag = PROP_TAG(PT_SYSTIME, ctx.getNamedPropId(dir, NtAppointmentStartWhole));
+		for (proptag_t extra : {recurTag, startTag, proptag_t(PR_ENTRYID)})
+			if (std::find(tagvec.begin(), tagvec.end(), extra) == tagvec.end())
+				tagvec.emplace_back(extra);
+	}
+	PROPTAG_ARRAY tags = {static_cast<uint16_t>(tagvec.size()), tagvec.data()};
+	TARRAY_SET table{};
+	/* Without a SOAP view, a calendar view pages the occurrences. */
+	uint32_t offset = paging != nullptr ? std::min(paging->offset(rowCount), rowCount) :
+	                  calView ? 0 : std::min(q.offset, rowCount);
+	/*
+	 * In a calendar view, the limit counts occurrences, not rows. One row
+	 * can expand into many items, and they only come out in order once
+	 * every row has been expanded. The cap is therefore applied after
+	 * sorting, not while querying.
+	 */
+	uint32_t results = q.limit && !calView ?
+	                   std::min(q.limit, rowCount - offset) : rowCount - offset;
+	TARRAY_SET privRows{};
+	std::vector<TPROPVAL_ARRAY *> rows;
+	if (offset < pubCount)
+		if (!exmdb.query_table(dir.c_str(), ctx.auth_info().username,
+		    CP_UTF8, tableId, tags, offset,
+		    std::min(results, pubCount - offset), &table))
+			throw mb_error::InternalServerError(E3608);
+	if (offset + results > pubCount) {
+		uint32_t privOffset = offset > pubCount ? offset - pubCount : 0;
+		if (!exmdb.query_table(dir.c_str(), ctx.auth_info().username,
+		    CP_UTF8, privTable, tags, privOffset,
+		    offset + results - pubCount - privOffset, &privRows))
+			throw mb_error::InternalServerError(E3608);
+	}
+	rows.insert(rows.end(), table.pparray, table.pparray + table.count);
+	rows.insert(rows.end(), privRows.pparray, privRows.pparray + privRows.count);
+
+	auto &items = out.items;
+	items.reserve(results);
+	/* This is a calendar view. Items are keyed by start, to be ordered later. */
+	std::vector<std::pair<mapitime_t, sItem>> calItems;
+	for (auto row : rows) {
+		TPROPVAL_ARRAY &props = *row;
+		unclamp_binaries(ctx, dir, props);
+		shape.clean();
+		shape.properties(props);
+		const BINARY *recur = recurTag != 0 ? props.get<const BINARY>(recurTag)   : nullptr;
+		const BINARY *eid   = recurTag != 0 ? props.get<const BINARY>(PR_ENTRYID) : nullptr;
+
+		/*
+		 * Each occurrence becomes a full item before sorting. Outside
+		 * the try below, which would skip just this item.
+		 */
+		static constexpr size_t maxCalOccurrences = 65536;
+		if (calView && calItems.size() >= maxCalOccurrences)
+			throw mb_error::ExceededFindCountLimit(E3689);
+		try {
+			if (recur != nullptr && recur->cb > 0 && eid != nullptr) {
+				/* This is a recurring master. Report its occurrences, not the series. */
+				sMessageEntryId meid(eid->pc, eid->cb);
+				for (auto &occ : ctx.expandOccurrences(dir, meid.folderId(),
+				     meid.messageId(), viewStart, viewEnd, shape)) {
+					auto &start = std::get<tCalendarItem>(occ).Start;
+					calItems.emplace_back(start ? start->toNT() : 0, std::move(occ));
+				}
+				continue;
+			}
+			sItem child = tItem::create(shape);
+			const auto &iid = std::visit([](auto &&i) STATIC_IN_CXX23 -> std::optional<tItemId> & {
+			                  	return i.ItemId;
+			                  }, child);
+			if (shape.specials() && iid) {
+				sMessageEntryId meid(iid->Id.data(), iid->Id.size());
+				std::visit([&](auto &i) {
+					ctx.loadSpecial(dir, meid.folderId(), meid.messageId(), i, shape.specials());
+				}, child);
+			}
+			if (calView) {
+				auto start = props.get<const uint64_t>(startTag);
+				calItems.emplace_back(start != nullptr ? *start : 0, std::move(child));
+			} else {
+				items.emplace_back(std::move(child));
+			}
+		} catch (const DispatchError &err) {
+			/*
+			 * An unreadable appointment, e.g. a
+			 * PidLidAppointmentRecur blob that cannot be parsed,
+			 * must not take down the response for the whole folder.
+			 */
+			mlog(LV_WARN, "%s: FindItem skipped an item in %s: %s",
+			     ctx.be().tag, dir.c_str(), err.what());
+		} catch (const InputError &err) {
+			mlog(LV_WARN, "%s: FindItem skipped an item in %s: %s",
+			     ctx.be().tag, dir.c_str(), err.what());
+		}
+	}
+	if (paging != nullptr)
+		paging->update(*attr, results, rowCount);
+	if (!calView) {
+		out.last  = results + offset >= rowCount;
+		out.total = rowCount;
+		return out;
+	}
+
+	size_t total = calItems.size();
+	/* Occurrences are produced per series, so order by start. */
+	std::stable_sort(calItems.begin(), calItems.end(),
+		[](const auto &a, const auto &b) { return a.first < b.first; });
+	size_t skip = paging != nullptr ? 0 : std::min<size_t>(q.offset, total);
+	calItems.erase(calItems.begin(), calItems.begin() + skip);
+	if (q.limit != 0 && calItems.size() > q.limit)
+		calItems.erase(calItems.begin() + q.limit, calItems.end());
+	for (auto &ci : calItems)
+		items.emplace_back(std::move(ci.second));
+	out.last  = skip + items.size() >= total;
+	out.total = total;
+	return out;
+}
+
+/**
+ * List the items of a folder
+ *
+ * @ctx:    Request context
+ * @q:      Query
+ * @shape:  Requested item shape
+ *
+ * Returns items in the requested range.
+ */
+find_result find_items(const context &ctx, const find_query &q, sShape &shape)
+{
+	return find_items(ctx, q, shape, nullptr, nullptr);
+}
+
+/**
+ * @brief      Process GetAttachment
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mGetAttachmentResponse execute(mGetAttachmentRequest &&request, const context &ctx)
+{
+	mGetAttachmentResponse data;
+	data.ResponseMessages.reserve(request.AttachmentIds.size());
+	for (const tRequestAttachmentId &raid : request.AttachmentIds) try {
+		sAttachmentId aid(raid.Id.data(), raid.Id.size());
+		sFolderSpec parentFolder = ctx.resolveFolder(aid);
+		std::string dir = ctx.getDir(parentFolder);
+		ctx.validate(dir, aid);
+		auto rights = ctx.permissions(dir, parentFolder.folderId);
+		if (!(rights & frightsReadAny))
+			throw mb_error::AccessDenied(E3135);
+		ctx.assertCanReadPrivate(dir, parentFolder, rights, aid.messageId());
+		mGetAttachmentResponseMessage msg;
+		msg.Attachments.emplace_back(ctx.loadAttachment(dir, aid));
+		msg.success();
+		data.ResponseMessages.emplace_back(std::move(msg));
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("GetAttachment", err));
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Process GetFolder
+ *
+ * Return properties of a list of folders.
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mGetFolderResponse execute(mGetFolderRequest &&request, const context &ctx)
+{
+	sShape shape(request.FolderShape);
+	uint32_t max_get = ctx.be().max_get_folders, gotten = 0;
+
+	mGetFolderResponse data;
+	data.ResponseMessages.reserve(request.FolderIds.size());
+	for (auto &folderId : request.FolderIds) try {
+		if (max_get != 0 && gotten++ >= max_get)
+			throw mb_error::ServerBusy(E3678);
+		sFolderSpec folder;
+		folder = ctx.resolveFolder(folderId);
+		if (!folder.target)
+			folder.target = ctx.auth_info().username;
+		folder.normalize();
+		std::string dir = ctx.getDir(folder);
+		if (!(itemRights(ctx, dir, folder.folderId) & (frightsVisible | fbRights)))
+			throw mb_error::AccessDenied(E3136);
+		mGetFolderResponseMessage msg;
+		msg.Folders.emplace_back(ctx.loadFolder(dir, folder.folderId, shape));
+		msg.success();
+		data.ResponseMessages.emplace_back(std::move(msg));
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("GetFolder", err));
+	}
+
+	return data;
+}
+
+namespace {
+
+constexpr eid_t rules_inbox(1, PRIVATE_FID_INBOX);
+const PROPERTY_NAME NtFlagRequest = {MNID_ID, PSETID_Common, PidLidFlagRequest};
+const PROPERTY_NAME NtRuleTemplate = {MNID_STRING, PSETID_Gromox, 0, deconst("ews_rule_template")};
+
+/**
+ * Rows of the Inbox rules table that the rule operations manage
+ *
+ * Same selection as grommunio-web: PR_RULE_PROVIDER starting with
+ * "RuleOrganizer". Delegate, out-of-office and import rules are left out.
+ */
+struct rule_row {
+	uint64_t id = 0;
+	uint32_t seq = 0, state = 0;
+	TPROPVAL_ARRAY *props = nullptr;
+};
+
+/**
+ * Mailbox services for the rule mapper
+ */
+class RulesEnv final : public Rules::Env {
+	public:
+	RulesEnv(const context &c, const std::string &d, const std::string &u) :
+		ctx(c), exmdb(c.be().exmdb), dir(d), user(u)
+	{}
+
+	void *alloc(size_t z) override { return context::alloc(z); }
+
+	uint16_t keywords_propid(bool create) override;
+	uint16_t flagrequest_propid(bool create) override;
+
+	const char *resolve_folder(const Rules::FolderRef &, MOVECOPY_ACTION &) override;
+	const char *deleted_items(MOVECOPY_ACTION &) override;
+	const char *resolve_template(const Rules::ItemRef &, REPLY_ACTION &) override;
+	const char *resolve_address(Rules::Address &) override;
+	bool folder_ref(const MOVECOPY_ACTION &, Rules::FolderRef &, bool &) override;
+	bool template_ref(const REPLY_ACTION &, Rules::ItemRef &) override;
+	bool essdn_to_smtp(const char *, std::string &) override;
+	void rollback();
+
+	std::vector<eid_t> created_templates;
+
+	private:
+	uint16_t named(const PROPERTY_NAME &name, bool create)
+	{
+		try {
+			return ctx.getNamedPropId(dir, name, create);
+		} catch (const std::exception &) {
+			return 0;
+		}
+	}
+
+	const context &ctx;
+	const backend::_exmdb &exmdb;
+	std::string dir, user;
+};
+
+}
+
+uint16_t RulesEnv::keywords_propid(bool create)
+{
+	return named(NtCategories, create);
+}
+
+uint16_t RulesEnv::flagrequest_propid(bool create)
+{
+	return named(NtFlagRequest, create);
+}
+
+const char *RulesEnv::resolve_folder(const Rules::FolderRef &f, MOVECOPY_ACTION &mc) try
+{
+	sFolderSpec spec;
+	if (f.distinguished) {
+		spec = sFolderSpec(tDistinguishedFolderId(f.id));
+		spec.target = f.mailbox.empty() ? user : f.mailbox;
+	} else {
+		auto raw = base64_decode(f.id);
+		if (raw.empty() || raw.back() != tBaseItemId::ID_FOLDER)
+			return "InvalidFolderId";
+		raw.pop_back();
+		spec = ctx.resolveFolder(tFolderId(sBase64Binary(std::move(raw)), tBaseItemId::ID_FOLDER));
+	}
+	/* Rules cannot target public folders */
+	if (spec.location != sFolderSpec::PRIVATE)
+		return "InvalidFolderId";
+	auto tdir = ctx.getDir(spec);
+	BOOL exist = false;
+	if (!exmdb.is_folder_present(tdir.c_str(), spec.folderId, &exist) || !exist)
+		return "FolderDoesNotExist";
+	/* Like Exchange, no move into another mailbox */
+	if (tdir != dir)
+		return "InvalidValue";
+	auto sv = context::construct<SVREID>();
+	sv->folder_id = eid_t(spec.folderId);
+	mc.same_store = 1;
+	mc.pfolder_eid = sv;
+	return nullptr;
+} catch (const std::exception &) {
+	return "InvalidFolderId";
+}
+
+const char *RulesEnv::deleted_items(MOVECOPY_ACTION &mc)
+{
+	auto sv = context::construct<SVREID>();
+	sv->folder_id = eid_t(1, PRIVATE_FID_DELETED_ITEMS);
+	mc.same_store = 1;
+	mc.pfolder_eid = sv;
+	return nullptr;
+}
+
+/**
+ * @brief      Find or create the reply template of a ServerReplyWithMessage
+ *
+ * An existing Inbox reply template is used as is. Any other message of the
+ * mailbox is copied into a new one, MS-OXORULE v23.0 §3.1.4.2.5, and marked
+ * so it can be removed once no rule refers to it.
+ */
+const char *RulesEnv::resolve_template(const Rules::ItemRef &ref, REPLY_ACTION &ra) try
+{
+	auto raw = base64_decode(ref.id);
+	if (raw.empty() || raw.back() != tBaseItemId::ID_ITEM)
+		return "InvalidValue";
+	raw.pop_back();
+	sMessageEntryId meid(raw.data(), raw.size());
+	if (!meid.isPrivate() || meid.accountId() != ctx.getAccountId(user, false))
+		return "InvalidValue";
+	/* A delegate must not copy items it cannot read into a template */
+	ctx.validate(dir, meid);
+	if (!(ctx.permissions(dir, meid.folderId()) & frightsReadAny))
+		return "InvalidValue";
+	MESSAGE_CONTENT *content = nullptr;
+	if (!exmdb.read_message(dir.c_str(), nullptr, CP_ACP, meid.messageId(),
+	    &content) || content == nullptr)
+		return "InvalidValue";
+	auto &pl = content->proplist;
+	auto fai = pl.get<const uint8_t>(PR_ASSOCIATED);
+	auto cls = pl.get<const char>(PR_MESSAGE_CLASS);
+	auto tid = pl.get<const BINARY>(PR_REPLY_TEMPLATE_ID);
+	if (fai != nullptr && *fai != 0 && cls != nullptr &&
+	    strncasecmp(cls, "IPM.Note.Rules.ReplyTemplate.", 29) == 0 &&
+	    meid.folderId() == rules_inbox && tid != nullptr && tid->cb == sizeof(GUID)) {
+		ra.template_folder_id = rules_inbox;
+		ra.template_message_id = meid.messageId();
+		ra.template_guid = rop_util_binary_to_guid(tid);
+		return nullptr;
+	}
+
+	message_content_ptr copy(content->dup());
+	if (copy == nullptr)
+		return "UnexpectedError";
+	auto &props = copy->proplist;
+	static constexpr proptag_t rm[] = {
+		PidTagMid, PidTagChangeNumber, PR_CHANGE_KEY,
+		PR_PREDECESSOR_CHANGE_LIST, PR_ENTRYID, PR_SOURCE_KEY,
+		PR_PARENT_SOURCE_KEY, PR_PARENT_ENTRYID,
+	};
+	for (auto t : rm)
+		props.erase(t);
+	auto marker = named(NtRuleTemplate, true);
+	if (marker == 0)
+		return "UnexpectedError";
+	auto guid = GUID::random_new();
+	char gbuf[16];
+	EXT_PUSH ep;
+	if (!ep.init(gbuf, sizeof(gbuf), 0) || ep.p_guid(guid) != pack_result::ok)
+		return "UnexpectedError";
+	BINARY gbin{sizeof(gbuf), {gbuf}};
+	uint8_t one = 1;
+	if (props.set(PR_MESSAGE_CLASS, "IPM.Note.Rules.ReplyTemplate.Microsoft") != ecSuccess ||
+	    props.set(PR_ASSOCIATED, &one) != ecSuccess ||
+	    props.set(PR_REPLY_TEMPLATE_ID, &gbin) != ecSuccess ||
+	    props.set(PROP_TAG(PT_BOOLEAN, marker), &one) != ecSuccess)
+		return "UnexpectedError";
+	uint64_t outmid = 0, outcn = 0;
+	ec_error_t err = ecSuccess;
+	if (!exmdb.write_message(dir.c_str(), CP_ACP, rules_inbox, copy.get(),
+	    {}, &outmid, &outcn, &err) || err != ecSuccess)
+		return "UnexpectedError";
+	created_templates.emplace_back(eid_t(outmid));
+	ra.template_folder_id = rules_inbox;
+	ra.template_message_id = eid_t(outmid);
+	ra.template_guid = guid;
+	return nullptr;
+} catch (const std::exception &) {
+	return "InvalidValue";
+}
+
+/**
+ * @brief      Delete templates made for a request that did not go through
+ */
+void RulesEnv::rollback()
+{
+	if (created_templates.empty())
+		return;
+	BOOL partial = false;
+	if (!exmdb.delete_messages(dir.c_str(), CP_ACP, nullptr, rules_inbox,
+	    created_templates, true, &partial))
+		/* Ignore. We already in a "destructor". */;
+	created_templates.clear();
+}
+
+const char *RulesEnv::resolve_address(Rules::Address &a)
+{
+	if (strcasecmp(a.routing.c_str(), "EX") == 0) {
+		try {
+			a.email = ctx.essdn_to_username(a.email);
+		} catch (const std::exception &) {
+			return "InvalidAddress";
+		}
+	}
+	a.routing = "SMTP";
+	if (a.email.find('@') == a.email.npos)
+		return "InvalidAddress";
+	return nullptr;
+}
+
+bool RulesEnv::folder_ref(const MOVECOPY_ACTION &mc, Rules::FolderRef &ref, bool &trash) try
+{
+	std::string tdir;
+	uint64_t fid = 0;
+	sBase64Binary eid;
+	if (mc.same_store) {
+		auto sv = static_cast<const SVREID *>(mc.pfolder_eid);
+		if (sv == nullptr || sv->pbin != nullptr)
+			return false;
+		tdir = dir;
+		fid = sv->folder_id;
+		eid = sBase64Binary(ctx.getFolderEntryId(dir, fid));
+	} else {
+		auto se = mc.pstore_eid;
+		auto bin = static_cast<const BINARY *>(mc.pfolder_eid);
+		if (se == nullptr || bin == nullptr || se->pserver_name == nullptr ||
+		    se->wrapped_provider_uid != g_muidStorePrivate)
+			return false;
+		sFolderEntryId feid(bin->pv, bin->cb);
+		if (!feid.isPrivate())
+			return false;
+		eid = sBase64Binary(bin);
+		auto spec = ctx.resolveFolder(tFolderId(eid, tBaseItemId::ID_FOLDER));
+		tdir = ctx.getDir(spec);
+		fid = spec.folderId;
+	}
+	/*
+	 * Exchange cannot move into another mailbox, and Outlook for Mac
+	 * offers to delete such rules. Report them as not supported.
+	 */
+	if (tdir != dir || !sFolderEntryId(eid.data(), eid.size()).isPrivate())
+		return false;
+	trash = eid_t(fid).gcv() == PRIVATE_FID_DELETED_ITEMS;
+	/* Outlook for Mac crashes on a rule folder without ChangeKey */
+	auto ck = ctx.getFolderProp<BINARY>(tdir, fid, PR_CHANGE_KEY);
+	if (ck == nullptr)
+		return false;
+	ref.id = base64_encode(tFolderId(std::move(eid), tBaseItemId::ID_FOLDER).serializeId());
+	ref.change_key = base64_encode(*ck);
+	return true;
+} catch (const std::exception &) {
+	return false;
+}
+
+bool RulesEnv::template_ref(const REPLY_ACTION &ra, Rules::ItemRef &ref) try
+{
+	auto eid = ctx.getItemEntryId(dir, ra.template_message_id);
+	ref.id = base64_encode(tItemId(sBase64Binary(eid), tBaseItemId::ID_ITEM).serializeId());
+	return true;
+} catch (const std::exception &) {
+	return false;
+}
+
+bool RulesEnv::essdn_to_smtp(const char *essdn, std::string &smtp) try
+{
+	smtp = ctx.essdn_to_username(essdn);
+	return true;
+} catch (const std::exception &) {
+	return false;
+}
+
+/**
+ * @brief      Resolve the mailbox of a rules request
+ *
+ * Rules of another mailbox need owner rights on its Inbox, as
+ * ropModifyRules does.
+ *
+ * @return     Home directory and user name
+ */
+static std::pair<std::string, std::string>
+rules_mailbox(const context &ctx, const std::optional<std::string> &smtp)
+{
+	std::string user = smtp && !smtp->empty() ? *smtp : ctx.auth_info().username;
+	sFolderSpec inbox(user, rules_inbox);
+	inbox.location = sFolderSpec::PRIVATE;
+	auto dir = ctx.getDir(inbox);
+	if (!(ctx.permissions(dir, inbox.folderId) & frightsOwner))
+		throw mb_error::AccessDenied(E3607);
+	return {std::move(dir), std::move(user)};
+}
+
+/**
+ * @brief      Message ids of the Outlook rule blob FAIs in the Inbox
+ */
+static std::vector<eid_t> find_rule_blobs(const context &ctx, const std::string &dir)
+{
+	auto &exmdb = ctx.be().exmdb;
+	static constexpr RESTRICTION_EXIST rst_a = {PR_MESSAGE_CLASS};
+	static constexpr RESTRICTION_CONTENT rst_b = {FL_IGNORECASE, PR_MESSAGE_CLASS, {PT_UNICODE, deconst("IPM.RuleOrganizer")}};
+	static constexpr RESTRICTION rst_c[2] = {{RES_EXIST, {deconst(&rst_a)}}, {RES_CONTENT, {deconst(&rst_b)}}};
+	static constexpr RESTRICTION_AND_OR rst_d = {std::size(rst_c), deconst(rst_c)};
+	static constexpr RESTRICTION rst_e = {RES_AND, {deconst(&rst_d)}};
+	uint32_t table_id = 0, count = 0;
+	if (!exmdb.load_content_table(dir.c_str(), CP_ACP, rules_inbox, nullptr,
+	    TABLE_FLAG_ASSOCIATED, &rst_e, nullptr, &table_id, &count))
+		throw mb_error::InternalServerError(E3608);
+	auto cl = HX::make_scope_exit([&]() { exmdb.unload_table(dir.c_str(), table_id); });
+	std::vector<eid_t> mids;
+	if (count == 0)
+		return mids;
+	static constexpr proptag_t tags[] = {PidTagMid};
+	TARRAY_SET set{};
+	if (!exmdb.query_table(dir.c_str(), nullptr, CP_ACP, table_id, {tags, std::size(tags)}, 0, count, &set))
+		throw mb_error::InternalServerError(E3608);
+	for (const auto &row : set)
+		if (auto mid = row.get<const eid_t>(PidTagMid))
+			mids.emplace_back(*mid);
+	return mids;
+}
+
+/**
+ * @brief      Load the visible rules of the Inbox, in execution order
+ */
+static std::vector<rule_row> load_rules(const context &ctx,
+    const std::string &dir, bool all = false)
+{
+	auto &exmdb = ctx.be().exmdb;
+	uint32_t table_id = 0, count = 0;
+	if (!exmdb.load_rule_table(dir.c_str(), rules_inbox, 0, nullptr, &table_id, &count))
+		throw mb_error::InternalServerError(E3606);
+	auto cl = HX::make_scope_exit([&]() { exmdb.unload_table(dir.c_str(), table_id); });
+	std::vector<rule_row> rows;
+	if (count == 0)
+		return rows;
+	static constexpr proptag_t tags[] = {
+		PR_RULE_ID, PR_RULE_SEQUENCE, PR_RULE_STATE, PR_RULE_NAME,
+		PR_RULE_PROVIDER, PR_RULE_LEVEL, PR_RULE_CONDITION, PR_RULE_ACTIONS,
+	};
+	TARRAY_SET set{};
+	if (!exmdb.query_table(dir.c_str(), nullptr, CP_ACP, table_id, {tags, std::size(tags)}, 0, count, &set))
+		throw mb_error::InternalServerError(E3606);
+	for (auto &row : set) {
+		auto id = row.get<const uint64_t>(PR_RULE_ID);
+		if (id == nullptr || (!all && !Rules::is_visible(row)))
+			continue;
+		auto seq = row.get<const uint32_t>(PR_RULE_SEQUENCE);
+		auto st = row.get<const uint32_t>(PR_RULE_STATE);
+		rows.emplace_back(*id, seq != nullptr ? *seq : 0, st != nullptr ? *st : 0, &row);
+	}
+	std::stable_sort(rows.begin(), rows.end(), [](const rule_row &a, const rule_row &b) {
+		return a.seq != b.seq ? a.seq < b.seq : eid_t(a.id).gcv() < eid_t(b.id).gcv();
+	});
+	return rows;
+}
+
+/**
+ * @brief      Process GetInboxRulesRequest
+ *
+ * Returns the Inbox rules managed through the rules organizer, in execution
+ * order. Rules that the model cannot express come back with
+ * IsNotSupported.
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mGetInboxRulesResponse execute(mGetInboxRulesRequest &&request, const context &ctx)
+{
+	mGetInboxRulesResponse data;
+	try {
+		auto [dir, user] = rules_mailbox(ctx, request.MailboxSmtpAddress);
+		/* MS-OXWSRULES v9.0 §3.1.4.1.3.2: always present */
+		data.OutlookRuleBlobExists = !find_rule_blobs(ctx, dir).empty();
+		RulesEnv env(ctx, dir, user);
+		int32_t prio = 0;
+		for (const auto &row : load_rules(ctx, dir)) {
+			auto rule = Rules::from_mapi(*row.props, env);
+			rule.priority = ++prio;
+			data.InboxRules.emplace_back(std::move(rule));
+		}
+		data.success();
+	} catch (const mb_error &err) {
+		data = mGetInboxRulesResponse();
+		static_cast<mResponseMessageType &>(data) = mResponseMessageType(err);
+	}
+	return data;
+}
+
+namespace {
+
+/**
+ * @brief      Rule list entry during UpdateInboxRules
+ */
+struct rule_slot {
+	const rule_row *old = nullptr; /* nullptr: created */
+	const Rules::Rule *rule = nullptr; /* nullptr: unchanged */
+	RESTRICTION *cond = nullptr;
+	RULE_ACTIONS *acts = nullptr;
+	uint32_t state = 0;
+};
+
+/**
+ * @brief      Organizer2 provider data, outlook_rule_spec.rst "FAI message: RuleV2"
+ */
+BINARY *provider_data()
+{
+	auto bin = context::construct<BINARY>();
+	bin->cb = 16;
+	bin->pv = context::alloc(16);
+	double apptime = static_cast<double>(time(nullptr)) / 86400 + 25569;
+	EXT_PUSH ep;
+	if (!ep.init(bin->pv, 16, 0) || ep.p_uint32(1) != pack_result::ok ||
+	    ep.p_uint32(1) != pack_result::ok || ep.p_double(apptime) != pack_result::ok)
+		throw mb_error::NotEnoughMemory(E3129);
+	return bin;
+}
+
+/**
+ * @brief      Delete reply templates of managed rules that no rule uses anymore
+ */
+void purge_templates(const context &ctx, const std::string &dir)
+{
+	auto &exmdb = ctx.be().exmdb;
+	propid_t marker = 0;
+	try {
+		marker = ctx.getNamedPropId(dir, NtRuleTemplate, false);
+	} catch (const std::exception &) {
+		return;
+	}
+	if (marker == 0)
+		return;
+	RESTRICTION_EXIST ex{PROP_TAG(PT_BOOLEAN, marker)};
+	RESTRICTION res{RES_EXIST, {&ex}};
+	uint32_t table_id = 0, count = 0;
+	if (!exmdb.load_content_table(dir.c_str(), CP_ACP, rules_inbox, nullptr,
+	    TABLE_FLAG_ASSOCIATED, &res, nullptr, &table_id, &count))
+		return;
+	auto cl = HX::make_scope_exit([&]() { exmdb.unload_table(dir.c_str(), table_id); });
+	if (count == 0)
+		return;
+	static constexpr proptag_t tags[] = {PidTagMid};
+	TARRAY_SET set{};
+	if (!exmdb.query_table(dir.c_str(), nullptr, CP_ACP, table_id, {tags, std::size(tags)}, 0, count, &set))
+		return;
+	std::unordered_set<uint64_t> used;
+	for (const auto &row : load_rules(ctx, dir, true)) {
+		auto acts = row.props->get<const RULE_ACTIONS>(PR_RULE_ACTIONS);
+		if (acts == nullptr)
+			continue;
+		for (const auto &a : *acts)
+			if ((a.type == OP_REPLY || a.type == OP_OOF_REPLY) && a.pdata != nullptr)
+				used.insert(static_cast<const REPLY_ACTION *>(a.pdata)->template_message_id);
+	}
+	std::vector<eid_t> orphans;
+	for (const auto &row : set)
+		if (auto mid = row.get<const eid_t>(PidTagMid); mid != nullptr && !used.contains(*mid))
+			orphans.emplace_back(*mid);
+	if (orphans.empty())
+		return;
+	BOOL partial = false;
+	if (!exmdb.delete_messages(dir.c_str(), CP_ACP, nullptr, rules_inbox,
+	    orphans, true, &partial))
+		/* ignore */;
+}
+
+}
+
+/**
+ * @brief      Process UpdateInboxRulesRequest
+ *
+ * All operations are validated first. Any error leaves the rules untouched
+ * and reports every failed operation, MS-OXWSRULES v9.0 §3.1.4.2. The
+ * remaining changes are written in one update_folder_rule batch.
+ *
+ * Priorities are positions among the rules GetInboxRules returns. The
+ * sequence numbers those rules had are reused, so delegate and
+ * out-of-office rules keep their place in the execution order.
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mUpdateInboxRulesResponse execute(mUpdateInboxRulesRequest &&request, const context &ctx)
+{
+	mUpdateInboxRulesResponse data;
+	std::optional<RulesEnv> env;
+	try {
+		auto &exmdb = ctx.be().exmdb;
+		auto [dir, user] = rules_mailbox(ctx, request.MailboxSmtpAddress);
+		bool remove_blob = request.RemoveOutlookRuleBlob.value_or(false);
+		auto blobs = find_rule_blobs(ctx, dir);
+		if (!blobs.empty() && !remove_blob)
+			throw mb_error::OutlookRuleBlobExists(E3609);
+		auto rows = load_rules(ctx, dir);
+		env.emplace(ctx, dir, user);
+
+		std::vector<rule_slot> list;
+		for (const auto &row : rows)
+			list.emplace_back(&row, nullptr, nullptr, nullptr, row.state);
+		auto find = [&](const std::string &id) {
+			auto v = Rules::decode_rule_id(id);
+			return v ? std::find_if(list.begin(), list.end(), [&](const rule_slot &s) {
+				return s.old != nullptr && s.old->id == *v;
+			}) : list.end();
+		};
+		std::unordered_set<std::string> touched;
+		std::vector<Rules::OperationError> errors;
+		for (size_t i = 0; i < request.Operations.size(); ++i) {
+			auto &op = request.Operations[i];
+			std::string id = op.kind == Rules::Operation::DELETE ? op.rule_id :
+			                 op.rule.id.value_or(std::string{});
+			std::vector<Rules::ValidationError> ve;
+			auto it = list.end();
+			if (op.kind == Rules::Operation::DELETE ||
+			    (op.kind == Rules::Operation::SET && op.rule.id)) {
+				it = find(id);
+				if (!id.empty() && !touched.insert(id).second)
+					ve.emplace_back("RuleId", "DuplicatedOperationOnTheSameRule",
+						"Only one operation per rule is allowed.", id);
+				else if (it == list.end())
+					ve.emplace_back("RuleId", "RuleNotFound", "The rule was not found.", id);
+			}
+			if (op.kind == Rules::Operation::DELETE) {
+				if (ve.empty())
+					list.erase(it);
+				else
+					errors.emplace_back(static_cast<int32_t>(i), std::move(ve));
+				continue;
+			}
+			Rules::strip_wildcards(op.rule);
+			auto rv = Rules::validate(op.rule, op.kind);
+			ve.insert(ve.end(), rv.begin(), rv.end());
+			if (ve.empty() && it != list.end() && op.kind == Rules::Operation::SET &&
+			    Rules::from_mapi(*it->old->props, *env).not_supported.value_or(false))
+				ve.emplace_back("IsNotSupported", "UnsupportedRule",
+					"The rule cannot be changed through EWS.", id);
+			rule_slot slot;
+			if (ve.empty() && Rules::to_mapi(op.rule, *env, slot.cond, slot.acts, ve)) {
+				uint32_t state = 0;
+				if (op.kind == Rules::Operation::SET) {
+					slot.old = it->old;
+					state = it->state & ~(ST_ENABLED | ST_EXIT_LEVEL);
+					if (!op.rule.in_error.value_or(true))
+						state &= ~(ST_ERROR | ST_PARSE_ERROR);
+					list.erase(it);
+				}
+				auto &stop = op.rule.actions.v[Rules::A_StopProcessingRules];
+				if (op.rule.enabled)
+					state |= ST_ENABLED;
+				if (stop && stop->flag)
+					state |= ST_EXIT_LEVEL;
+				slot.rule = &op.rule;
+				slot.state = state;
+				auto pos = std::min(static_cast<size_t>(op.rule.priority - 1), list.size());
+				list.insert(list.begin() + pos, slot);
+			}
+			if (!ve.empty())
+				errors.emplace_back(static_cast<int32_t>(i), std::move(ve));
+		}
+		if (!errors.empty()) {
+			env->rollback();
+			data.error("ErrorInboxRulesValidationError",
+				"Validation error occurred during rule operation execution.");
+			data.RuleOperationErrors = std::move(errors);
+			return data;
+		}
+
+		if (remove_blob && !blobs.empty()) {
+			BOOL partial = false;
+			if (!exmdb.delete_messages(dir.c_str(), CP_ACP, nullptr,
+			    rules_inbox, blobs, true, &partial))
+				throw mb_error::InternalServerError(E3610);
+		}
+
+		std::vector<uint32_t> old_seqs;
+		for (const auto &row : rows)
+			old_seqs.emplace_back(row.seq);
+		auto seqs = Rules::assign_sequences(std::move(old_seqs), list.size());
+		std::vector<RULE_DATA> batch;
+		auto mkrow = [&](uint8_t flags, std::vector<TAGGED_PROPVAL> &&pv) {
+			auto arr = context::alloc<TAGGED_PROPVAL>(pv.size());
+			std::copy(pv.begin(), pv.end(), arr);
+			batch.emplace_back(flags, TPROPVAL_ARRAY{static_cast<uint16_t>(pv.size()), arr});
+		};
+		for (const auto &row : rows)
+			if (std::none_of(list.begin(), list.end(), [&](const rule_slot &s) { return s.old == &row; }))
+				mkrow(ROW_REMOVE, {{PR_RULE_ID, deconst(&row.id)}});
+		static constexpr uint32_t zero = 0;
+		for (size_t i = 0; i < list.size(); ++i) {
+			auto &s = list[i];
+			auto seq = &seqs[i];
+			if (s.old != nullptr && s.rule == nullptr) {
+				if (s.old->seq != *seq)
+					mkrow(ROW_MODIFY, {{PR_RULE_ID, deconst(&s.old->id)},
+						{PR_RULE_SEQUENCE, seq}});
+				continue;
+			}
+			std::vector<TAGGED_PROPVAL> pv = {
+				{PR_RULE_NAME, deconst(s.rule->name.c_str())},
+				{PR_RULE_SEQUENCE, seq},
+				{PR_RULE_STATE, &s.state},
+				{PR_RULE_CONDITION, s.cond},
+				{PR_RULE_ACTIONS, s.acts},
+			};
+			if (s.old != nullptr) {
+				pv.emplace_back(PR_RULE_ID, deconst(&s.old->id));
+				mkrow(ROW_MODIFY, std::move(pv));
+				continue;
+			}
+			pv.emplace_back(PR_RULE_PROVIDER, deconst("RuleOrganizer"));
+			pv.emplace_back(PR_RULE_LEVEL, deconst(&zero));
+			pv.emplace_back(PR_RULE_PROVIDER_DATA, provider_data());
+			mkrow(ROW_ADD, std::move(pv));
+		}
+		/* Removals first so they make room for the additions */
+		std::stable_partition(batch.begin(), batch.end(),
+			[](const RULE_DATA &r) { return r.flags == ROW_REMOVE; });
+		BOOL exceed = false;
+		if (!batch.empty() && !exmdb.update_folder_rule(dir.c_str(), rules_inbox,
+		    static_cast<uint16_t>(batch.size()), batch.data(), &exceed))
+			throw mb_error::InternalServerError(E3611);
+		if (exceed)
+			throw mb_error::RulesOverQuota(E3612);
+		env->created_templates.clear();
+		purge_templates(ctx, dir);
+		data.success();
+	} catch (const mb_error &err) {
+		if (env)
+			env->rollback();
+		data = mUpdateInboxRulesResponse();
+		static_cast<mResponseMessageType &>(data) = mResponseMessageType(err);
+	}
+	return data;
+}
+
+/**
+ * @brief      Process GetServerTimeZones
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mGetServerTimeZonesResponse execute(mGetServerTimeZonesRequest &&request, const context &)
+{
+	bool full = request.ReturnFullTimeZoneData.value_or(true);
+	std::vector<std::string_view> blobs;
+	if (request.Ids) {
+		for (const auto &id : *request.Ids)
+			if (auto tzd = wintz_to_tzdef(id.c_str()))
+				blobs.emplace_back(*tzd);
+	} else {
+		blobs = wintz_all_tzdefs();
+	}
+	mGetServerTimeZonesResponseMessage msg;
+	for (auto blob : blobs) {
+		auto tzdef = EXT_PULL::bin_to_tzdef(blob);
+		if (tzdef && tzdef->keyname.size() > 0)
+			msg.TimeZoneDefinitions.emplace_back(std::move(*tzdef), full);
+	}
+	std::sort(msg.TimeZoneDefinitions.begin(), msg.TimeZoneDefinitions.end(),
+		[](const tServerTimeZone &a, const tServerTimeZone &b) { return a.tz.keyname < b.tz.keyname; });
+	msg.success();
+	mGetServerTimeZonesResponse data;
+	data.ResponseMessages.emplace_back(std::move(msg));
+	return data;
+}
+
+/**
+ * @brief      Process GetUserAvailabilityRequest
+ *
+ * Resolves the request timezone and returns free/busy data for the selected
+ * mailboxes. Any per-mailbox failures are reported through the response
+ * messages instead of aborting the whole request.
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mGetUserAvailabilityResponse execute(mGetUserAvailabilityRequest &&request, const context &ctx)
+{
+	/* Every mailbox costs a free/busy query, Exchange stops at 100 */
+	static constexpr size_t max_mailboxes = 100;
+	if (request.MailboxDataArray.size() > max_mailboxes)
+		throw mb_error::InvalidRequest(E3677);
+	if (!request.FreeBusyViewOptions && !request.SuggestionsViewOptions)
+		throw mb_error::InvalidFreeBusyViewType(E3013);
+	if (!request.TimeZone && ctx.tz_context())
+		request.TimeZone.emplace(*ctx.tz_context());
+
+	mGetUserAvailabilityResponse data;
+	data.FreeBusyResponseArray.emplace().reserve(request.MailboxDataArray.size());
+
+	if (!request.TimeZone) {
+		const auto err = mb_error::TimeZone(E3014);
+		for (size_t i = 0; i < request.MailboxDataArray.size(); ++i) {
+			auto& fbr = data.FreeBusyResponseArray->emplace_back();
+			fbr.ResponseMessage.emplace(err);
+		}
+		return data;
+	}
+
+	tDuration &TimeWindow = request.FreeBusyViewOptions ?
+	                        request.FreeBusyViewOptions->TimeWindow :
+	                        request.SuggestionsViewOptions->DetailedSuggestionsWindow;
+
+	tFreeBusyViewOptions default_view_options;
+	const auto &view_options = request.FreeBusyViewOptions ?
+	                           *request.FreeBusyViewOptions :
+	                           default_view_options;
+
+	const tSerializableTimeZone& timezone = *request.TimeZone;
+	const auto windowStart = timezone.remove(TimeWindow.StartTime);
+	const auto windowEnd = timezone.remove(TimeWindow.EndTime);
+	auto start = clock::to_time_t(windowStart);
+	auto end   = clock::to_time_t(windowEnd);
+	auto interval = view_options.interval();
+	if (view_options.merged() && (interval < 5 || interval > 1440 ||
+	    interval * 60 > end - start))
+		throw mb_error::InvalidMergedFreeBusyInterval(E3614);
+	/*
+	 * Every view expands each series of up to 100 calendars over the
+	 * window, so bound them all, not only the merged one. Exchange too
+	 * refuses a long window with ErrorTimeIntervalTooBig.
+	 */
+	if (end - start > 62 * 86400)
+		throw mb_error::TimeIntervalTooBig(E3615);
+
+	for (const tMailboxData &MailboxData : request.MailboxDataArray) try {
+		std::string maildir;
+		try {
+			maildir = ctx.get_maildir(MailboxData.Email);
+		} catch (const mb_error &) {
+			/* Not a local mailbox: report an empty view like Exchange */
+			auto &fbr = data.FreeBusyResponseArray->emplace_back();
+			fbr.FreeBusyView.emplace();
+			fbr.ResponseMessage.emplace(mb_error::MailRecipientNotFound(E3499));
+			continue;
+		}
+		/* No user means the owner, see get_freebusy() */
+		tFreeBusyView fbv(maildir == ctx.auth_info().maildir ? nullptr :
+			ctx.auth_info().username, maildir.c_str(),
+			ctx.be().x500_org_name.c_str(), start, end,
+			view_options);
+		mFreeBusyResponse& fbr = data.FreeBusyResponseArray->emplace_back(std::move(fbv));
+		if (fbr.FreeBusyView && fbr.FreeBusyView->CalendarEventArray) {
+			for (auto &event : *fbr.FreeBusyView->CalendarEventArray) {
+				event.StartTime.offset = timezone.offset(event.StartTime.time);
+				event.EndTime.offset = timezone.offset(event.EndTime.time);
+			}
+		}
+		fbr.ResponseMessage.emplace().success();
+	} catch (const mb_error &err) {
+		mFreeBusyResponse& fbr = data.FreeBusyResponseArray->emplace_back();
+		if (err.type == "ErrorNoFreeBusyAccess")
+			fbr.FreeBusyView.emplace();
+		fbr.ResponseMessage.emplace(err);
+	} catch (const std::exception &err) {
+		mlog(LV_ERR, "[%s#%d] failed to resolve availability for %s: %s",
+		     ctx.be().tag, ctx.context_id(), MailboxData.Email.Address.c_str(), err.what());
+		mFreeBusyResponse& fbr = data.FreeBusyResponseArray->emplace_back();
+		fbr.ResponseMessage.emplace(mb_error::InternalServerError(err.what()));
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Process GetUserOofSettingsRequest
+ *
+ * Provides the functionality of GetUserOofSettingsRequest
+ *
+ * @todo       Check if error handling can be improved
+ *             (using the response message instead of exceptions)
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mGetUserOofSettingsResponse execute(mGetUserOofSettingsRequest &&request, const context &ctx)
+{
+	ctx.normalize(request.Mailbox);
+	if (strcasecmp(request.Mailbox.Address.c_str(), ctx.auth_info().username)) {
+		mGetUserOofSettingsResponse data;
+		data.ResponseMessage = mResponseMessageType(mb_error::AccessDenied(E3011));
+		return data;
+	}
+
+	//Initialize response data structure
+	mGetUserOofSettingsResponse data;
+	data.OofSettings.emplace();
+
+	//Get OOF state
+	std::string maildir = ctx.get_maildir(request.Mailbox);
+	static constexpr proptag_t oof_tags[] = {
+		PR_EC_OUTOFOFFICE, PR_EC_ALLOW_EXTERNAL, PR_EC_EXTERNAL_AUDIENCE,
+		PR_EC_OUTOFOFFICE_FROM, PR_EC_OUTOFOFFICE_UNTIL,
+		PR_EC_OUTOFOFFICE_MSG, PR_EC_EXTERNAL_REPLY,
+	};
+	TPROPVAL_ARRAY props{};
+	if (!ctx.be().exmdb.autoreply_getprop(maildir.c_str(), CP_UTF8,
+	    {oof_tags, std::size(oof_tags)}, &props))
+		throw DispatchError(E3011);
+	auto oof_state = props.get<const uint32_t>(PR_EC_OUTOFOFFICE);
+	switch (oof_state != nullptr ? *oof_state : 0) {
+	case 1:
+		data.OofSettings->OofState = "Enabled"; break;
+	case 2:
+		data.OofSettings->OofState = "Scheduled"; break;
+	default:
+		data.OofSettings->OofState = "Disabled"; break;
+	}
+	auto allow_ext = props.get<const uint8_t>(PR_EC_ALLOW_EXTERNAL);
+	auto ext_audience = props.get<const uint8_t>(PR_EC_EXTERNAL_AUDIENCE);
+	if (allow_ext != nullptr && *allow_ext)
+		data.OofSettings->ExternalAudience = (ext_audience != nullptr && *ext_audience) ? "Known" : "All";
+	else
+		data.OofSettings->ExternalAudience = "None";
+	auto start_time = props.get<const mapitime_t>(PR_EC_OUTOFOFFICE_FROM);
+	auto end_time = props.get<const mapitime_t>(PR_EC_OUTOFOFFICE_UNTIL);
+	if (start_time != nullptr && end_time != nullptr) {
+		auto &Duration = data.OofSettings->Duration.emplace();
+		Duration.StartTime = rop_util_nttime_to_unix2(*start_time);
+		Duration.EndTime = rop_util_nttime_to_unix2(*end_time);
+	} else {
+		/*
+		 * Even when OOF is inactive, some Outlooks crash when XML tags
+		 * are missing.
+		 */
+		auto &dur = data.OofSettings->Duration.emplace();
+		dur.StartTime = clock::now();
+		dur.EndTime = dur.StartTime + std::chrono::days(1);
+	}
+	auto int_reply = props.get<const char>(PR_EC_OUTOFOFFICE_MSG);
+	if (int_reply != nullptr)
+		data.OofSettings->InternalReply.emplace(std::string(int_reply));
+	else
+		data.OofSettings->InternalReply.emplace(std::string{});
+	auto ext_reply = props.get<const char>(PR_EC_EXTERNAL_REPLY);
+	if (ext_reply != nullptr)
+		data.OofSettings->ExternalReply.emplace(std::string(ext_reply));
+	else
+		data.OofSettings->ExternalReply.emplace(std::string{});
+
+	//Finalize response
+	data.ResponseMessage.success();
+	return data;
+}
+
+/**
+ * Load the organizational photo of a mailbox
+ *
+ * @ctx: Request context
+ * @dir: Store directory
+ *
+ * Returns the photo data, or nullopt if the store has none.
+ */
+std::optional<std::string> load_user_photo(const context &ctx, const std::string &dir)
+{
+	const property_name propNames[] = {{MNID_STRING, PSETID_Gromox, 0, deconst("photo")}};
+	PROPID_ARRAY propIds = ctx.getNamedPropIds(dir, propNames);
+	if (propIds.size() != 1)
+		throw std::runtime_error("failed to get photo property id");
+	const proptag_t tag = PROP_TAG(PT_BINARY, propIds[0]);
+	TPROPVAL_ARRAY props;
+	if (!ctx.be().exmdb.get_store_properties(dir.c_str(),
+	    CP_ACP, {&tag, 1}, &props))
+		throw std::runtime_error("failed to get some store property");
+	auto photodata = props.get<const BINARY>(tag);
+	if (photodata == nullptr || photodata->cb == 0)
+		return std::nullopt;
+	return std::string(*photodata);
+}
+
+/**
+ * @brief      Process CopyFolder or MoveFolder
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+sMoveCopyFolderResponse execute(const mBaseMoveCopyFolder &request, const context &ctx)
+{
+	sFolderSpec dstFolder = ctx.resolveFolder(request.ToFolderId.FolderId);
+	std::string dir = ctx.getDir(dstFolder);
+	uint32_t accountId = ctx.getAccountId(ctx.auth_info().username, false);
+
+	bool dstAccess = ctx.permissions(dir, dstFolder.folderId) & frightsCreateSubfolder;
+
+	using MCResponse = sMoveCopyFolderResponse;
+	auto data = request.copy ? MCResponse(std::in_place_index_t<0>{}) :
+	            MCResponse(std::in_place_index_t<1>{});
+	std::visit([&](auto& d){d.ResponseMessages.reserve(request.FolderIds.size());}, data);
+
+	sShape shape = sShape(tFolderResponseShape());
+
+	for (const sFolderId &folderId : request.FolderIds) try {
+		if (!dstAccess)
+			throw mb_error::AccessDenied(E3167);
+		sFolderSpec folder = ctx.resolveFolder(folderId);
+		if (!request.copy && folder.isDistinguished())
+			throw mb_error::MoveDistinguishedFolder(E3656);
+		if (folder.location != dstFolder.location ||
+		    ctx.getDir(folder) != dir)
+			/* Attempt to move to a different store */
+			throw mb_error::CrossMailboxMoveCopy(E3168);
+		folder.folderId = ctx.moveCopyFolder(dir, folder, dstFolder.folderId, accountId, request.copy);
+		/* Load first: an error must not follow an already added response */
+		auto loaded = ctx.loadFolder(dir, folder.folderId, shape);
+		auto& msg = std::visit([&](auto& d) -> mFolderInfoResponseMessage&
+			                    {return static_cast<mFolderInfoResponseMessage&>(d.ResponseMessages.emplace_back());}, data);
+		msg.Folders.emplace_back(std::move(loaded));
+		msg.success();
+	} catch (const mb_error &err) {
+		std::visit([&](auto& d){d.ResponseMessages.emplace_back(err);}, data);
+	} catch (const DispatchError &err) {
+		std::visit([&](auto& d){d.ResponseMessages.emplace_back(storeFailure(request.copy ? "CopyFolder" : "MoveFolder", err));}, data);
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Process CopyItem or MoveItem
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+sMoveCopyItemResponse execute(const mBaseMoveCopyItem &request, const context &ctx)
+{
+	sFolderSpec dstFolder = ctx.resolveFolder(request.ToFolderId.FolderId);
+	std::string dir = ctx.getDir(dstFolder);
+
+	bool dstAccess = ctx.permissions(dir, dstFolder.folderId) & frightsCreate;
+
+	using MCResponse = sMoveCopyItemResponse;
+	auto data = request.copy ? MCResponse(std::in_place_index_t<0>{}) :
+	            MCResponse(std::in_place_index_t<1>{});
+	std::visit([&](auto& d){d.ResponseMessages.reserve(request.ItemIds.size());}, data);
+
+	sShape shape = sShape(tItemResponseShape());
+
+	for (const auto &id : request.ItemIds) try {
+		tItemId itemId = id.itemId();
+		if (!dstAccess)
+			throw mb_error::AccessDenied(E3184);
+		if (id.isOccurrence())
+			throw mb_error::CalendarCannotMoveOrCopyOccurrence(E3480);
+		ctx.assertIdType(itemId.type, tItemId::ID_ITEM);
+		sMessageEntryId meid(itemId.Id.data(), itemId.Id.size());
+		sFolderSpec sourceFolder = ctx.resolveFolder(meid);
+		if (sourceFolder.target != dstFolder.target)
+			throw mb_error::CrossMailboxMoveCopy(E3186);
+		ctx.validate(dir, meid);
+		auto rights = ctx.permissions(dir, sourceFolder.folderId);
+		if (!(rights & frightsReadAny))
+			throw mb_error::AccessDenied(E3185);
+		/* Moving takes the item out of its folder, like DeleteItem */
+		if (!request.copy && !(rights & frightsDeleteAny))
+			throw mb_error::AccessDenied(E3683);
+		ctx.assertCanReadPrivate(dir, sourceFolder, rights, meid.messageId());
+		uint64_t newItemId = ctx.moveCopyItem(dir, meid, dstFolder.folderId, request.copy);
+		/* Load first: an error must not follow an already added response */
+		std::optional<sItem> newItem;
+		if (request.ReturnNewItemIds.value_or(true))
+			newItem.emplace(ctx.loadItem(dir, dstFolder.folderId, newItemId, shape));
+		auto& msg = std::visit([&](auto& d) -> mItemInfoResponseMessage&
+			                   {return static_cast<mItemInfoResponseMessage&>(d.ResponseMessages.emplace_back());}, data);
+		if (newItem)
+			msg.Items.emplace_back(std::move(*newItem));
+		msg.success();
+	} catch (const mb_error &err) {
+		std::visit([&](auto& d){d.ResponseMessages.emplace_back(err);}, data);
+	} catch (const DispatchError &err) {
+		std::visit([&](auto& d){d.ResponseMessages.emplace_back(storeFailure(request.copy ? "CopyItem" : "MoveItem", err));}, data);
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Process SetUserOofSettingsRequest
+ *
+ * Provides functionality of SetUserOofSettingsRequest
+ *
+ * @todo       Check if error handling can be improved
+ *             (using the response message instead of exceptions)
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mSetUserOofSettingsResponse execute(mSetUserOofSettingsRequest &&request, const context &ctx)
+{
+	ctx.normalize(request.Mailbox);
+	if (strcasecmp(request.Mailbox.Address.c_str(), ctx.auth_info().username)) {
+		mSetUserOofSettingsResponse data;
+		data.ResponseMessage = mResponseMessageType(mb_error::AccessDenied(E3012));
+		return data;
+	}
+	std::string maildir = ctx.get_maildir(request.Mailbox);
+
+	tUserOofSettings& OofSettings = request.UserOofSettings;
+
+	uint32_t oof_state = OofSettings.OofState;
+	std::string externalAudience = OofSettings.ExternalAudience;
+	uint8_t allow_external_oof = tolower_inplace(externalAudience) != "none";
+	//Note: counterintuitive but intentional: known -> 1, all -> 0
+	uint8_t external_audience = externalAudience == "known";
+	if (allow_external_oof && !external_audience && externalAudience != "all")
+		throw DispatchError(E3009(OofSettings.ExternalAudience));
+
+	std::vector<TAGGED_PROPVAL> pvs;
+	pvs.emplace_back(PR_EC_OUTOFOFFICE, &oof_state);
+	pvs.emplace_back(PR_EC_ALLOW_EXTERNAL, &allow_external_oof);
+	pvs.emplace_back(PR_EC_EXTERNAL_AUDIENCE, &external_audience);
+	mapitime_t nt_start{}, nt_end{};
+	if (OofSettings.Duration) {
+		nt_start = rop_util_unix_to_nttime(OofSettings.Duration->StartTime);
+		nt_end = rop_util_unix_to_nttime(OofSettings.Duration->EndTime);
+		pvs.emplace_back(PR_EC_OUTOFOFFICE_FROM, &nt_start);
+		pvs.emplace_back(PR_EC_OUTOFOFFICE_UNTIL, &nt_end);
+	}
+	std::string int_msg, ext_msg;
+	if (OofSettings.InternalReply && OofSettings.InternalReply->Message)
+		int_msg = *OofSettings.InternalReply->Message;
+	pvs.emplace_back(PR_EC_OUTOFOFFICE_MSG, deconst(int_msg.c_str()));
+	if (OofSettings.ExternalReply && OofSettings.ExternalReply->Message)
+		ext_msg = *OofSettings.ExternalReply->Message;
+	pvs.emplace_back(PR_EC_EXTERNAL_REPLY, deconst(ext_msg.c_str()));
+	/*
+	 * Exchange has no OOF reply subject, its replies are titled
+	 * "Automatic reply: <subject>". Drop one another client stored.
+	 */
+	pvs.emplace_back(PR_EC_OUTOFOFFICE_SUBJECT, deconst(""));
+	pvs.emplace_back(PR_EC_EXTERNAL_SUBJECT, deconst(""));
+	TPROPVAL_ARRAY vals = {static_cast<uint16_t>(pvs.size()), pvs.data()};
+	PROBLEM_ARRAY problems{};
+	if (!ctx.be().exmdb.autoreply_setprop(maildir.c_str(), CP_UTF8,
+	    &vals, &problems))
+		throw DispatchError(E3012);
+
+	mSetUserOofSettingsResponse data;
+	data.ResponseMessage.success();
+	return data;
+}
+
+/**
+ * Collect the changes of a folder since a sync state
+ *
+ * @ctx:        Request context
+ * @spec:       Folder to sync
+ * @syncState:  State of the client, advanced to the page end
+ * @filter:     Builder for a filter on the items or nullptr
+ * @arg:        Argument for the builder
+ * @maxItems:   Maximum number of changes to return
+ * @shape:      Requested item shape
+ * @soap:       Extras for SyncFolderItems or nullptr
+ *
+ * Returns the changes of the page.
+ */
+sync_page sync_items(const context &ctx, const sFolderSpec &spec,
+    sSyncState &syncState, res_builder filter, void *arg, uint32_t maxItems,
+    sShape &shape, sync_extra *extra)
+{
+	sFolderSpec folder = spec;
+	if (!folder.target)
+		folder.target = ctx.auth_info().username;
+	std::string dir = ctx.getDir(folder.normalize());
+
+	auto rights = itemRights(ctx, dir, folder.folderId);
+	if (!(rights & itemReadRights)) {
+		if (extra != nullptr)
+			extra->reported = true;
+		throw mb_error::AccessDenied(E3138);
+	}
+	auto &exmdb = ctx.be().exmdb;
+
+	shape.special &= ~sShape::AssociatedCalendarItemId;
+	ctx.restrictShape(dir, folder, rights, shape);
+	RESTRICTION *res = nullptr;
+	if (filter != nullptr) {
+		/* Named properties differ per store */
+		sGetNameId getId = [&](const PROPERTY_NAME &name) { return ctx.getNamedPropId(dir, name); };
+		res = filter(arg, getId, essdnResolver(ctx));
+		if (res != nullptr)
+			limitRestriction(shape, *res);
+	}
+
+	uint32_t fai_count, normal_count;
+	uint64_t fai_total, normal_total, last_cn, last_readcn;
+	EID_ARRAY updated_mids, chg_mids, given_mids, deleted_mids, nolonger_mids, read_mids, unread_mids;
+	bool getFai = extra != nullptr && extra->fai;
+	auto pseen_fai = getFai ? &syncState.seen_fai : nullptr;
+	if (!exmdb.get_content_sync(dir.c_str(), folder.folderId, ctx.effectiveUser(folder),
+	    &syncState.given, &syncState.seen, pseen_fai, &syncState.read,
+	    CP_ACP, res, TRUE, &fai_count, &fai_total, &normal_count,
+	    &normal_total, &updated_mids, &chg_mids, &last_cn, &given_mids,
+	    &deleted_mids, &nolonger_mids, &read_mids, &unread_mids,
+	    &last_readcn))
+		throw DispatchError(E3031);
+
+	sMailboxInfo mbinfo = ctx.getMailboxInfo(dir, folder.location == folder.PUBLIC);
+	// Generate message entry IDs on the fly as we have all necessary information
+	// Use template entry ID and fill in the message Id as needed
+	sMessageEntryId templId = ctx.be().mkMessageEntryId(mbinfo, folder.folderId, eid_t(1, 0));
+
+	uint32_t maxSync = ctx.be().max_sync_changes;
+	if (maxSync != 0 && maxItems > maxSync)
+		maxItems = maxSync;
+	bool clipped = false;
+
+	if (extra != nullptr)
+		extra->reported = true;
+	sync_page page;
+	if (deleted_mids.size() > maxItems)
+		deleted_mids.resize(maxItems);
+	maxItems -= deleted_mids.size();
+	for (auto mid : deleted_mids) {
+		page.deleted.emplace_back(templId.messageId(mid));
+		syncState.given.remove(mid);
+	}
+	clipped = clipped || nolonger_mids.size() > maxItems;
+	if (nolonger_mids.size() > maxItems)
+		nolonger_mids.resize(maxItems);
+	maxItems -= nolonger_mids.size();
+	for (auto mid : nolonger_mids) {
+		page.deleted.emplace_back(templId.messageId(mid));
+		syncState.given.remove(mid);
+	}
+	clipped = clipped || chg_mids.size() > maxItems;
+	if (chg_mids.size() > maxItems)
+		chg_mids.resize(maxItems);
+	maxItems -= chg_mids.size();
+	for (auto mid : chg_mids) {
+		auto changeNum = ctx.getItemProp<const uint64_t>(dir, mid, PidTagChangeNumber);
+		if (!changeNum)
+			continue;
+		try {
+			page.changed.emplace_back(ctx.loadItem(dir, folder.folderId, mid, shape));
+			if (extra != nullptr)
+				extra->updated.push_back(ct_contains(updated_mids, mid));
+		} catch (const std::exception &e) {
+			mlog(LV_WARN, "[%s] skipping mid %llxh in sync: %s",
+				ctx.be().tag, static_cast<unsigned long long>(mid), e.what());
+		}
+		if (!syncState.given.append(mid) || !syncState.seen.append(*changeNum))
+			throw DispatchError(E3065);
+	}
+	uint32_t readSynced = syncState.readOffset;
+	uint32_t skip = std::min(static_cast<size_t>(syncState.readOffset), std::min(read_mids.size(), static_cast<size_t>(UINT32_MAX)));
+	read_mids.resize(std::min(read_mids.size() - skip, static_cast<size_t>(maxItems)) + skip);
+	maxItems -= read_mids.size() - skip;
+	clipped = clipped || read_mids.size() - skip > maxItems;
+	for (auto mid : read_mids)
+		page.read.emplace_back(templId.messageId(mid), true);
+	readSynced += read_mids.size() - skip;
+	skip = std::min(unread_mids.size(), syncState.readOffset - read_mids.size() + skip);
+	unread_mids.resize(std::min(unread_mids.size() - skip, static_cast<size_t>(maxItems)) + skip);
+	clipped = clipped || unread_mids.size() - skip > maxItems;
+	for (auto mid : unread_mids)
+		page.read.emplace_back(templId.messageId(mid), false);
+	if (!clipped) {
+		syncState.seen.clear();
+		syncState.seen_fai.clear();
+		syncState.read.clear();
+		if (last_cn) {
+			auto gc = eid_t(last_cn).gcv();
+			if (!syncState.seen.append_range(1, 1, gc) ||
+			    (getFai && !syncState.seen_fai.append_range(1, 1, gc)))
+				throw DispatchError(E3066);
+		}
+		if (last_readcn && !syncState.read.append_range(1, 1, eid_t(last_readcn).gcv()))
+			throw DispatchError(E3448);
+		syncState.readOffset = 0;
+	} else {
+		syncState.readOffset = readSynced + unread_mids.size() - skip;
+	}
+	page.last = !clipped;
+	return page;
+}
+
+/**
+ * @brief      Process GetItem
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ *
+ * @todo optimize shape generation
+ */
+mGetItemResponse execute(mGetItemRequest &&request, const context &ctx)
+{
+	mGetItemResponse data;
+	data.ResponseMessages.reserve(request.ItemIds.size());
+	sShape shape(request.ItemShape);
+	shape.add(PR_SUBJECT);
+	/* Like Exchange, unlike FindItem */
+	if (request.ItemShape.BaseShape.index() >= 1)
+		shape.special |= sShape::Attendees;
+	auto actor = ctx.actor();
+	uint32_t max_get = ctx.be().max_get_items, gotten = 0;
+
+	for (const auto &id : request.ItemIds) try {
+		if (max_get != 0 && gotten++ >= max_get)
+			throw mb_error::ServerBusy(E3453);
+
+		tItemId itemId = id.itemId();
+		sMessageEntryId eid(itemId.Id.data(), itemId.Id.size());
+		sFolderSpec parentFolder = ctx.resolveFolder(eid);
+		std::string dir = ctx.getDir(parentFolder);
+		ctx.validate(dir, eid);
+		auto rights = itemRights(ctx, dir, parentFolder.folderId);
+		if (!(rights & itemReadRights))
+			throw mb_error::AccessDenied(E3139);
+		ctx.restrictShape(dir, parentFolder, rights, shape);
+		mGetItemResponseMessage msg;
+		auto mid = eid.messageId();
+		if (id.holds_alternative<tOccurrenceItemId>()) {
+			const tOccurrenceItemId& occurrenceId = std::get<tOccurrenceItemId>(id.asVariant());
+			auto basedate = ctx.resolveOccurrenceIndex(dir, mid, occurrenceId.InstanceIndex);
+			msg.Items.emplace_back(ctx.loadOccurrence(dir, parentFolder.folderId, mid, basedate, shape));
+		} else if (itemId.type == tItemId::ID_OCCURRENCE) {
+			sOccurrenceId oid(itemId.Id.data(), itemId.Id.size());
+			msg.Items.emplace_back(ctx.loadOccurrence(dir, parentFolder.folderId, mid, oid.basedate, shape));
+		} else {
+			msg.Items.emplace_back(ctx.loadItem(dir, parentFolder.folderId, mid, shape));
+		}
+		if (shape.specials() & sShape::Conflicts && parentFolder.location == sFolderSpec::PRIVATE)
+			std::visit([&](auto &item) {
+				if constexpr (std::is_base_of_v<sCalendarMeetingRequestCommon, std::decay_t<decltype(item)>>) {
+					auto s = shape.get<uint64_t>(NtCommonStart, sShape::FL_ANY);
+					auto e = shape.get<uint64_t>(NtCommonEnd, sShape::FL_ANY);
+					time_t start = item.Start ? clock::to_time_t(item.Start->time) :
+					               s != nullptr ? rop_util_nttime_to_unix(*s) : 0;
+					time_t end = item.End ? clock::to_time_t(item.End->time) :
+					             e != nullptr ? rop_util_nttime_to_unix(*e) : 0;
+					if (start == 0 || end == 0)
+						return;
+					item.loadConflicts(dir == ctx.auth_info().maildir ? nullptr :
+						ctx.auth_info().username, dir.c_str(),
+						ctx.be().x500_org_name.c_str(),
+						shape.get<BINARY>(NtCleanGlobalObjectId, sShape::FL_ANY), start, end);
+					if (item.ConflictingMeetings)
+						ctx.conflictItemIds(parentFolder, dir, *item.ConflictingMeetings);
+					if (item.AdjacentMeetings)
+						ctx.conflictItemIds(parentFolder, dir, *item.AdjacentMeetings);
+				}
+			}, msg.Items.back());
+
+		auto subject = shape.get<const char>(PR_SUBJECT, sShape::FL_ANY);
+		std::string mailbox = "public folders";
+		if (parentFolder.location == sFolderSpec::PRIVATE)
+			mailbox = "mailbox " + *parentFolder.target;
+
+		mlog(LV_INFO, "%s-audit: %s accessed message \"%s\" in %s",
+			ctx.be().tag, znul(actor), txt2cstr(subject).c_str(), mailbox.c_str());
+
+		msg.success();
+		data.ResponseMessages.emplace_back(std::move(msg));
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const std::exception &) {
+		data.ResponseMessages.emplace_back(mb_error::ItemCorrupt(E3303));
+	}
+
+	return data;
+}
+
+/**
+ * Check whether a message is left to the store for a later send
+ *
+ * @ctx:      Request context
+ * @dir:      Home directory of the store
+ * @folder:   Folder of the message
+ * @content:  Message with the completed submit identity
+ *
+ * The store sends in the name of its owner. Any other sender is served
+ * at once, since the store would refuse the message when it is due.
+ */
+static bool defer_send(const context &ctx, const std::string &dir,
+    const sFolderSpec &folder, const MESSAGE_CONTENT &content)
+{
+	if (!ctx.defer_send() || folder.location != sFolderSpec::PRIVATE ||
+	    props_to_defer_interval(content.proplist) == 0 ||
+	    !ctx.actsAsOwner(dir))
+		return false;
+	auto repr = content.proplist.get<const char>(PR_SENT_REPRESENTING_SMTP_ADDRESS);
+	return repr != nullptr &&
+	       strcasecmp(repr, ctx.storeOwner(dir).c_str()) == 0;
+}
+
+/**
+ * @brief      Process SendItem
+ *
+ * @param      request   Request data
+ * @param      ctx       Request context
+ *
+ * @return     Response data
+ */
+mSendItemResponse execute(mSendItemRequest &&request, const context &ctx)
+{
+	mSendItemResponse data;
+
+	// Specified as explicit error in the documentation
+	if (!request.SaveItemToFolder && request.SavedItemFolderId) {
+		data.ResponseMessages.emplace_back(mb_error::InvalidSendItemSaveSettings(E3140));
+		return data;
+	}
+	sFolderSpec saveFolder = request.SavedItemFolderId ?
+		ctx.resolveFolder(request.SavedItemFolderId->FolderId) :
+		sFolderSpec(tDistinguishedFolderId(Enum::sentitems));
+	if (request.SavedItemFolderId && !(ctx.permissions(ctx.getDir(saveFolder), saveFolder.folderId) & frightsCreate)) {
+		data.ResponseMessages.emplace_back(mb_error::AccessDenied(E3141));
+		return data;
+	}
+
+	data.ResponseMessages.reserve(request.ItemIds.size());
+	for (const auto &id: request.ItemIds) try {
+		tItemId itemId = id.itemId();
+		if (id.isOccurrence())
+			throw mb_error::InvalidId(E3482);
+		ctx.assertIdType(itemId.type, tItemId::ID_ITEM);
+		sMessageEntryId meid(itemId.Id.data(), itemId.Id.size());
+		sFolderSpec folder = ctx.resolveFolder(meid);
+		std::string dir = ctx.getDir(folder);
+		auto rights = ctx.permissions(dir, folder.folderId);
+		if (!(rights & frightsReadAny))
+			throw mb_error::AccessDenied(E3142);
+		ctx.assertCanReadPrivate(dir, folder, rights, meid.messageId());
+
+		MESSAGE_CONTENT *rdcontent = nullptr;
+		if (!ctx.be().exmdb.read_message(dir.c_str(),
+		    ctx.effectiveUser(folder), CP_ACP, meid.messageId(),
+		    &rdcontent) || rdcontent == nullptr)
+			throw mb_error::ItemNotFound(E3403);
+		/* read_message memory is ndr_stack backed, so dup() before editing */
+		message_content_ptr content(rdcontent->dup());
+		if (content == nullptr)
+			throw mb_error::NotEnoughMemory(E3532);
+		ctx.stampSubmitIdentity(dir, *content);
+		ctx.validate_sendas_perms(*content);
+		/* A draft carries the times of its first save */
+		auto now = context::construct<mapitime_t>(rop_util_current_nttime());
+		if (content->proplist.set(PR_CLIENT_SUBMIT_TIME, now) != ecSuccess ||
+		    content->proplist.set(PR_MESSAGE_DELIVERY_TIME, now) != ecSuccess)
+			throw mb_error::NotEnoughMemory(E3532);
+		uint64_t saveFid = 0;
+		if (request.SavedItemFolderId) {
+			if (saveFolder.target != folder.target)
+				throw mb_error::CrossMailboxMoveCopy(E3496);
+			saveFid = saveFolder.folderId;
+		} else if (folder.location == sFolderSpec::PRIVATE) {
+			saveFid = eid_t(1, PRIVATE_FID_SENT_ITEMS);
+		}
+		/* The sent item leaves its folder, or is rewritten in place */
+		bool stays = request.SaveItemToFolder &&
+		             (saveFid == 0 || saveFid == folder.folderId);
+		if (!(rights & (stays ? frightsEditAny : frightsDeleteAny)))
+			throw mb_error::AccessDenied(E3685);
+		if (defer_send(ctx, dir, folder, *content)) {
+			ctx.submitDeferred(dir, meid, *rdcontent, request.SaveItemToFolder);
+			data.ResponseMessages.emplace_back().success();
+			continue;
+		}
+		ctx.send(dir, meid.messageId().gcv(), *content);
+
+		/* Exchange moves the sent item to the save folder or drops it */
+		auto username = ctx.effectiveUser(folder);
+		if (!request.SaveItemToFolder) {
+			auto eid = meid.messageId();
+			BOOL partial = false;
+			if (!ctx.be().exmdb.delete_messages(dir.c_str(),
+			    CP_ACP, username, folder.folderId, {&eid, 1}, false,
+			    &partial) || partial)
+				throw mb_error::CannotDeleteObject(E3497);
+		} else {
+			auto flags = content->proplist.get<const uint32_t>(PR_MESSAGE_FLAGS);
+			uint32_t newFlags = (flags != nullptr ? *flags : 0) &
+			                    ~(MSGFLAG_SUBMITTED | MSGFLAG_UNSENT);
+			const TAGGED_PROPVAL sprops[] = {
+				{PR_MESSAGE_FLAGS, &newFlags},
+				{PR_READ, deconst(&byte_value_one)},
+				{PR_CLIENT_SUBMIT_TIME, now},
+				{PR_MESSAGE_DELIVERY_TIME, now},
+			};
+			std::vector<TAGGED_PROPVAL> kept(std::begin(sprops), std::end(sprops));
+			/*
+			 * The kept copy names the sender like the mail that
+			 * went out and has its Message-ID, for answers to find
+			 * it.
+			 */
+			for (auto tag : {PR_SENT_REPRESENTING_NAME, PR_SENDER_NAME,
+			     PR_INTERNET_MESSAGE_ID}) {
+				auto name = content->proplist.get<char>(tag);
+				auto was = rdcontent->proplist.get<const char>(tag);
+				if (name != nullptr && (was == nullptr || strcmp(name, was) != 0))
+					kept.emplace_back(tag, name);
+			}
+			const TPROPVAL_ARRAY proplist = {
+				static_cast<uint16_t>(kept.size()), kept.data()};
+			/* The copy made by the move gets a change number of its own */
+			bool move = saveFid != 0 && saveFid != folder.folderId;
+			PROBLEM_ARRAY problems;
+			bool ok = move ?
+			          ctx.be().exmdb.set_message_properties(dir.c_str(),
+			          username, CP_ACP, meid.messageId(), &proplist, &problems) :
+			          ctx.setItemProps(dir, username, meid.messageId(), proplist);
+			if (!ok)
+				throw mb_error::ItemSave(E3498);
+			if (move)
+				ctx.moveCopyItem(dir, meid, saveFid, false);
+		}
+
+		data.ResponseMessages.emplace_back().success();
+	} catch (const mb_error &err) {
+		data.ResponseMessages.emplace_back(err);
+	} catch (const DispatchError &err) {
+		data.ResponseMessages.emplace_back(storeFailure("SendItem", err, false));
+	}
+
+	return data;
+}
+
+/**
+ * @brief      Update one folder
+ *
+ * @param      ctx      Request context
+ * @param      folder   Folder to update
+ * @param      patch    Source of the changes
+ *
+ * @return     Folder with id only
+ */
+sFolder update_folder(const context &ctx, const sFolderSpec &folder,
+    const folder_patch &patch)
+{
+	auto actor = ctx.actor();
+	std::string dir = ctx.getDir(folder);
+	if (!(ctx.permissions(dir, folder.folderId) & frightsEditAny))
+		throw mb_error::AccessDenied(E3174);
+	sShape shape;
+	patch.declare(patch.arg, shape);
+	ctx.getNamedTags(dir, shape, true);
+	patch.apply(patch.arg, shape);
+	const auto &upd = shape.upd();
+	bool permission_change = upd.permissionSet || upd.calendarPermissionSet;
+	if (permission_change && !(ctx.permissions(dir, folder.folderId) & frightsOwner))
+		throw mb_error::AccessDenied(E3652);
+	TPROPVAL_ARRAY props = shape.write();
+	PROPTAG_ARRAY tagsRm = shape.remove();
+	PROBLEM_ARRAY problems;
+	if (!ctx.be().exmdb.set_folder_properties(dir.c_str(), CP_ACP,
+	    folder.folderId, &props, &problems))
+		throw mb_error::FolderSave(E3175);
+	if (!ctx.be().exmdb.remove_folder_properties(dir.c_str(),
+	    folder.folderId, tagsRm))
+		throw mb_error::FolderSave(E3176);
+	if (upd.permissionSet) {
+		upd.permissionSet.raise();
+		ctx.writePermissions(dir, folder.folderId, upd.permissionSet.value->write());
+	} else if (upd.calendarPermissionSet) {
+		upd.calendarPermissionSet.raise();
+		ctx.writePermissions(dir, folder.folderId, upd.calendarPermissionSet.value->write());
+	}
+	ctx.updated(dir, folder);
+	sShape idOnly((tFolderResponseShape()));
+	idOnly.add(PR_DISPLAY_NAME);
+	sFolder result = ctx.loadFolder(dir, folder.folderId, idOnly);
+
+	if (permission_change) {
+		auto folder_name =
+			idOnly.get<const char>(PR_DISPLAY_NAME, sShape::FL_ANY);
+
+		std::string mailbox = "public folders";
+		if (folder.location == sFolderSpec::PRIVATE)
+			mailbox = "mailbox " + *folder.target;
+
+		mlog(LV_INFO, "%s-audit: %s changed permissions on folder \"%s\" in %s",
+			ctx.be().tag, znul(actor), txt2cstr(folder_name).c_str(),
+			mailbox.c_str());
+	}
+	return result;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Instant search
+
+namespace {
+
+/* Largest first and largest later page that EXC returns */
+static constexpr int64_t searchPageSize = 25, searchPageMax = 200;
+/* SortKey counts .NET ticks, whose epoch is 1600 years before FILETIME */
+static constexpr int64_t searchTickOffset = 504911232000000000LL;
+
+static const PROPERTY_NAME NtSideEffects = {MNID_ID, PSETID_Common, PidLidSideEffects};
+/* EXC reports PR_NORMALIZED_SUBJECT under this name in search results */
+static const PROPERTY_NAME NtSearchNormalizedSubject =
+	{MNID_ID, PSETID_Common, PROP_ID(PR_NORMALIZED_SUBJECT)};
+
+enum class SearchKind : uint8_t { mail, message, calendar, contacts };
+
+/**
+ * @hidePrivate: The reader does not see private items
+ */
+struct SearchFolder {
+	std::string dir;
+	uint64_t fid = 0;
+	bool hidePrivate = false;
+};
+
+/* @folder: Index into the SearchFolder or SearchCursor::Group list */
+struct SearchHit {
+	uint64_t time = 0, mid = 0;
+	size_t folder = 0;
+
+	auto operator<=>(const SearchHit &o) const {
+		return std::pair(time, eid_t(mid).gcv()) <=>
+		       std::pair(o.time, eid_t(o.mid).gcv());
+	}
+};
+
+/* Hits of a search so far, for the next page of its session */
+struct SearchCursor {
+	/*
+	 * Folders of one store with one restriction. @time and @mid are where
+	 * search_messages goes on.
+	 */
+	struct Group {
+		std::string dir;
+		std::vector<eid_t> fids;
+		bool hidePrivate = false;
+		uint64_t time = UINT64_MAX, mid = UINT64_MAX;
+		std::deque<SearchHit> pending;
+		bool done = false;
+	};
+
+	std::string key;
+	std::vector<Group> groups;
+	std::vector<SearchHit> hits;
+	bool done = false;
+	gromox::time_point used;
+};
+
+static constexpr size_t searchCursorMax = 64;
+static constexpr auto searchCursorLife = std::chrono::minutes(15);
+static std::mutex searchCursorLock;
+static std::list<SearchCursor> searchCursors;
+
+/* The cursor stays out of the cache while a request uses it */
+static std::optional<SearchCursor> searchCursorTake(const std::string &key)
+{
+	std::lock_guard lk(searchCursorLock);
+	auto now = tp_now();
+	std::erase_if(searchCursors, [&](const SearchCursor &c)
+		{ return now - c.used > searchCursorLife; });
+	auto it = std::find_if(searchCursors.begin(), searchCursors.end(),
+	          [&](const SearchCursor &c) { return c.key == key; });
+	if (it == searchCursors.end())
+		return std::nullopt;
+	std::optional<SearchCursor> cur(std::move(*it));
+	searchCursors.erase(it);
+	return cur;
+}
+
+static void searchCursorPut(SearchCursor &&cur)
+{
+	cur.used = tp_now();
+	std::lock_guard lk(searchCursorLock);
+	searchCursors.emplace_front(std::move(cur));
+	while (searchCursors.size() > searchCursorMax)
+		searchCursors.pop_back();
+}
+
+static std::string searchCursorKey(const std::string &session,
+    const context &ctx, const std::string &query, SearchKind kind,
+    bool includeDeleted, const std::vector<SearchFolder> &folders)
+{
+	auto key = fmt::format("{}\n{}\n{}\n{}\n{}", session,
+	           znul(ctx.auth_info().username), query,
+	           static_cast<int>(kind), includeDeleted);
+	for (const auto &f : folders)
+		key += fmt::format("\n{}:{:x}:{}", f.dir, f.fid, f.hidePrivate);
+	return key;
+}
+
+static std::vector<SearchCursor::Group>
+searchGroups(const std::vector<SearchFolder> &folders)
+{
+	std::vector<SearchCursor::Group> groups;
+	for (const auto &f : folders) {
+		auto same = [&](const SearchCursor::Group &x) {
+			return x.dir == f.dir && x.hidePrivate == f.hidePrivate;
+		};
+		auto g = std::find_if(groups.begin(), groups.end(), same);
+		if (g == groups.end())
+			g = groups.insert(g, {f.dir, {}, f.hidePrivate});
+		g->fids.push_back(f.fid);
+	}
+	return groups;
+}
+
+static bool listNamesAny(const std::optional<std::string> &list)
+{
+	std::vector<std::string> words;
+	if (list.has_value())
+		words = gx_split_ws(*list);
+	return std::any_of(words.begin(), words.end(),
+	       [](const std::string &w) { return w != "None"; });
+}
+
+/*
+ * Exchange accepts any GUID except the null GUID, even one that
+ * StartSearchSession has never seen.
+ */
+static void checkSearchSession(const std::optional<std::string> &id)
+{
+	GUID guid{};
+	if (!id)
+		throw mb_error::InvalidArgument(E3635);
+	if (!guid.from_str(id->c_str()))
+		throw mb_error::InvalidRequest(E3634);
+	if (guid == GUID{})
+		throw mb_error::InvalidArgument(E3635);
+}
+
+static void checkSearchIdFormat(const std::optional<Enum::IdFormatType> &format)
+{
+	if (format && *format != Enum::EwsId && *format != Enum::HexEntryId)
+		throw mb_error::InvalidArgument(E3638);
+}
+
+static SRestriction *resGroup(mapi_rtype rt, const std::vector<SRestriction *> &nodes)
+{
+	auto list = context::construct<SOrRestriction>();
+	list->count = nodes.size();
+	list->pres  = nodes.empty() ? nullptr :
+	              context::alloc<SRestriction>(nodes.size());
+	for (size_t i = 0; i < nodes.size(); ++i)
+		list->pres[i] = *nodes[i];
+	auto res   = context::construct<SRestriction>();
+	res->rt    = rt;
+	res->andor = list;
+	return res;
+}
+
+static SRestriction *resContent(proptag_t tag, const char *text)
+{
+	auto cont = context::construct<SContentRestriction>();
+	cont->fuzzy_level     = FL_SUBSTRING | FL_IGNORECASE;
+	cont->proptag         = tag;
+	cont->propval.proptag = CHANGE_PROP_TYPE(tag, PT_UNICODE);
+	cont->propval.pvalue  = deconst(text);
+	auto res  = context::construct<SRestriction>();
+	res->rt   = RES_CONTENT;
+	res->cont = cont;
+	return res;
+}
+
+static SRestriction *resContentAny(std::initializer_list<proptag_t> tags,
+    const char *text)
+{
+	std::vector<SRestriction *> nodes;
+	for (auto tag : tags)
+		nodes.emplace_back(resContent(tag, text));
+	return resGroup(RES_OR, nodes);
+}
+
+static SRestriction *resSub(proptag_t subobject, const SRestriction *inner)
+{
+	auto sub = context::construct<SSubRestriction>();
+	sub->subobject = subobject;
+	sub->res = *inner;
+	auto res = context::construct<SRestriction>();
+	res->rt  = RES_SUBRESTRICTION;
+	res->sub = sub;
+	return res;
+}
+
+static SRestriction *resBool(proptag_t tag, bool value)
+{
+	auto prop = context::construct<SPropertyRestriction>();
+	prop->relop = relop::eq;
+	prop->proptag = prop->propval.proptag = tag;
+	prop->propval.pvalue = context::construct<uint8_t>(value);
+	auto res  = context::construct<SRestriction>();
+	res->rt   = RES_PROPERTY;
+	res->prop = prop;
+	return res;
+}
+
+static SRestriction *resNot(const SRestriction *inner)
+{
+	auto xnot = context::construct<SNotRestriction>();
+	xnot->res = *inner;
+	auto res  = context::construct<SRestriction>();
+	res->rt   = RES_NOT;
+	res->xnot = xnot;
+	return res;
+}
+
+static SRestriction *resExist(proptag_t tag)
+{
+	auto exist = context::construct<SExistRestriction>();
+	exist->proptag = tag;
+	auto res   = context::construct<SRestriction>();
+	res->rt    = RES_EXIST;
+	res->exist = exist;
+	return res;
+}
+
+/* The time of @tag lies in [@from, @until), in UTC seconds */
+static SRestriction *resTimeRange(proptag_t tag, int64_t from, int64_t until)
+{
+	std::vector<SRestriction *> nodes{resExist(tag)};
+	auto edge = [&](relop op, int64_t t) {
+		auto prop = context::construct<SPropertyRestriction>();
+		prop->relop = op;
+		prop->proptag = prop->propval.proptag = tag;
+		prop->propval.pvalue = context::construct<uint64_t>(
+		                       rop_util_unix_to_nttime(t));
+		auto res  = context::construct<SRestriction>();
+		res->rt   = RES_PROPERTY;
+		res->prop = prop;
+		nodes.emplace_back(res);
+	};
+	if (from != INT64_MIN)
+		edge(relop::ge, from);
+	if (until != INT64_MAX)
+		edge(relop::lt, until);
+	return resGroup(RES_AND, nodes);
+}
+
+/* The times that DateTimeReceived falls back to, see tItem::update */
+static constexpr proptag_t receivedTags[] = {PR_MESSAGE_DELIVERY_TIME,
+	PR_CLIENT_SUBMIT_TIME, PR_CREATION_TIME, PR_LAST_MODIFICATION_TIME};
+
+/* DateTimeReceived lies in [@from, @until) */
+static SRestriction *resReceived(int64_t from, int64_t until)
+{
+	std::vector<SRestriction *> alts, missing;
+	for (auto tag : receivedTags) {
+		auto nodes = missing;
+		nodes.emplace_back(resTimeRange(tag, from, until));
+		alts.emplace_back(resGroup(RES_AND, nodes));
+		missing.emplace_back(resNot(resExist(tag)));
+	}
+	return resGroup(RES_OR, alts);
+}
+
+static SRestriction *resSender(const char *text)
+{
+	return resContentAny({PR_SENT_REPRESENTING_NAME, PR_SENDER_NAME,
+	       PR_SENT_REPRESENTING_SMTP_ADDRESS, PR_SENDER_SMTP_ADDRESS,
+	       PR_SENT_REPRESENTING_EMAIL_ADDRESS, PR_SENDER_EMAIL_ADDRESS}, text);
+}
+
+static SRestriction *resRecipients(const char *text)
+{
+	return resSub(PR_MESSAGE_RECIPIENTS, resContentAny({PR_DISPLAY_NAME,
+	       PR_SMTP_ADDRESS, PR_EMAIL_ADDRESS}, text));
+}
+
+static bool searchCheap(const Search::Node &n)
+{
+	/* Times and flags cost less to check than texts */
+	using Field = Search::Field;
+	return n.kind == Search::Node::Kind::term &&
+	       (n.field == Field::received || n.field == Field::sent ||
+	       n.field == Field::isread || n.field == Field::hasattachment);
+}
+
+/**
+ * @categories: Tag of the Keywords property in the searched store, or 0
+ *
+ * The body comes last because it is the only property that is read from
+ * disk.
+ */
+static SRestriction *searchRestriction(const Search::Node &node, proptag_t categories)
+{
+	using Kind  = Search::Node::Kind;
+	using Field = Search::Field;
+	std::vector<SRestriction *> nodes;
+
+	switch (node.kind) {
+	case Kind::all:
+	case Kind::any:
+		for (const auto &c : node.children)
+			if (searchCheap(c))
+				nodes.emplace_back(searchRestriction(c, categories));
+		for (const auto &c : node.children)
+			if (!searchCheap(c))
+				nodes.emplace_back(searchRestriction(c, categories));
+		return resGroup(node.kind == Kind::all ? RES_AND : RES_OR, nodes);
+	case Kind::negate:
+		return resNot(searchRestriction(node.children.front(),
+		              categories));
+	case Kind::none:
+		/* An empty disjunction matches nothing */
+		return resGroup(RES_OR, nodes);
+	case Kind::term:
+		break;
+	}
+
+	const char *text = context::cpystr(node.text);
+	switch (node.field) {
+	case Field::subject:
+		return resContent(PR_SUBJECT, text);
+	case Field::body:
+		return resContent(PR_BODY, text);
+	case Field::from:
+		return resSender(text);
+	case Field::to:
+		/*
+		 * A subrestriction cannot tie an address to the recipient type,
+		 * so only the display names are compared.
+		 */
+		return resContent(PR_DISPLAY_TO, text);
+	case Field::cc:
+		return resContent(PR_DISPLAY_CC, text);
+	case Field::participants:
+		nodes = {resSender(text), resRecipients(text)};
+		return resGroup(RES_OR, nodes);
+	case Field::attachment:
+		return resSub(PR_MESSAGE_ATTACHMENTS, resContent(PR_ATTACH_LONG_FILENAME, text));
+	case Field::category:
+		return categories != 0 ? resContent(categories, text) : resGroup(RES_OR, nodes);
+	case Field::hasattachment:
+		return resBool(PR_HASATTACH, node.text == "true");
+	case Field::isread:
+		return resBool(PR_READ, node.text == "true");
+	case Field::received:
+		return resReceived(node.from, node.until);
+	case Field::sent:
+		return resTimeRange(PR_CLIENT_SUBMIT_TIME, node.from,
+		                    node.until);
+	case Field::any:
+		break;
+	}
+	nodes = {resContent(PR_SUBJECT, text), resSender(text), resRecipients(text),
+		resSub(PR_MESSAGE_ATTACHMENTS, resContent(PR_ATTACH_LONG_FILENAME, text))};
+	if (categories != 0)
+		nodes.emplace_back(resContent(categories, text));
+	nodes.emplace_back(resContent(PR_BODY, text));
+	return resGroup(RES_OR, nodes);
+}
+
+/*
+ * A search of the whole mailbox for mail covers mail, task and note folders,
+ * but neither calendars nor contacts. (EXC does this too.)
+ */
+static bool searchCoversClass(SearchKind kind, const char *cls, bool wholeMailbox)
+{
+	bool mail = cls == nullptr || *cls == '\0' ||
+	            class_match_prefix(cls, "IPF.Note") == 0;
+	switch (kind) {
+	case SearchKind::calendar:
+		return cls != nullptr && class_match_prefix(cls, "IPF.Appointment") == 0;
+	case SearchKind::contacts:
+		return cls != nullptr && class_match_prefix(cls, "IPF.Contact") == 0;
+	case SearchKind::message:
+		return mail;
+	case SearchKind::mail:
+		break;
+	}
+	if (!wholeMailbox)
+		return cls == nullptr || class_match_prefix(cls, "IPF.Contact") != 0;
+	return mail || class_match_prefix(cls, "IPF.Task") == 0 ||
+	       class_match_prefix(cls, "IPF.StickyNote") == 0;
+}
+
+/*
+ * Junk E-Mail and Sync Issues are never searched. Deleted Items is searched
+ * only on request. Hidden folders are skipped together with their subfolders.
+ */
+static void searchMailboxFolders(const context &ctx, const sFolderSpec &root,
+    SearchKind kind, bool includeDeleted, std::vector<SearchFolder> &folders)
+{
+	auto &exmdb = ctx.be().exmdb;
+	std::string dir = ctx.getDir(root);
+	uint32_t tableId, rowCount;
+	if (!exmdb.load_hierarchy_table(dir.c_str(), root.folderId,
+	    ctx.effectiveUser(root), TABLE_FLAG_DEPTH | TABLE_FLAG_NONOTIFICATIONS,
+	    nullptr, &tableId, &rowCount))
+		throw mb_error::InternalServerError(E3649);
+
+	auto unloadTable = HX::make_scope_exit([&]{exmdb.unload_table(dir.c_str(), tableId);});
+	static constexpr std::array<proptag_t, 6> tags = {PidTagFolderId, PR_DEPTH,
+		PR_FOLDER_TYPE, PR_CONTAINER_CLASS, PR_ATTR_HIDDEN, PR_CONTENT_COUNT};
+	TARRAY_SET table{};
+	if (rowCount != 0 && !exmdb.query_table(dir.c_str(), ctx.auth_info().username,
+	    CP_UTF8, tableId, tags, 0, rowCount, &table))
+		throw mb_error::InternalServerError(E3649);
+
+	auto fixed = [](uint64_t id) { return eid_t(1, id); };
+	bool hidePrivate = !ctx.seesPrivateItems(dir, root, ctx.permissions(dir, root.folderId));
+	/* Rows are depth first. A subtree ends where the depth drops back. */
+	uint32_t skipBelow = UINT32_MAX;
+
+	for (const TPROPVAL_ARRAY &row : table) {
+		auto fid = row.get<const uint64_t>(PidTagFolderId);
+		auto depth = row.get<const uint32_t>(PR_DEPTH);
+		if (fid == nullptr || depth == nullptr)
+			continue;
+		if (*depth > skipBelow)
+			continue;
+
+		skipBelow = UINT32_MAX;
+		auto hidden = row.get<const uint8_t>(PR_ATTR_HIDDEN);
+		if ((hidden != nullptr && *hidden) ||
+		    (!includeDeleted && *fid == fixed(PRIVATE_FID_DELETED_ITEMS)) ||
+		    *fid == fixed(PRIVATE_FID_JUNK) || *fid == fixed(PRIVATE_FID_SYNC_ISSUES)) {
+			skipBelow = *depth;
+			continue;
+		}
+		auto type = row.get<const uint32_t>(PR_FOLDER_TYPE);
+		auto count = row.get<const uint32_t>(PR_CONTENT_COUNT);
+		if ((type != nullptr && *type == FOLDER_SEARCH) ||
+		    (count != nullptr && *count == 0) ||
+		    !searchCoversClass(kind, row.get<const char>(PR_CONTAINER_CLASS), true))
+			continue;
+		if (!(itemRights(ctx, dir, *fid) & frightsReadAny))
+			continue;
+		folders.emplace_back(SearchFolder{dir, *fid, hidePrivate});
+	}
+}
+
+/* EXC applies IdFormat to the folder ids of the request too */
+static tFolderId searchFolderId(const std::string &id, bool hexIds)
+{
+	std::string bin;
+	if (!hexIds)
+		bin = base64_decode(id);
+	else if (id.size() % 2 == 0)
+		bin = hex2bin(id);
+	/* Unlike an EWS id, a hex entry id has no type tag */
+	if (bin.size() != (hexIds ? 46 : 47))
+		throw mb_error::InvalidIdMalformed(E3648);
+	tFolderId fid(sBase64Binary(std::move(bin)), tFolderId::ID_GUESS);
+	if (fid.type != tFolderId::ID_FOLDER)
+		throw mb_error::InvalidIdMalformed(E3648);
+	return fid;
+}
+
+/*
+ * A scope without a folder, or with the IPM subtree, means the whole
+ * mailbox. Any other folder is searched without its subfolders, whatever
+ * IsDeepTraversal says. EXC does so as well.
+ */
+static std::vector<SearchFolder> searchFolders(const context &ctx,
+    const sSearchScope &scope, SearchKind kind, bool includeDeleted, bool hexIds)
+{
+	std::vector<SearchFolder> folders;
+	static const tDistinguishedFolderId everything(Enum::msgfolderroot);
+	for (const auto &primary : scope.PrimaryMailboxSearchScope) {
+		sFolderSpec folder = primary.FolderId ?
+			ctx.resolveFolder(searchFolderId(*primary.FolderId, hexIds)) :
+			ctx.resolveFolder(primary.WellKnownFolder ? *primary.WellKnownFolder : everything);
+		std::string dir = ctx.getDir(folder);
+		size_t before = folders.size();
+		if (folder.location != sFolderSpec::PUBLIC &&
+		    folder.folderId == eid_t(1, PRIVATE_FID_IPMSUBTREE)) {
+			searchMailboxFolders(ctx, folder, kind, includeDeleted, folders);
+		} else {
+			auto rights = itemRights(ctx, dir, folder.folderId);
+			if (!(rights & frightsReadAny))
+				throw mb_error::AccessDenied(E3647);
+			static constexpr proptag_t tags[] = {PR_CONTAINER_CLASS};
+			auto props = ctx.getFolderProps(dir, folder.folderId, tags);
+			auto cls = props.get<const char>(PR_CONTAINER_CLASS);
+			if (searchCoversClass(kind, cls, false))
+				folders.emplace_back(SearchFolder{dir, folder.folderId,
+					!ctx.seesPrivateItems(dir, folder, rights)});
+		}
+		/* Drop folders that an earlier scope named already */
+		for (size_t i = before; i < folders.size(); ) {
+			bool h = std::any_of(folders.begin(), folders.begin() + before,
+			         [&](const SearchFolder &f) {
+			         	return f.fid == folders[i].fid && f.dir == folders[i].dir;
+			         });
+			if (h)
+				folders.erase(folders.begin() + i);
+			else
+				++i;
+		}
+	}
+	return folders;
+}
+
+/*
+ * For an exmdb without search_messages. Returns the number of matches, all of
+ * which go to @hits, newest first.
+ */
+template<typename F> static uint64_t searchTables(const context &ctx,
+    const std::vector<SearchFolder> &folders, F &&restrictionFor,
+    std::vector<SearchHit> &hits)
+{
+	auto &exmdb = ctx.be().exmdb;
+	SORT_ORDER sortKey{PROP_TYPE(PR_MESSAGE_DELIVERY_TIME),
+		PROP_ID(PR_MESSAGE_DELIVERY_TIME), TABLE_SORT_DESCEND};
+	const SORTORDER_SET sort{1, 0, 0, &sortKey};
+	uint64_t total = 0;
+
+	for (size_t i = 0; i < folders.size(); ++i) {
+		const auto &folder = folders[i];
+		const std::string &dir = folder.dir;
+		uint32_t tableId = 0, found = 0;
+		if (!exmdb.load_content_table(dir.c_str(), CP_UTF8, folder.fid,
+		    nullptr, TABLE_FLAG_NONOTIFICATIONS,
+		    restrictionFor(dir, folder.hidePrivate), &sort,
+		    &tableId, &found))
+			throw mb_error::InternalServerError(E3646);
+		auto unloadTable = HX::make_scope_exit([&, tableId] {
+			exmdb.unload_table(dir.c_str(), tableId);
+		});
+		total += found;
+		if (found == 0)
+			continue;
+
+		static constexpr std::array<proptag_t, 5> tags = {PidTagMid,
+			PR_MESSAGE_DELIVERY_TIME, PR_CLIENT_SUBMIT_TIME,
+			PR_CREATION_TIME, PR_LAST_MODIFICATION_TIME};
+		TARRAY_SET table{};
+		if (!exmdb.query_table(dir.c_str(), ctx.auth_info().username,
+		    CP_UTF8, tableId, tags, 0, found, &table))
+			throw mb_error::InternalServerError(E3646);
+		for (const TPROPVAL_ARRAY &row : table) {
+			auto mid = row.get<const uint64_t>(PidTagMid);
+			if (mid == nullptr)
+				continue;
+			/* Sort by the time that DateTimeReceived reports */
+			const uint64_t *time = nullptr;
+			for (auto tag : receivedTags) {
+				time = row.get<const uint64_t>(tag);
+				if (time != nullptr)
+					break;
+			}
+			hits.emplace_back(SearchHit{time != nullptr ? *time : 0, *mid, i});
+		}
+	}
+	std::stable_sort(hits.begin(), hits.end(), std::greater<>());
+	return total;
+}
+
+/* EXC reports these elements for every PropertySetName */
+static void searchShape(sShape &shape)
+{
+	for (auto tag : {PR_PARENT_ENTRYID, PR_MESSAGE_CLASS, PR_SUBJECT,
+	     PR_SENSITIVITY, PR_MESSAGE_DELIVERY_TIME, PR_MESSAGE_SIZE,
+	     PR_IMPORTANCE, PR_MESSAGE_FLAGS, PR_CLIENT_SUBMIT_TIME,
+	     PR_CREATION_TIME, PR_DISPLAY_CC, PR_DISPLAY_TO, PR_HASATTACH,
+	     PR_LAST_MODIFICATION_TIME, PR_CONVERSATION_ID, PR_FLAG_STATUS,
+	     PR_ICON_INDEX, PR_SEARCH_KEY, PR_SENDER_ADDRTYPE,
+	     PR_SENDER_EMAIL_ADDRESS, PR_SENDER_NAME, PR_SENDER_SMTP_ADDRESS,
+	     PR_SENT_REPRESENTING_ADDRTYPE, PR_SENT_REPRESENTING_EMAIL_ADDRESS,
+	     PR_SENT_REPRESENTING_NAME, PR_SENT_REPRESENTING_SMTP_ADDRESS,
+	     PR_CONVERSATION_INDEX, PR_READ})
+		shape.add(tag, sShape::FL_FIELD);
+	shape.add(NtCategories, PT_MV_UNICODE, sShape::FL_FIELD);
+	shape.add(NtTaskStartDate, PT_SYSTIME, sShape::FL_FIELD);
+	shape.add(NtTaskDueDate, PT_SYSTIME, sShape::FL_FIELD);
+	shape.add(NtTaskDateCompleted, PT_SYSTIME, sShape::FL_FIELD);
+	shape.add(PR_LOCAL_COMMIT_TIME).add(PR_BODY).add(PR_NORMALIZED_SUBJECT);
+	shape.add(NtSideEffects, PT_LONG);
+	shape.special |= sShape::Preview;
+}
+
+/*
+ * EXC reports DisplayTo, DisplayCc and Preview even when they are empty. Of
+ * the message flags it reports only IsDraft, and Flag only on flagged items.
+ */
+static void searchFinishItem(tItem &item, const sShape &shape, const SearchHit &hit,
+    const std::optional<int64_t> &maxPreview)
+{
+	item.IsSubmitted.reset();
+	item.IsFromMe.reset();
+	item.IsResend.reset();
+	item.IsUnmodified.reset();
+	if (item.Flag && item.Flag->FlagStatus == Enum::NotFlagged)
+		item.Flag.reset();
+	if (!item.DisplayCc)
+		item.DisplayCc.emplace();
+	if (!item.DisplayTo)
+		item.DisplayTo.emplace();
+	if (!item.Preview)
+		item.Preview.emplace();
+	if (maxPreview && *maxPreview < static_cast<int64_t>(item.Preview->size())) {
+		utf8_truncate(item.Preview->data(), static_cast<int>(*maxPreview));
+		item.Preview->resize(strlen(item.Preview->c_str()));
+	}
+	for (auto time : {&item.DateTimeReceived, &item.DateTimeSent,
+	     &item.DateTimeCreated, &item.LastModifiedTime})
+		if (*time)
+			(*time)->time = std::chrono::floor<std::chrono::seconds>((*time)->time);
+	item.SortKey = static_cast<int64_t>(hit.time) + searchTickOffset;
+	if (auto prop = shape.get(NtSideEffects, sShape::FL_ANY))
+		item.ExtendedProperty.emplace_back(*prop, NtSideEffects);
+	if (auto prop = shape.get(PR_NORMALIZED_SUBJECT, sShape::FL_ANY))
+		item.ExtendedProperty.emplace_back(*prop, NtSearchNormalizedSubject);
+}
+
+}
+
+/* Nothing is prepared ahead of a search. The request is only validated. */
+mResponseMessageType execute(mStartSearchSessionRequest &&request, const context &)
+{
+	checkSearchSession(request.SearchSessionId);
+	if (!listNamesAny(request.WarmupOptions))
+		throw mb_error::InvalidArgument(E3637);
+	if (!request.SearchScope.any)
+		throw mb_error::InvalidArgument(E3636);
+	checkSearchIdFormat(request.IdFormat);
+	mResponseMessageType data;
+	data.success();
+	return data;
+}
+
+/* A session keeps nothing but the cursors of its searches */
+mResponseMessageType execute(mEndSearchSessionRequest &&request,
+    const context &ctx)
+{
+	if (request.SearchSessionId) {
+		auto prefix = fmt::format("{}\n{}\n", *request.SearchSessionId,
+		              znul(ctx.auth_info().username));
+		std::lock_guard lk(searchCursorLock);
+		std::erase_if(searchCursors, [&](const SearchCursor &c)
+			{ return c.key.starts_with(prefix); });
+	}
+	mResponseMessageType data;
+	data.success();
+	return data;
+}
+
+/*
+ * The list of suggestions is always empty. Exchange sends the same when it
+ * has nothing to suggest.
+ */
+mGetSearchSuggestionsResponse execute(mGetSearchSuggestionsRequest &&request, const context &)
+{
+	static std::atomic<int64_t> batch{0};
+	static const std::string instance = GUID::random_new().repr();
+	checkSearchSession(request.SearchSessionId);
+	if (!listNamesAny(request.SuggestionTypes))
+		throw mb_error::InvalidArgument(E3639);
+	if (request.MaxSuggestionsCountPerSuggestionType &&
+	    *request.MaxSuggestionsCountPerSuggestionType < 0)
+		throw mb_error::InvalidArgument(E3640);
+	mGetSearchSuggestionsResponse data;
+	auto &suggestions = data.SearchSuggestions.emplace();
+	auto cur = batch.load(std::memory_order_relaxed);
+	int64_t next;
+	do {
+		next = cur == INT64_MAX ? 0 : cur + 1;
+	} while (!batch.compare_exchange_weak(cur, next, std::memory_order_relaxed));
+	suggestions.TDSuggestionsBatchId = next;
+	suggestions.TDSuggestionsInstanceId = instance;
+	data.success();
+	return data;
+}
+
+/**
+ * @filter: Builds the restriction for the SearchRestrictions of the request,
+ *          once per store. The parser for those lives in ews.
+ */
+mExecuteSearchResponse execute(const mExecuteSearchRequest &request,
+    const context &ctx, res_builder filter, void *arg)
+{
+	mExecuteSearchResponse data;
+	checkSearchSession(request.SearchSessionId);
+	if (!request.SearchScope.any)
+		throw mb_error::InvalidArgument(E3636);
+	auto types = gx_split_ws(request.ItemTypes.value_or(""));
+	if (types.size() != 1 || types[0] == "None")
+		throw mb_error::InvalidArgument(E3641);
+
+	SearchKind kind = types[0] == "MailItems" ? SearchKind::mail :
+	                  types[0] == "MessageItems" ? SearchKind::message :
+	                  types[0] == "CalendarItems" ? SearchKind::calendar :
+	                  types[0] == "Contacts" ? SearchKind::contacts :
+	                  throw mb_error::InvalidArgument(E3642);
+	checkSearchIdFormat(request.IdFormat);
+	if (request.SortOrder && *request.SortOrder == "Relevance")
+		throw mb_error::InvalidArgument(E3645);
+	int64_t rowCount = request.ResultRowCount.value_or(searchPageSize);
+	int64_t offset = request.ResultRowOffset.value_or(0);
+	if (rowCount < 0 || offset < 0)
+		throw mb_error::InvalidArgument(E3643);
+	if (request.MaxPreviewLength && *request.MaxPreviewLength < 0)
+		throw mb_error::InvalidArgument(E3650);
+	rowCount = std::min(rowCount, offset == 0 ? searchPageSize :
+	           searchPageMax);
+	auto query = Search::parse(request.Query.value_or(std::string()),
+	             ctx.culture());
+	if (query.tooComplex)
+		throw mb_error::InternalServerError(E3644);
+
+	auto &results = data.SearchResults.emplace();
+	results.hexIds = request.IdFormat && *request.IdFormat == Enum::HexEntryId;
+	results.additionalIds = request.ReturnAdditionalIds.value_or(false);
+	results.SearchTerms = std::move(query.terms);
+	results.QueryId = GUID::random_new().repr();
+	/* Exchange sets MoreResultsAvailable when it did not search at all */
+	results.MoreResultsAvailable = query.empty || rowCount == 0;
+	bool includeDeleted = request.IncludeDeleted.value_or(false);
+	std::vector<SearchFolder> folders;
+	if (!results.MoreResultsAvailable)
+		folders = searchFolders(ctx, request.SearchScope, kind,
+		          includeDeleted, results.hexIds);
+
+	std::unordered_map<std::string, SRestriction *> dirRes;
+	auto restrictionFor = [&](const std::string &dir, bool hidePrivate) {
+		auto &res = dirRes[dir];
+		if (res == nullptr) {
+			sGetNameId getId = [&](const property_name &name) {
+				return ctx.getNamedPropId(dir, name);
+			};
+			auto catId = ctx.getNamedPropId(dir, NtCategories);
+			proptag_t catTag = catId != 0 ? PROP_TAG(PT_MV_UNICODE, catId) : 0;
+			res = searchRestriction(query.root, catTag);
+			if (filter != nullptr)
+				res = tRestriction::all(res, filter(arg, getId, essdnResolver(ctx)));
+		}
+		if (!hidePrivate)
+			return res;
+		return tRestriction::all(context::construct<SRestriction>(*res),
+		       matchPrivate(false));
+	};
+
+	auto &exmdb = ctx.be().exmdb;
+	uint64_t wanted = static_cast<uint64_t>(offset) + rowCount;
+	std::vector<SearchHit> hits;
+	std::vector<std::string> dirs; /* of SearchHit::folder */
+	bool more = false;
+
+	/* Get the next hits of @g */
+	auto fetch = [&](SearchCursor::Group &g, size_t gi, uint64_t want) {
+		std::vector<eid_t> mids;
+		std::vector<uint64_t> times;
+		BOOL more_hits = false;
+		if (!exmdb.search_messages(g.dir.c_str(), CP_UTF8, g.fids,
+		    restrictionFor(g.dir, g.hidePrivate), g.time, g.mid,
+		    std::min<uint64_t>(want, UINT32_MAX), &mids, &times,
+		    &more_hits) || mids.size() != times.size())
+			return false;
+		for (size_t i = 0; i < mids.size(); ++i)
+			g.pending.emplace_back(SearchHit{times[i], mids[i], gi});
+		if (!mids.empty()) {
+			g.time = times.back();
+			g.mid  = mids.back();
+		}
+		g.done = !more_hits || mids.empty();
+		return true;
+	};
+
+	/* SearchRestrictions are not part of the key, so those are not kept */
+	auto paged = [&]() {
+		auto key = searchCursorKey(*request.SearchSessionId, ctx,
+		           request.Query.value_or(""), kind, includeDeleted,
+		           folders);
+		std::optional<SearchCursor> cur;
+		if (filter == nullptr)
+			cur = searchCursorTake(key);
+		if (!cur) {
+			cur.emplace();
+			cur->key    = std::move(key);
+			cur->groups = searchGroups(folders);
+		}
+		auto &groups = cur->groups;
+		/* One more than the page tells whether there are more */
+		uint64_t need = wanted + 1;
+		while (cur->hits.size() < need && !cur->done) {
+			SearchCursor::Group *best = nullptr;
+			for (size_t gi = 0; gi < groups.size(); ++gi) {
+				auto &g = groups[gi];
+				if (g.pending.empty() && !g.done &&
+				    !fetch(g, gi, need - cur->hits.size()))
+					return false;
+				if (!g.pending.empty() && (best == nullptr ||
+				    g.pending.front() > best->pending.front()))
+					best = &g;
+			}
+			if (best == nullptr) {
+				cur->done = true;
+				break;
+			}
+			cur->hits.push_back(best->pending.front());
+			best->pending.pop_front();
+		}
+		more = cur->hits.size() > wanted;
+		auto end = std::min<uint64_t>(wanted, cur->hits.size());
+		if (static_cast<uint64_t>(offset) < end)
+			hits.assign(cur->hits.begin() + offset,
+			            cur->hits.begin() + end);
+		for (const auto &g : groups)
+			dirs.emplace_back(g.dir);
+		if (filter == nullptr)
+			searchCursorPut(std::move(*cur));
+		return true;
+	};
+
+	if (!folders.empty() && !paged()) {
+		hits.clear();
+		auto total = searchTables(ctx, folders, restrictionFor, hits);
+		if (static_cast<uint64_t>(offset) < hits.size())
+			hits.erase(hits.begin(), hits.begin() + offset);
+		else
+			hits.clear();
+		if (hits.size() > static_cast<uint64_t>(rowCount))
+			hits.resize(rowCount);
+		for (const auto &f : folders)
+			dirs.push_back(f.dir);
+		more = total > wanted;
+	}
+	if (!folders.empty())
+		results.MoreResultsAvailable = more;
+
+	sShape shape{tItemResponseShape()};
+	searchShape(shape);
+	for (const auto &hit : hits) try {
+		const std::string &dir = dirs[hit.folder];
+		ctx.getNamedTags(dir, shape);
+		auto props = ctx.getItemProps(dir, hit.mid, shape.proptags_vec());
+		shape.clean();
+		shape.properties(props);
+		sItem &item = results.Items.emplace_back(tItem::create(shape));
+		std::visit([&](auto &i) { searchFinishItem(i, shape, hit, request.MaxPreviewLength); }, item);
+	} catch (const DispatchError &err) {
+		/* The item may have been deleted since the table was read */
+		mlog(LV_WARN, "%s: ExecuteSearch skipped an item: %s",
+		     ctx.be().tag, err.what());
+	}
+	results.SearchResultsCount = results.Items.size();
+	data.success();
+	return data;
+}
+
+}

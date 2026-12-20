@@ -237,27 +237,27 @@ BOOL cu_create_folder(const char *dir, int user_id,
 	return *pfolder_id != 0 ? TRUE : false;
 }
 
-bool cu_get_propids(const PROPNAME_ARRAY &names, PROPID_ARRAY *ppropids)
+bool cu_get_propids(std::span<const property_name> names, PROPID_ARRAY *ppropids)
 {
 	return exmdb_client->get_named_propids(cu_get_maildir(), false,
-	       &names, ppropids);
+	       names, ppropids);
 }
 
-bool cu_get_propids_create(const PROPNAME_ARRAY &names, PROPID_ARRAY *ids)
+bool cu_get_propids_create(std::span<const property_name> names, PROPID_ARRAY *ids)
 {
 	return exmdb_client->get_named_propids(cu_get_maildir(),
-	       TRUE, &names, ids);
+	       TRUE, names, ids);
 }
 
-BOOL cu_get_propname(propid_t propid, PROPERTY_NAME **pppropname) try
+bool cu_get_propname(propid_t propid, property_name *name) try
 {
 	PROPNAME_ARRAY propnames;
 	
 	if (!exmdb_client->get_named_propnames(cu_get_maildir(),
 	    {&propid, 1}, &propnames) || propnames.size() != 1)
 		return FALSE;	
-	*pppropname = propnames.ppropname;
-	return TRUE;
+	*name = std::move(propnames[0]);
+	return true;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "E-2228: ENOMEM");
 	return false;

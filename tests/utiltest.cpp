@@ -38,6 +38,8 @@
 #define assert(x) do { if (!(x)) { printf("%s failed\n", #x); return EXIT_FAILURE; } } while (false)
 using namespace gromox;
 
+static int have_icu;
+
 static int t_cookie_jar()
 {
 	cookie_jar jar;
@@ -924,6 +926,57 @@ static int t_tzdef()
 	int32_t ofs = 0;
 	if (!tz_to_offset(d, 369 * 86400, ofs))
 		return EXIT_FAILURE;
+
+	/* UTC instants around the changes, north and south of the equator */
+	TZDEF ny, syd;
+	auto &n = ny.rules.emplace_back();
+	n.flags = TZRULE_FLAG_EFFECTIVE_TZREG;
+	n.year  = 2007;
+	n.bias  = 300;
+	n.daylightbias       = -60;
+	n.daylightdate.month = 3;
+	n.daylightdate.day   = 2;
+	n.daylightdate.hour  = 2;
+	n.standarddate.month = 11;
+	n.standarddate.day   = 1;
+	n.standarddate.hour  = 2;
+	auto &s = syd.rules.emplace_back();
+	s.flags = TZRULE_FLAG_EFFECTIVE_TZREG;
+	s.year = 2008;
+	s.bias = -600;
+	s.daylightbias = -60;
+	s.daylightdate.month = 10;
+	s.daylightdate.day   = 1;
+	s.daylightdate.hour  = 2;
+	s.standarddate.month = 4;
+	s.standarddate.day   = 1;
+	s.standarddate.hour  = 3;
+	static constexpr struct {
+		bool south;
+		time_t utc;
+		int32_t bias;
+	} cases[] = {
+		{false, 1772951400, 300}, /* 2026-03-08T06:30Z, 01:30 EST */
+		{false, 1772953199, 300},
+		{false, 1772953200, 240}, /* 07:00Z, 03:00 EDT */
+		{false, 1793511000, 240}, /* 2026-11-01T05:30Z, 01:30 EDT */
+		{false, 1793512800, 300}, /* 06:00Z, 01:00 EST */
+		{false, 1793514600, 300},
+		{false, 1767232800, 300}, /* 2026-01-01T02:00Z, still 2025 */
+		{true, 1775318399, -660}, /* 2026-04-04T15:59:59Z */
+		{true, 1775318400, -600}, /* 16:00Z, 02:00 AEST */
+		{true, 1791043199, -600}, /* 2026-10-03T15:59:59Z */
+		{true, 1791043200, -660}, /* 16:00Z, 03:00 AEDT */
+		{true, 1767189600, -660}, /* 2025-12-31T14:00Z, 2026 there */
+	};
+	for (const auto &c : cases) {
+		if (!tz_utc_to_offset(c.south ? syd : ny, c.utc, ofs) ||
+		    ofs != c.bias) {
+			printf("tzdef: bias %d at %lld, expected %d\n", ofs,
+			       static_cast<long long>(c.utc), c.bias);
+			return EXIT_FAILURE;
+		}
+	}
 	return EXIT_SUCCESS;
 }
 
@@ -1013,6 +1066,49 @@ static int t_fb_recur()
 	return EXIT_SUCCESS;
 }
 
+static int t_fb_merged()
+{
+	/* Six slots of 30 minutes; any other state covers working elsewhere */
+	static constexpr time_t t0 = 1793577600, slot = 1800;
+	static constexpr struct {
+		int from, to;
+		uint32_t status;
+	} rows[] = {
+		{0, 6, olWorkingElsewhere}, {1, 2, olTentative}, {2, 3, olBusy},
+		{3, 4, olOutOfOffice}, {3, 4, olBusy}, {4, 5, olFree},
+	};
+	std::vector<freebusy_event> events;
+	for (const auto &r : rows) {
+		auto &ev = events.emplace_back();
+		ev.start_time  = t0 + r.from * slot;
+		ev.end_time    = t0 + r.to * slot;
+		ev.busy_status = r.status;
+	}
+	auto v = fb_merged_view(events, t0, t0 + 6 * slot, slot, true);
+	if (v != "412344") {
+		printf("fb_merged: have %s, want 412344\n", v.c_str());
+		return EXIT_FAILURE;
+	}
+	/* The default is the view of EWS, where that state counts as free */
+	v = fb_merged_view(events, t0, t0 + 6 * slot, slot);
+	if (v != "012300") {
+		printf("fb_merged: have %s, want 012300\n", v.c_str());
+		return EXIT_FAILURE;
+	}
+	std::reverse(events.begin(), events.end());
+	v = fb_merged_view(events, t0, t0 + 6 * slot, slot);
+	if (v != "012300") {
+		printf("fb_merged: order of events matters (%s)\n", v.c_str());
+		return EXIT_FAILURE;
+	}
+	v = fb_merged_view(events, t0, t0 + 6 * slot, slot, true);
+	if (v != "412344") {
+		printf("fb_merged: order of events matters (%s)\n", v.c_str());
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
 static alloc_context t_alloc_mgr;
 static void *t_alloc(size_t z) { return t_alloc_mgr.alloc(z); }
 
@@ -1078,6 +1174,135 @@ static int t_floating_dt()
 	return EXIT_SUCCESS;
 }
 
+/**
+ * Test a yearly pattern with a period over twelve months. It has its
+ * FirstDateTime past 1601. The month comes from it all the same.
+ */
+static int t_yearly_period()
+{
+	/* 1601-01, 1601-06, 1602-01, 1602-06, 1604-02-29, 1604-03 */
+	static constexpr std::pair<uint32_t, unsigned int> months[] = {
+		{0, 1}, {151, 6}, {365, 1}, {516, 6}, {1154, 2}, {1155, 3},
+	};
+	for (const auto &[days, month] : months) {
+		if (ical_firstdatetime_month(days * 1440) == month)
+			continue;
+		printf("yearly: day %u is not in month %u\n",
+			static_cast<unsigned int>(days), month);
+		return EXIT_FAILURE;
+	}
+
+	/* Every two years on 1 June, from 2028 */
+	static constexpr time_t jun28 = 1843430400, jun30 = 1906502400,
+		jun32 = 1969660800, jun34 = 2032732800,
+		jan28 = 1830297600, jan35 = 2051222400;
+	APPOINTMENT_RECUR_PAT apr;
+	auto &rp = apr.recur_pat;
+	rp.recurfrequency = IDC_RCEV_PAT_ORB_YEARLY;
+	rp.patterntype = rptMonth;
+	rp.period = 24;
+	rp.pts.dayofmonth = 1;
+	rp.firstdatetime = 516 * 1440;
+	rp.endtype = IDC_RCEV_PAT_ERB_NOEND;
+	rp.startdate = rop_util_unix_to_rtime(jun28);
+	apr.starttimeoffset = 480;
+	apr.endtimeoffset = 540;
+	static constexpr time_t h8 = 8 * 3600;
+	auto v = fb_starts(apr, jun28 + h8, jan28, jan35);
+	if (v != std::vector<time_t>{jun28 + h8, jun30 + h8, jun32 + h8,
+	    jun34 + h8}) {
+		printf("yearly: %zu occurrences of a two-year series\n", v.size());
+		return EXIT_FAILURE;
+	}
+
+	/* First Monday of June, every year from 2028 */
+	static constexpr time_t mon28 = 1843776000, mon29 = 1875225600,
+		mon30 = 1906675200, jan31 = 1924992000;
+	rp.patterntype = rptMonthNth;
+	rp.period = 12;
+	rp.pts.monthnth.weekrecur = 1 << 1;
+	rp.pts.monthnth.recurnum = 1;
+	rp.firstdatetime = 151 * 1440;
+	rp.startdate = rop_util_unix_to_rtime(mon28);
+	v = fb_starts(apr, mon28 + h8, jan28, jan31);
+	if (v != std::vector<time_t>{mon28 + h8, mon29 + h8, mon30 + h8}) {
+		printf("yearly: %zu occurrences of a relative series\n", v.size());
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
+/* Test that the same month goes into the RRULE of an exported object */
+static int t_yearly_export()
+{
+	char input[] =
+		"BEGIN:VCALENDAR\r\n"
+		"VERSION:2.0\r\n"
+		"PRODID:-//Gromox//utiltest//EN\r\n"
+		"BEGIN:VEVENT\r\n"
+		"UID:two-year-series\r\n"
+		"DTSTAMP:20260909T120000Z\r\n"
+		"SUMMARY:every two years\r\n"
+		"DTSTART:20280601T080000Z\r\n"
+		"DTEND:20280601T090000Z\r\n"
+		"RRULE:FREQ=YEARLY;INTERVAL=2;BYMONTHDAY=1;BYMONTH=6\r\n"
+		"END:VEVENT\r\n"
+		"END:VCALENDAR\r\n";
+	ical ic;
+	if (!ic.load_from_str(std::string(input)))
+		return EXIT_FAILURE;
+	oxcical_converter cvt;
+	cvt.alloc = t_alloc;
+	cvt.get_propids = ee_get_propids;
+	cvt.id2user = [](unsigned int, std::string &) -> ec_error_t { return ecNotFound; };
+	auto mc = cvt.ical_to_mapi_single(ic);
+	if (mc == nullptr) {
+		printf("yearly: import failed\n");
+		return EXIT_FAILURE;
+	}
+
+	/* Move FirstDateTime to 1602-06, as a start in an even year has it */
+	const property_name name = {MNID_ID, PSETID_Appointment, PidLidAppointmentRecur};
+	PROPID_ARRAY ids;
+	if (!ee_get_propids({&name, 1}, &ids) || ids.size() != 1)
+		return EXIT_FAILURE;
+	auto tag = PROP_TAG(PT_BINARY, ids[0]);
+	auto bin = mc->proplist.get<const BINARY>(tag);
+	APPOINTMENT_RECUR_PAT apr;
+	EXT_PULL ep;
+	if (bin == nullptr)
+		return EXIT_FAILURE;
+	ep.init(bin->pb, bin->cb, t_alloc, EXT_FLAG_UTF16);
+	if (ep.g_apptrecpat(&apr) != pack_result::ok ||
+	    apr.recur_pat.period != 24) {
+		printf("yearly: imported pattern is not a two-year one\n");
+		return EXIT_FAILURE;
+	}
+	apr.recur_pat.firstdatetime = 516 * 1440;
+	EXT_PUSH push;
+	if (!push.init(nullptr, 0, EXT_FLAG_UTF16) ||
+	    push.p_apptrecpat(apr) != pack_result::ok)
+		return EXIT_FAILURE;
+	BINARY nb;
+	nb.cb = push.m_offset;
+	nb.pb = push.m_udata;
+	if (mc->proplist.set(tag, &nb) != ecSuccess)
+		return EXIT_FAILURE;
+
+	ic = {};
+	std::string out;
+	if (!cvt.mapi_to_ical(*mc, ic) || ic.serialize(out) != ecSuccess) {
+		printf("yearly: export failed\n");
+		return EXIT_FAILURE;
+	}
+	if (out.find("INTERVAL=2") == std::string::npos ||
+	    out.find("BYMONTH=6") == std::string::npos) {
+		printf("yearly: wrong month in %s\n", out.c_str());
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
 static ec_error_t essdn_id2user(unsigned int, std::string &out)
 {
 	out = "sender@example.org";
@@ -1117,6 +1342,148 @@ static int t_res_mvprop()
 	assert(r.eval(&s1) && !r.eval(&s2) && r.eval(&s3) && !r.eval(&s0));
 	r.relop = RELOP_NE;
 	assert(!r.eval(&s1) && r.eval(&s2) && !r.eval(&s3) && r.eval(&s0));
+	return EXIT_SUCCESS;
+}
+
+#define softassert(x) \
+	do { \
+		if (!(x)) { \
+			printf("%s failed\n", #x); \
+			if (have_icu) \
+				return EXIT_FAILURE; \
+		} \
+	} while (false)
+static int t_utf8_fold()
+{
+	static constexpr unsigned int both = UTF8FOLD_CASE | UTF8FOLD_NONSPACE;
+
+	softassert(utf8_fold("Ångström", UTF8FOLD_CASE) == "ångström");
+	softassert(utf8_fold("Ångström", UTF8FOLD_NONSPACE) == "Angstrom");
+	softassert(utf8_fold("ΟΔΥΣΣΕΥΣ", UTF8FOLD_CASE) == "οδυσσευσ");
+	softassert(utf8_fold("Ёлка", both) == "елка");
+	/* U+212B ANGSTROM SIGN */
+	softassert(utf8_fold("\xe2\x84\xab", both) == "a");
+	/* U+0130 LATIN CAPITAL LETTER I WITH DOT ABOVE */
+	softassert(utf8_fold("\xc4\xb0", both) == "i");
+	/* Unicode does not decompose a letter with a stroke. */
+	softassert(utf8_fold("Łódź", both) == "łodz");
+	/* Marks are removed from Latin, Greek and Cyrillic letters only. */
+	softassert(utf8_fold("が", both) == "が");
+	/* Bytes that are not UTF-8 stay, and so does an overlong form. */
+	softassert(utf8_fold("a\xff" "B", UTF8FOLD_CASE) == "a\xff" "b");
+	softassert(utf8_fold("\xc1\x81", UTF8FOLD_CASE) == "\xc1\x81");
+	/* The characters next to A to Z and a to z have no case. */
+	softassert(utf8_fold("@AZ[`az{", UTF8FOLD_CASE) == "@az[`az{");
+	softassert(utf8_fold("@AZ[`az{", UTF8FOLD_NONSPACE) == "@AZ[`az{");
+	/* ASCII ends at U+007F. */
+	softassert(utf8_fold("\x7f\xc2\x80", both) == "\x7f\xc2\x80");
+
+	/*
+	 * Text that is the same when folded with one flag must also be the
+	 * same when folded with both. Whoever keeps text folded with both
+	 * flags, to find candidates for a search that folds with one, relies
+	 * on it. It holds for every code point and thus for well-formed text.
+	 */
+	for (char32_t c = 1; c <= 0x10FFFF; ++c) {
+		if (c >= 0xD800 && c <= 0xDFFF)
+			continue;
+		auto s = uchar_to_utf8(c);
+		auto full = utf8_fold(s, both);
+		softassert(utf8_fold(utf8_fold(s, UTF8FOLD_CASE), both) == full);
+		softassert(utf8_fold(utf8_fold(s, UTF8FOLD_NONSPACE), both) == full);
+		softassert(utf8_fold(full, both) == full);
+	}
+	/*
+	 * It does not hold for other text. Here a mark goes away between two
+	 * bytes that are not UTF-8, and they form a capital sigma that was not
+	 * folded.
+	 */
+	softassert(utf8_fold("\xce\xcc\x80\xa3", both) == "\xce\xa3");
+	/* The Unicode version is part of the number. */
+	assert(utf8_fold_version() >> 24 != 0);
+	return EXIT_SUCCESS;
+}
+
+static bool res_content_eval(const char *hay, const char *needle,
+    uint32_t fuzzy)
+{
+	RESTRICTION_CONTENT rc{};
+	rc.fuzzy_level = fuzzy;
+	rc.proptag = PR_SUBJECT;
+	rc.propval = {PR_SUBJECT, deconst(needle)};
+	return rc.eval(hay);
+}
+
+static int t_res_content_words()
+{
+	auto test = res_content_eval;
+
+	assert(test("Quarterly report draft", "rep", FL_SUBSTRING | FL_PREFIX_ON_ANY_WORD));
+	assert(test("Quarterly report draft", "REP", FL_SUBSTRING | FL_PREFIX_ON_ANY_WORD | FL_IGNORECASE));
+	assert(!test("Quarterly report draft", "REP", FL_SUBSTRING | FL_PREFIX_ON_ANY_WORD));
+	assert(!test("Quarterly report draft", "port", FL_SUBSTRING | FL_PREFIX_ON_ANY_WORD));
+	assert(test("re:report", "rep", FL_PREFIX_ON_ANY_WORD));
+	assert(test("Quarterly", "quart", FL_PREFIX_ON_ANY_WORD | FL_IGNORECASE));
+
+	assert(test("the report draft", "report draft", FL_PHRASE_MATCH));
+	assert(!test("the reports draft", "report draft", FL_PHRASE_MATCH));
+	assert(!test("the report drafts", "report draft", FL_PHRASE_MATCH));
+	assert(test("Report, draft and more", "report", FL_PHRASE_MATCH | FL_IGNORECASE));
+
+	assert(test("unreported report", "report", FL_PHRASE_MATCH));
+	/* Quotation marks and a no-break space are not part of a word. */
+	softassert(test("the \xc2\xabreport\xc2\xbb", "report", FL_PHRASE_MATCH));
+	softassert(test("the\xc2\xa0report", "rep", FL_PREFIX_ON_ANY_WORD));
+	softassert(!test("the r\xc3\xa9port", "port", FL_PREFIX_ON_ANY_WORD));
+	softassert(!test("report\xc3\xa9", "report", FL_PHRASE_MATCH));
+	/* An end of the needle that is not part of a word needs no boundary. */
+	assert(test("re:report", "re:", FL_PHRASE_MATCH));
+	assert(test("report draft", "report ", FL_PHRASE_MATCH));
+	assert(test("c++11", "c++", FL_PHRASE_MATCH));
+	assert(test("the report", " report", FL_PREFIX_ON_ANY_WORD));
+	assert(test("report(draft)", "(draft", FL_PREFIX_ON_ANY_WORD));
+	/* Chinese, Japanese and Thai have no spaces between words. */
+	softassert(test("東京都庁舎", "都庁", FL_PREFIX_ON_ANY_WORD));
+	softassert(test("東京都庁舎は新宿区にあります", "新宿区", FL_PHRASE_MATCH));
+	softassert(test("サーバー2台", "サーバー", FL_PHRASE_MATCH));
+	softassert(test("ฉันรักภาษาไทย", "ภาษา", FL_PREFIX_ON_ANY_WORD));
+	/* Korean has them. */
+	assert(!test("한국어 사전", "국어", FL_PREFIX_ON_ANY_WORD));
+	/* A stray byte, '_' and a combining mark are parts of a word. */
+	assert(!test("a\xffreport", "report", FL_PREFIX_ON_ANY_WORD));
+	assert(!test("my_report", "report", FL_PREFIX_ON_ANY_WORD));
+	assert(!test("re\xcc\x81port", "port", FL_PREFIX_ON_ANY_WORD));
+	/* The start of the text is a boundary whatever is in front of it. */
+	assert(test(&"xreport"[1], "rep", FL_PREFIX_ON_ANY_WORD));
+
+	assert(test("unreported", "report", FL_SUBSTRING));
+	assert(!test("unreported", "report", FL_PREFIX));
+	return EXIT_SUCCESS;
+}
+
+static int t_res_content_unicode()
+{
+	auto test = res_content_eval;
+	auto ci = FL_SUBSTRING | FL_IGNORECASE;
+	auto loose = ci | FL_IGNORENONSPACE;
+	assert(test("Herr MÜLLER", "müller", ci));
+	assert(!test("Herr MÜLLER", "müller", FL_SUBSTRING));
+	softassert(!test("Herr Müller", "muller", ci));
+	softassert(test("Herr Müller", "muller", loose));
+	/* The ü is decomposed here. */
+	softassert(test("Herr Mu\xcc\x88ller", "MÜLLER", loose));
+	softassert(test("ΟΔΥΣΣΕΥΣ", "οδυσσευς", ci));
+	assert(test("Привет", "ПРИВЕТ", ci));
+	/* Unicode does not decompose a letter with a stroke. */
+	softassert(test("Łódź", "łodz", loose));
+	softassert(!test("Łódź", "lodz", loose));
+	assert(test("Straße", "STRAẞE", ci));
+	assert(!test("Straße", "strasse", loose));
+	softassert(test("Café Crème", "cafe", FL_PREFIX | FL_LOOSE));
+	softassert(test("Crème brûlée", "BRULEE", FL_PHRASE_MATCH | FL_LOOSE));
+	assert(test("ÉTÉ", "été", FL_FULLSTRING | FL_IGNORECASE));
+	/* Marks are removed from Latin, Greek and Cyrillic letters only. */
+	assert(!test("が", "か", loose));
 	return EXIT_SUCCESS;
 }
 
@@ -1322,6 +1689,8 @@ static int runner()
 		t_cmp_binary, t_cmp_guid, t_cmp_svreid, t_cmp_icaltime,
 		t_wildcard, t_utf8_prefix, t_eidcvt, t_cvidx, t_fwd_notif_rcpt, t_bin2cstr, t_log_escape,
 		t_string, t_midstr, t_unfold, t_time, t_tzdef, t_floating_dt, t_essdn, t_fb_recur,
+		t_fb_merged, t_yearly_period, t_yearly_export,
+		t_utf8_fold, t_res_content_words, t_res_content_unicode,
 		t_res_mvprop, t_srchkey_words, t_array_growth, t_rfc822_years, t_stream_skip,
 		t_xml_attrs,
 	};
@@ -1374,6 +1743,7 @@ int main(int argc, char **argv)
 	static_assert(sizeof(be32_to_cpu(0)) == sizeof(uint32_t));
 	static_assert(sizeof(be64_to_cpu(0)) == sizeof(uint64_t));
 	setup_utf8_locale();
+	have_icu = icu_available();
 	auto ret = runner();
 	if (ret != EXIT_SUCCESS)
 		printf("FAILED\n");

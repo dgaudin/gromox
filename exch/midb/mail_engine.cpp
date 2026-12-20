@@ -263,7 +263,8 @@ static uint64_t me_get_digest(sqlite3 *psqlite, const char *mid_string,
 	}
 	auto pstmt = gx_sql_prep(psqlite, "SELECT uid, recent, read,"
 	             " unsent, flagged, replied, forwarded, deleted,"
-	             " folder_id, keywords FROM messages WHERE mid_string=?");
+	             " folder_id, keywords, received FROM messages"
+	             " WHERE mid_string=?");
 	if (pstmt == nullptr)
 		return 0;
 	sqlite3_bind_text(pstmt, 1, mid_string, -1, SQLITE_STATIC);
@@ -280,6 +281,16 @@ static uint64_t me_get_digest(sqlite3 *psqlite, const char *mid_string,
 	digest["forwarded"] = Json::Value::UInt64(pstmt.col_int64(6));
 	digest["deleted"]   = Json::Value::UInt64(pstmt.col_int64(7));
 	digest["keywords"]  = pstmt.col_text(9);
+	/*
+	 * The digest has the date of the first Received header, or Date.
+	 * Prefer the delivery time, which SEARCH already uses.
+	 */
+	auto rcvd = pstmt.col_uint64(10);
+	if (rcvd != 0) {
+		char buf[64];
+		make_rfc_date(buf, std::size(buf), rop_util_nttime_to_unix(rcvd));
+		digest["received"] = base64_encode(buf);
+	}
 	return folder_id;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "E-1139: ENOMEM");
@@ -1328,11 +1339,10 @@ static bool me_get_kw_propid(IDB_ITEM *pidb, const char *dir, propid_t &out)
 	out = pidb->kw_propid;
 	if (out != 0)
 		return true;
-	const PROPERTY_NAME name = {MNID_STRING, PS_PUBLIC_STRINGS, 0, deconst("Keywords")};
-	const PROPNAME_ARRAY req = {1, deconst(&name)};
+	const property_name req[] = {{MNID_STRING, PS_PUBLIC_STRINGS, 0, deconst("Keywords")}};
 	PROPID_ARRAY rsp{};
-	if (!exmdb_client->get_named_propids(dir, false, &req, &rsp) ||
-	    rsp.size() != 1)
+	if (!exmdb_client->get_named_propids(dir, false, req, &rsp) ||
+	    rsp.size() != std::size(req))
 		return false;
 	out = pidb->kw_propid = rsp[0];
 	return true;
@@ -3841,11 +3851,10 @@ static int me_prflg(std::span<char *> argv, int sockd) try
 static int me_set_categories(const char *dir, uint64_t msg_id,
     std::vector<std::string> &&vec)
 {
-	const PROPERTY_NAME kw_name = {MNID_STRING, PS_PUBLIC_STRINGS, 0, deconst("Keywords")};
-	const PROPNAME_ARRAY kw_req = {1, deconst(&kw_name)};
+	const PROPERTY_NAME kw_name[] = {{MNID_STRING, PS_PUBLIC_STRINGS, 0, deconst("Keywords")}};
 	PROPID_ARRAY kw_rsp{};
-	if (!exmdb_client->get_named_propids(dir, TRUE, &kw_req, &kw_rsp) ||
-	    kw_rsp.size() != 1 || kw_rsp[0] == 0)
+	if (!exmdb_client->get_named_propids(dir, TRUE, kw_name, &kw_rsp) ||
+	    kw_rsp.size() != std::size(kw_name) || kw_rsp[0] == 0)
 		return MIDB_E_MDB_SETMSGPROPS;
 	const proptag_t tags[] = {PROP_TAG(PT_MV_UNICODE, kw_rsp[0])};
 	if (vec.empty()) {

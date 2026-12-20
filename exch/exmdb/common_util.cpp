@@ -30,6 +30,7 @@
 #include <libHX/defs.h>
 #include <libHX/endian.h>
 #include <libHX/io.h>
+#include <libHX/scope.hpp>
 #include <libHX/string.h>
 #include <openssl/evp.h>
 #include <sys/file.h>
@@ -51,6 +52,7 @@
 #include <gromox/usercvt.hpp>
 #include <gromox/util.hpp>
 #include "db_engine.hpp"
+#include "fts.hpp"
 #define S2A(x) reinterpret_cast<const char *>(x)
 
 using XUI = unsigned int;
@@ -394,47 +396,13 @@ bool cu_eid_is_allocated(sqlite3 *psqlite, uint64_t eid_val, BOOL *pb_result)
 
 }
 
-/**
- * Fill the statement cache. Every user of these statements prepares its own
- * copy when the cached one is absent, so a member left null here costs speed
- * and nothing else; gx_sql_prep has already logged the reason.
- */
-void prepared_statements::begin(sqlite3 *psqlite, bool pvt_store)
-{
-	msg_norm = gx_sql_prep(psqlite, "SELECT propval"
-	               " FROM message_properties WHERE "
-	               "message_id=? AND proptag=?");
-	msg_str = gx_sql_prep(psqlite, "SELECT proptag, "
-	              "propval FROM message_properties WHERE "
-	              "message_id=? AND proptag IN (?,?)");
-	rcpt_norm = gx_sql_prep(psqlite, "SELECT propval "
-	                "FROM recipients_properties WHERE "
-	                "recipient_id=? AND proptag=?");
-	rcpt_str = gx_sql_prep(psqlite, "SELECT proptag, propval"
-	               " FROM recipients_properties WHERE recipient_id=?"
-	               " AND proptag IN (?,?)");
-	/* Public stores keep read state in read_states, not messages. */
-	if (pvt_store)
-		msg_read = gx_sql_prep(psqlite, "SELECT read_state FROM "
-		           "messages WHERE message_id=?");
-	else
-		msg_read.reset();
-	msg_atx = gx_sql_prep(psqlite, "SELECT 1 FROM attachments "
-	          "WHERE message_id=? LIMIT 1");
-	msg_fai = gx_sql_prep(psqlite, "SELECT is_associated FROM "
-	          "messages WHERE message_id=?");
-}
-
 bool db_conn::begin_optim() try
 {
 	if (m_prepstm != nullptr) {
 		mlog(LV_ERR, "begin_optim called twice in a row (programming bug)");
 		return true;
 	}
-	auto op = std::make_unique<prepared_statements>();
-	if (g_exmdb_enable_optim_stm)
-		op->begin(psqlite, exmdb_server::is_private());
-	m_prepstm = std::move(op);
+	m_prepstm = std::make_unique<prepared_statements>();
 	return true;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __PRETTY_FUNCTION__);
@@ -442,6 +410,18 @@ bool db_conn::begin_optim() try
 }
 
 namespace exmdb {
+
+/**
+ * Prepare @slot from @query unless that has happened already. A slot that
+ * cannot be prepared stays null and gx_sql_prep has logged the reason.
+ */
+static sqlite3_stmt *cu_fill_stmt(sqlite3 *psqlite, xstmt &slot,
+    const char *query)
+{
+	if (slot == nullptr)
+		slot = gx_sql_prep(psqlite, query);
+	return slot;
+}
 
 static sqlite3_stmt *
 cu_get_optimize_stmt(const db_conn &db, mapi_object_type table_type, bool b_normal)
@@ -452,10 +432,38 @@ cu_get_optimize_stmt(const db_conn &db, mapi_object_type table_type, bool b_norm
 		return NULL;	
 	if (db.m_prepstm == nullptr)
 		return nullptr;
-	auto op = db.m_prepstm.get();
+	auto &op = *db.m_prepstm;
 	if (table_type == MAPI_MESSAGE)
-		return b_normal ? op->msg_norm : op->msg_str;
-	return b_normal ? op->rcpt_norm : op->rcpt_str;
+		return b_normal ?
+		       cu_fill_stmt(db.psqlite, op.msg_norm, "SELECT propval"
+		       " FROM message_properties WHERE "
+		       "message_id=? AND proptag=?") :
+		       cu_fill_stmt(db.psqlite, op.msg_str, "SELECT proptag, "
+		       "propval FROM message_properties WHERE "
+		       "message_id=? AND proptag IN (?,?)");
+	return b_normal ?
+	       cu_fill_stmt(db.psqlite, op.rcpt_norm, "SELECT propval "
+	       "FROM recipients_properties WHERE "
+	       "recipient_id=? AND proptag=?") :
+	       cu_fill_stmt(db.psqlite, op.rcpt_str, "SELECT proptag, propval"
+	       " FROM recipients_properties WHERE recipient_id=?"
+	       " AND proptag IN (?,?)");
+}
+
+/**
+ * Hand out the statement for @query. Between begin_optim and end_optim, it is
+ * the one kept in @slot. Otherwise, it is prepared into @own and lives as long
+ * as that does.
+ */
+static sqlite3_stmt *cu_optim_stmt(const db_conn &db,
+    xstmt prepared_statements::*slot, const char *query, xstmt &own)
+{
+	if (!g_exmdb_enable_optim_stm || db.m_prepstm == nullptr)
+		return cu_fill_stmt(db.psqlite, own, query);
+	auto pstmt = cu_fill_stmt(db.psqlite, (*db.m_prepstm).*slot, query);
+	if (pstmt != nullptr)
+		sqlite3_reset(pstmt);
+	return pstmt;
 }
 
 /**
@@ -515,6 +523,7 @@ bool cu_get_proptags(mapi_object_type table_type, uint64_t id, sqlite3 *psqlite,
 		gx_strlcpy(sql_string, "SELECT proptag FROM store_properties", std::size(sql_string));
 		tags.emplace_back(PR_INTERNET_ARTICLE_NUMBER);
 		tags.emplace_back(PidTagSerializedReplidGuidMap);
+		tags.emplace_back(PR_CI_SEARCH_ENABLED);
 		break;
 	case MAPI_FOLDER:
 		snprintf(sql_string, std::size(sql_string), "SELECT proptag FROM "
@@ -650,23 +659,35 @@ BOOL common_util_get_mapping_guid(sqlite3 *psqlite,
 	return TRUE;
 }
 
-static uint32_t common_util_calculate_childcount(uint64_t folder_id, sqlite3 *psqlite)
+uint32_t cu_fld_count_subfolders(const db_conn &db, uint64_t folder_id) try
 {
-	uint32_t count;
-	char sql_string[80];
-	
-	count = 0;
-	snprintf(sql_string, std::size(sql_string), "SELECT folder_id FROM "
-	          "folders WHERE parent_id=%llu", LLU{folder_id});
-	auto pstmt = gx_sql_prep(psqlite, sql_string);
+	xstmt own_stmt;
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::fld_children,
+	             "SELECT folder_id FROM folders WHERE parent_id=?", own_stmt);
 	if (pstmt == nullptr)
 		return 0;
-	while (pstmt.step() == SQLITE_ROW) {
-		count += common_util_calculate_childcount(
-			sqlite3_column_int64(pstmt, 0), psqlite);
-		count ++;
+	uint32_t count = 0;
+	std::vector<uint64_t> todo;
+	auto parent = folder_id;
+	while (true) {
+		sqlite3_bind_int64(pstmt, 1, parent);
+		while (gx_sql_step(pstmt) == SQLITE_ROW) {
+			auto fid = sqlite3_column_int64(pstmt, 0);
+			/* A parent loop can only return through @folder_id */
+			if (static_cast<uint64_t>(fid) == folder_id)
+				continue;
+			++count;
+			todo.push_back(fid);
+		}
+		sqlite3_reset(pstmt);
+		if (todo.empty())
+			return count;
+		parent = todo.back();
+		todo.pop_back();
 	}
-	return count;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __func__);
+	return 0;
 }
 
 static bool cu_fld_has_subfolders(sqlite3 *psqlite, uint64_t folder_id)
@@ -680,35 +701,36 @@ static bool cu_fld_has_subfolders(sqlite3 *psqlite, uint64_t folder_id)
 	return pstmt != nullptr && pstmt.step() == SQLITE_ROW;
 }
 
-static ec_error_t cu_calc_folder_path(uint64_t folder_id,
-    sqlite3 *psqlite, std::string &path)
+static ec_error_t cu_calc_folder_path(const db_conn &db, uint64_t folder_id,
+    std::string &path)
 {
 	static constexpr char delim[] = "\xEF\xBF\xBE";
-	uint64_t tmp_fid;
-	char sql_string[128];
 	path.clear();
-	
-	tmp_fid = folder_id;
+	xstmt own_stmt;
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::fld_name_parent,
+	             "SELECT p.propval, f.parent_id FROM folders AS f "
+	             "LEFT JOIN folder_properties AS p ON p.folder_id=f.folder_id "
+	             "AND p.proptag=?2 WHERE f.folder_id=?1", own_stmt);
+	if (pstmt == nullptr)
+		return ecError;
+	auto cl_0 = HX::make_scope_exit([&]() { sqlite3_reset(pstmt); });
+	sqlite3_bind_int64(pstmt, 2, PR_DISPLAY_NAME);
 	auto b_private = exmdb_server::is_private();
+	auto root = b_private ? PRIVATE_FID_ROOT : PUBLIC_FID_ROOT;
+	auto ipmsub = b_private ? PRIVATE_FID_IPMSUBTREE : PUBLIC_FID_IPMSUBTREE;
+	auto tmp_fid = folder_id;
 	while (true) {
-		auto is_root = (b_private && tmp_fid == PRIVATE_FID_ROOT) ||
-		               (!b_private && tmp_fid == PUBLIC_FID_ROOT);
-		if (is_root) {
+		if (tmp_fid == root) {
 			if (path.empty())
 				path = delim;
 			break;
 		}
-		auto is_ipmsub = (b_private && tmp_fid == PRIVATE_FID_IPMSUBTREE) ||
-		                 (!b_private && tmp_fid == PUBLIC_FID_IPMSUBTREE);
+		auto is_ipmsub = tmp_fid == ipmsub;
 		if (is_ipmsub && !path.empty())
 			break;
-		snprintf(sql_string, std::size(sql_string), "SELECT propval FROM"
-				" folder_properties WHERE proptag=%u AND "
-		        "folder_id=%llu", PR_DISPLAY_NAME, LLU{tmp_fid});
-		auto pstmt = gx_sql_prep(psqlite, sql_string);
-		if (pstmt == nullptr)
-			return ecError;
-		auto ret = pstmt.step();
+		sqlite3_reset(pstmt);
+		sqlite3_bind_int64(pstmt, 1, tmp_fid);
+		auto ret = gx_sql_step(pstmt);
 		if (ret == SQLITE_DONE)
 			return ecNotFound;
 		else if (ret != SQLITE_ROW)
@@ -718,22 +740,14 @@ static ec_error_t cu_calc_folder_path(uint64_t folder_id,
 			return ecNotFound;
 		if (dnlen > 255 || path.size() + dnlen + 1 >= 4096)
 			return ecQuotaExceeded;
-		auto dispname = pstmt.col_text(0);
-		if (*dispname == '\0')
+		auto dispname = reinterpret_cast<const char *>(sqlite3_column_text(pstmt, 0));
+		if (dispname == nullptr || *dispname == '\0')
 			return ecNotFound;
 		path.insert(0, dispname);
 		path.insert(0, delim);
 		if (is_ipmsub)
 			break;
-		snprintf(sql_string, std::size(sql_string), "SELECT parent_id FROM "
-		          "folders WHERE folder_id=%llu", LLU{tmp_fid});
-		pstmt = gx_sql_prep(psqlite, sql_string);
-		if (pstmt == nullptr)
-			return ecError;
-		ret = pstmt.step();
-		if (ret != SQLITE_ROW)
-			return ecNotFound;
-		tmp_fid = sqlite3_column_int64(pstmt, 0);
+		tmp_fid = sqlite3_column_int64(pstmt, 1);
 	}
 	return ecSuccess;
 }
@@ -981,16 +995,40 @@ static uint32_t common_util_get_folder_flags(
 	return folder_flags;
 }
 
-static uint64_t common_util_get_message_size(
-	sqlite3 *psqlite, uint64_t message_id)
+static uint64_t common_util_get_message_size(const db_conn &db,
+    uint64_t message_id)
 {
-	char sql_string[128];
-	
-	snprintf(sql_string, std::size(sql_string), "SELECT message_size FROM "
-	          "messages WHERE message_id=%llu", LLU{message_id});
-	auto pstmt = gx_sql_prep(psqlite, sql_string);
-	return pstmt == nullptr || pstmt.step() != SQLITE_ROW ? 0 :
-	       sqlite3_column_int64(pstmt, 0);
+	xstmt own_stmt;
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::msg_size,
+	             "SELECT message_size FROM messages WHERE message_id=?",
+	             own_stmt);
+	if (pstmt == nullptr)
+		return 0;
+	sqlite3_bind_int64(pstmt, 1, message_id);
+	uint64_t size = gx_sql_step(pstmt) != SQLITE_ROW ? 0 :
+	                sqlite3_column_int64(pstmt, 0);
+	sqlite3_reset(pstmt);
+	return size;
+}
+
+/**
+ * This is the same lookup as in `common_util_get_message_parent_folder`,
+ * but for the property getters that run once per table row.
+ */
+static bool cu_get_msg_parent_fid(const db_conn &db, uint64_t message_id,
+    uint64_t *pfolder_id)
+{
+	xstmt own_stmt;
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::msg_parent,
+	             "SELECT parent_fid FROM messages WHERE message_id=?",
+	             own_stmt);
+	if (pstmt == nullptr)
+		return false;
+	sqlite3_bind_int64(pstmt, 1, message_id);
+	*pfolder_id = gx_sql_step(pstmt) != SQLITE_ROW ? 0 :
+	              sqlite3_column_int64(pstmt, 0);
+	sqlite3_reset(pstmt);
+	return true;
 }
 
 uint64_t common_util_get_folder_parent_fid(
@@ -1025,13 +1063,19 @@ BOOL common_util_get_folder_by_name(
 	sqlite3 *psqlite, uint64_t parent_id,
 	const char *str_name, uint64_t *pfolder_id)
 {
-	char sql_string[196];
+	char sql_string[216];
 	
+	/*
+	 * Some locales give two default folders of one parent the same name.
+	 * The first match wins. Private stores list such siblings in the order
+	 * their name rows were written, public ones in folder_id order.
+	 */
 	snprintf(sql_string, std::size(sql_string),
 		"SELECT fp.folder_id, fp.propval FROM folders AS f INNER JOIN"
 		" folder_properties AS fp ON f.parent_id=%llu AND f.is_deleted=0"
-		" AND f.folder_id=fp.folder_id AND fp.proptag=%u",
-		LLU{parent_id}, PR_DISPLAY_NAME);
+		" AND f.folder_id=fp.folder_id AND fp.proptag=%u%s",
+		LLU{parent_id}, PR_DISPLAY_NAME,
+		exmdb_server::is_private() ? " ORDER BY fp.rowid" : "");
 	/*
 	 * folder_properties.propval is BLOB, so... not sure if COLLATE NOCASE
 	 * would reliably(!) perform as expected.
@@ -1089,13 +1133,14 @@ static BINARY *cu_fid_to_entryid(sqlite3 *psqlite, uint64_t folder_id)
 	return pbin;
 }
 
-static BINARY *cu_mid_to_entryid(sqlite3 *psqlite, uint64_t message_id)
+static BINARY *cu_mid_to_entryid(const db_conn &db, uint64_t message_id)
 {
+	auto &psqlite = db.psqlite;
 	EXT_PUSH ext_push;
 	uint64_t folder_id;
 	MESSAGE_ENTRYID tmp_entryid;
 	
-	if (!common_util_get_message_parent_folder(psqlite, message_id, &folder_id))
+	if (!cu_get_msg_parent_fid(db, message_id, &folder_id))
 		return NULL;	
 	auto account_id = exmdb_server::get_account_id();
 	tmp_entryid.flags = 0;
@@ -1132,18 +1177,11 @@ static BINARY *cu_mid_to_entryid(sqlite3 *psqlite, uint64_t message_id)
 bool cu_msg_is_fai(const db_conn &db, uint64_t message_id)
 {
 	xstmt own_stmt;
-	sqlite3_stmt *pstmt = nullptr;
-	if (g_exmdb_enable_optim_stm && db.m_prepstm != nullptr)
-		pstmt = db.m_prepstm->msg_fai;
-	if (pstmt != nullptr) {
-		sqlite3_reset(pstmt);
-	} else {
-		own_stmt = gx_sql_prep(db.psqlite, "SELECT is_associated FROM "
-		           "messages WHERE message_id=?");
-		if (own_stmt == nullptr)
-			return false;
-		pstmt = own_stmt;
-	}
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::msg_fai,
+	             "SELECT is_associated FROM messages WHERE message_id=?",
+	             own_stmt);
+	if (pstmt == nullptr)
+		return false;
 	sqlite3_bind_int64(pstmt, 1, message_id);
 	return gx_sql_step(pstmt) == SQLITE_ROW &&
 	       sqlite3_column_int64(pstmt, 0) != 0;
@@ -1166,18 +1204,11 @@ static bool cu_msg_has_namedprops(sqlite3 *psqlite, uint64_t message_id)
 static bool cu_msg_has_attachments(const db_conn &db, uint64_t message_id)
 {
 	xstmt own_stmt;
-	sqlite3_stmt *pstmt = nullptr;
-	if (g_exmdb_enable_optim_stm && db.m_prepstm != nullptr)
-		pstmt = db.m_prepstm->msg_atx;
-	if (pstmt != nullptr) {
-		sqlite3_reset(pstmt);
-	} else {
-		own_stmt = gx_sql_prep(db.psqlite, "SELECT 1 FROM attachments "
-		           "WHERE message_id=? LIMIT 1");
-		if (own_stmt == nullptr)
-			return false;
-		pstmt = own_stmt;
-	}
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::msg_atx,
+	             "SELECT 1 FROM attachments WHERE message_id=? LIMIT 1",
+	             own_stmt);
+	if (pstmt == nullptr)
+		return false;
 	sqlite3_bind_int64(pstmt, 1, message_id);
 	return gx_sql_step(pstmt) == SQLITE_ROW;
 }
@@ -1202,34 +1233,31 @@ static bool cu_msg_is_read(const db_conn &db, uint64_t message_id)
 	}
 
 	xstmt own_stmt;
-	sqlite3_stmt *pstmt = nullptr;
-	if (g_exmdb_enable_optim_stm && db.m_prepstm != nullptr)
-		pstmt = db.m_prepstm->msg_read;
-	if (pstmt != nullptr) {
-		sqlite3_reset(pstmt);
-	} else {
-		own_stmt = gx_sql_prep(psqlite, "SELECT read_state FROM "
-		           "messages WHERE message_id=?");
-		if (own_stmt == nullptr)
-			return false;
-		pstmt = own_stmt;
-	}
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::msg_read,
+	             "SELECT read_state FROM messages WHERE message_id=?",
+	             own_stmt);
+	if (pstmt == nullptr)
+		return false;
 	sqlite3_bind_int64(pstmt, 1, message_id);
 	return gx_sql_step(pstmt) == SQLITE_ROW &&
 	       sqlite3_column_int64(pstmt, 0) != 0;
 }
 
-static uint64_t common_util_get_message_changenum(
-	sqlite3 *psqlite, uint64_t message_id)
+static uint64_t common_util_get_message_changenum(const db_conn &db,
+    uint64_t message_id)
 {
-	char sql_string[128];
-	
-	snprintf(sql_string, std::size(sql_string), "SELECT change_number FROM "
-	          "messages WHERE message_id=%llu", LLU{message_id});
-	auto pstmt = gx_sql_prep(psqlite, sql_string);
-	if (pstmt == nullptr || pstmt.step() != SQLITE_ROW)
+	xstmt own_stmt;
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::msg_cn,
+	             "SELECT change_number FROM messages WHERE message_id=?",
+	             own_stmt);
+	if (pstmt == nullptr)
 		return 0;
-	return eid_t(1, pstmt.col_uint64(0));
+	sqlite3_bind_int64(pstmt, 1, message_id);
+	uint64_t cn = 0;
+	if (gx_sql_step(pstmt) == SQLITE_ROW)
+		cn = eid_t(1, sqlite3_column_int64(pstmt, 0));
+	sqlite3_reset(pstmt);
+	return cn;
 }
 
 /**
@@ -1306,7 +1334,7 @@ static char *cu_get_msg_parent_display(const db_conn &psqlite, uint64_t message_
 	void *pvalue;
 	uint64_t folder_id;
 	
-	if (!common_util_get_message_parent_folder(psqlite.psqlite, message_id, &folder_id))
+	if (!cu_get_msg_parent_fid(psqlite, message_id, &folder_id))
 		return NULL;	
 	if (!cu_get_property(MAPI_FOLDER, folder_id, CP_ACP,
 	    psqlite, PR_DISPLAY_NAME, &pvalue))
@@ -1385,7 +1413,6 @@ static bool cu_get_msg_display_recipients(const db_conn &psqlite,
 {
 	void *pvalue;
 	uint64_t rcpt_id;
-	char sql_string[256];
 	std::string dr;
 	uint32_t recipient_type = 0;
 	static const uint8_t fake_empty = 0;
@@ -1404,12 +1431,15 @@ static bool cu_get_msg_display_recipients(const db_conn &psqlite,
 		recipient_type = MAPI_BCC;
 		break;
 	}
-	snprintf(sql_string, std::size(sql_string), "SELECT recipient_id FROM"
-	          " recipients WHERE message_id=%llu", LLU{message_id});
-	auto pstmt = gx_sql_prep(psqlite.psqlite, sql_string);
+	xstmt own_stmt;
+	auto pstmt = cu_optim_stmt(psqlite, &prepared_statements::msg_rcpts,
+	             "SELECT recipient_id FROM recipients WHERE message_id=?",
+	             own_stmt);
 	if (pstmt == nullptr)
 		return FALSE;
-	while (pstmt.step() == SQLITE_ROW) {
+	auto cl_0 = HX::make_scope_exit([&]() { sqlite3_reset(pstmt); });
+	sqlite3_bind_int64(pstmt, 1, message_id);
+	while (gx_sql_step(pstmt) == SQLITE_ROW) {
 		rcpt_id = sqlite3_column_int64(pstmt, 0);
 		if (!cu_get_property(MAPI_MAILUSER, rcpt_id, CP_ACP, psqlite,
 		    PR_RECIPIENT_TYPE, &pvalue))
@@ -1428,7 +1458,6 @@ static bool cu_get_msg_display_recipients(const db_conn &psqlite,
 			dr += "; ";
 		dr += static_cast<const char *>(pvalue);
 	}
-	pstmt.finalize();
 	if (dr.empty()) {
 		*ppvalue = deconst(&fake_empty);
 		return TRUE;
@@ -1548,17 +1577,26 @@ static void *cu_get_object_text(sqlite3 *psqlite,
 		auto blk = cu_get_object_text_vx(dir, cid.c_str(), proptag, proptag1, cpid, 2);
 		if (blk != nullptr)
 			return blk;
-		if (errno != ENOENT)
+		if (errno != ENOENT) {
+			fts_read_failed();
 			return nullptr;
+		}
 		blk = cu_get_object_text_vx(dir, cid.c_str(), proptag, proptag1, cpid, 1);
 		if (blk != nullptr)
 			return blk;
-		if (errno != ENOENT)
+		if (errno != ENOENT) {
+			fts_read_failed();
 			return nullptr;
+		}
+		/* The v0 reader can fail without setting errno. */
+		errno = 0;
 		blk = cu_get_object_text_v0(dir, cid.c_str(), proptag, proptag1, cpid);
 		if (blk != nullptr)
 			return blk;
 	}
+	/* The replacement text must not get into the full-text index. */
+	if (g_dbg_synth_content != 2 && errno != ENOENT)
+		fts_read_failed();
 	auto str = fmt::format("[CID={} Tag={:x}] {}", cid, proptag,
 		   g_dbg_synth_content <= 1 ? "Property/Attachment absent" :
 		   "Filler text for debugging");
@@ -1621,12 +1659,13 @@ static void *cu_get_object_text_v0(const char *dir, const char *cid,
 }
 
 bool cu_get_property(mapi_object_type table_type, uint64_t id,
-    cpid_t cpid, const db_conn &psqlite, proptag_t proptag, void **ppvalue)
+    cpid_t cpid, const db_conn &psqlite, proptag_t proptag, void **ppvalue,
+    cu_folder_memo *memo)
 {
 	const proptag_t tags[] = {proptag};
 	TPROPVAL_ARRAY propvals;
 	if (!cu_get_properties(table_type,
-	    id, cpid, psqlite, tags, &propvals))
+	    id, cpid, psqlite, tags, &propvals, memo))
 		return FALSE;
 	*ppvalue = propvals.count == 0 ? nullptr : propvals.ppropval[0].pvalue;
 	return TRUE;
@@ -1713,6 +1752,14 @@ static GP_RESULT gp_storeprop(proptag_t tag, TAGGED_PROPVAL &pv, sqlite3 *db)
 	case PR_OOF_STATE:
 	case PidTagSerializedReplidGuidMap:
 		break;
+	case PR_CI_SEARCH_ENABLED: {
+		auto u = cu_alloc<uint8_t>();
+		pv.pvalue = u;
+		if (u == nullptr)
+			return GP_ERR;
+		*u = fts_enabled();
+		return GP_ADV;
+	}
 	default:
 		return GP_UNHANDLED;
 	}
@@ -1737,9 +1784,18 @@ static GP_RESULT gp_storeprop(proptag_t tag, TAGGED_PROPVAL &pv, sqlite3 *db)
 	return GP_ADV;
 }
 
-static GP_RESULT gp_folderprop(proptag_t tag, TAGGED_PROPVAL &pv,
-    sqlite3 *db, uint64_t id)
+static const std::pair<int32_t, int32_t> &
+gp_folder_counts(sqlite3 *db, uint64_t id, cu_folder_memo &memo)
 {
+	if (!memo.counts.has_value())
+		memo.counts = cu_folder_counts(db, id);
+	return *memo.counts;
+}
+
+static GP_RESULT gp_folderprop(proptag_t tag, TAGGED_PROPVAL &pv,
+    const db_conn &db_conn, uint64_t id, cu_folder_memo &memo)
+{
+	auto &db = db_conn.psqlite;
 	uint32_t *v = nullptr;
 	uint64_t *w = nullptr;
 	switch (tag) {
@@ -1793,7 +1849,8 @@ static GP_RESULT gp_folderprop(proptag_t tag, TAGGED_PROPVAL &pv,
 		pv.pvalue = u;
 		if (u == nullptr)
 			return GP_ERR;
-		*u = false;
+		/* Outlook then searches via PR_SEARCH_ALL_INDEXED_PROPS */
+		*u = fts_enabled();
 		return GP_ADV;
 	}
 	case PR_SUBFOLDERS: {
@@ -1814,7 +1871,7 @@ static GP_RESULT gp_folderprop(proptag_t tag, TAGGED_PROPVAL &pv,
 	}
 	case PR_FOLDER_PATHNAME: {
 		std::string path;
-		auto err = cu_calc_folder_path(id, db, path);
+		auto err = cu_calc_folder_path(db_conn, id, path);
 		if (err == ecError)
 			return GP_ERR;
 		else if (err != ecSuccess)
@@ -1827,10 +1884,10 @@ static GP_RESULT gp_folderprop(proptag_t tag, TAGGED_PROPVAL &pv,
 	}
 	switch (tag) {
 	case PR_FOLDER_FLAGS: *v = common_util_get_folder_flags(db, id); break;
-	case PR_CONTENT_COUNT: *v = cu_folder_counts(db, id).first; break;
+	case PR_CONTENT_COUNT: *v = gp_folder_counts(db, id, memo).first; break;
 	case PR_ASSOC_CONTENT_COUNT: *v = cu_folder_counts(db, id, TABLE_FLAG_ASSOCIATED).first; break;
-	case PR_CONTENT_UNREAD: *v = cu_folder_counts(db, id).second; break;
-	case PR_FOLDER_CHILD_COUNT: *v = common_util_calculate_childcount(id, db); break;
+	case PR_CONTENT_UNREAD: *v = gp_folder_counts(db, id, memo).second; break;
+	case PR_FOLDER_CHILD_COUNT: *v = cu_fld_count_subfolders(db_conn, id); break;
 	case PR_MESSAGE_SIZE: *v = std::min(common_util_get_folder_message_size(db, id, TRUE, TRUE), static_cast<uint64_t>(INT32_MAX)); break;
 	case PR_MESSAGE_SIZE_EXTENDED: *w = common_util_get_folder_message_size(db, id, TRUE, TRUE); break;
 	case PR_ASSOC_MESSAGE_SIZE: *v = std::min(common_util_get_folder_message_size(db, id, false, TRUE), static_cast<uint64_t>(INT32_MAX)); break;
@@ -1850,11 +1907,11 @@ static GP_RESULT gp_msgprop(proptag_t tag, TAGGED_PROPVAL &pv,
 	auto &db = db_conn.psqlite;
 	switch (tag) {
 	case PR_ENTRYID:
-		pv.pvalue = cu_mid_to_entryid(db, id);
+		pv.pvalue = cu_mid_to_entryid(db_conn, id);
 		return pv.pvalue != nullptr ? GP_ADV : GP_ERR;
 	case PR_PARENT_ENTRYID: {
 		uint64_t tmp_id;
-		if (!common_util_get_message_parent_folder(db, id, &tmp_id) || tmp_id == 0)
+		if (!cu_get_msg_parent_fid(db_conn, id, &tmp_id) || tmp_id == 0)
 			return GP_ERR;
 		pv.pvalue = cu_fid_to_entryid(db, tmp_id);
 		return pv.pvalue != nullptr ? GP_ADV : GP_ERR;
@@ -1862,7 +1919,7 @@ static GP_RESULT gp_msgprop(proptag_t tag, TAGGED_PROPVAL &pv,
 	case PidTagFolderId:
 	case PidTagParentFolderId: {
 		uint64_t tmp_id;
-		if (!common_util_get_message_parent_folder(db, id, &tmp_id) || tmp_id == 0)
+		if (!cu_get_msg_parent_fid(db_conn, id, &tmp_id) || tmp_id == 0)
 			return GP_ERR;
 		auto v = cu_alloc<uint64_t>();
 		pv.pvalue = v;
@@ -1873,7 +1930,7 @@ static GP_RESULT gp_msgprop(proptag_t tag, TAGGED_PROPVAL &pv,
 	}
 	case PR_INSTANCE_SVREID: {
 		uint64_t tmp_id;
-		if (!common_util_get_message_parent_folder(db, id, &tmp_id) || tmp_id == 0)
+		if (!cu_get_msg_parent_fid(db_conn, id, &tmp_id) || tmp_id == 0)
 			return GP_ERR;
 		auto se = cu_alloc<SVREID>();
 		pv.pvalue = se;
@@ -1900,7 +1957,7 @@ static GP_RESULT gp_msgprop(proptag_t tag, TAGGED_PROPVAL &pv,
 		pv.pvalue = v;
 		if (pv.pvalue == nullptr)
 			return GP_ERR;
-		*v = common_util_get_message_size(db, id);
+		*v = common_util_get_message_size(db_conn, id);
 		return GP_ADV;
 	}
 	case PR_ASSOCIATED: {
@@ -1916,7 +1973,7 @@ static GP_RESULT gp_msgprop(proptag_t tag, TAGGED_PROPVAL &pv,
 		pv.pvalue = v;
 		if (pv.pvalue == nullptr)
 			return GP_ERR;
-		*v = common_util_get_message_changenum(db, id);
+		*v = common_util_get_message_changenum(db_conn, id);
 		return GP_ADV;
 	}
 	case PR_READ: {
@@ -1982,7 +2039,7 @@ static GP_RESULT gp_msgprop(proptag_t tag, TAGGED_PROPVAL &pv,
 		pv.pvalue = cu_get_object_text(db, CP_ACP, id, tag);
 		return pv.pvalue != nullptr ? GP_ADV : GP_SKIP;
 	case PidTagMidString: /* self-defined proptag */
-		return common_util_get_mid_string(db, id, reinterpret_cast<char **>(&pv.pvalue)) &&
+		return common_util_get_mid_string(db_conn, id, reinterpret_cast<char **>(&pv.pvalue)) &&
 		       pv.pvalue != nullptr ? GP_ADV : GP_SKIP;
 	}
 	return GP_UNHANDLED;
@@ -2030,7 +2087,8 @@ static GP_RESULT gp_atxprop(proptag_t tag, TAGGED_PROPVAL &pv,
 }
 
 static GP_RESULT gp_spectableprop(mapi_object_type table_type, proptag_t tag,
-    TAGGED_PROPVAL &pv, const db_conn &db_conn, uint64_t id, cpid_t cpid)
+    TAGGED_PROPVAL &pv, const db_conn &db_conn, uint64_t id, cpid_t cpid,
+    cu_folder_memo &memo)
 {
 	auto &db = db_conn.psqlite;
 	pv.proptag = tag;
@@ -2057,7 +2115,7 @@ static GP_RESULT gp_spectableprop(mapi_object_type table_type, proptag_t tag,
 	}
 	switch (table_type) {
 	case MAPI_STORE:    return gp_storeprop(tag, pv, db);
-	case MAPI_FOLDER:   return gp_folderprop(tag, pv, db, id);
+	case MAPI_FOLDER:   return gp_folderprop(tag, pv, db_conn, id, memo);
 	case MAPI_MESSAGE:  return gp_msgprop(tag, pv, db_conn, id, cpid);
 	case MAPI_MAILUSER: return GP_UNHANDLED;
 	case MAPI_ATTACH:   return gp_atxprop(tag, pv, db, id);
@@ -2182,14 +2240,15 @@ static GP_RESULT gp_fallbackprop(mapi_object_type table_type, uint64_t objid,
  * @pv: caller-determined target slot where to write propval
  */
 static GP_RESULT cu_get_properties1(mapi_object_type table_type, uint64_t id,
-    cpid_t cpid, const db_conn &db, proptag_t tag, TAGGED_PROPVAL &pv)
+    cpid_t cpid, const db_conn &db, proptag_t tag, TAGGED_PROPVAL &pv,
+    cu_folder_memo &memo)
 {
 	if (PROP_TYPE(tag) == PT_OBJECT &&
 	    (table_type != MAPI_ATTACH || tag != PR_ATTACH_DATA_OBJ))
 		return GP_SKIP;
 
 	/* Computed property (if): generate value */
-	auto ret = gp_spectableprop(table_type, tag, pv, db, id, cpid);
+	auto ret = gp_spectableprop(table_type, tag, pv, db, id, cpid, memo);
 	if (ret != GP_UNHANDLED)
 		return ret;
 
@@ -2232,15 +2291,20 @@ static GP_RESULT cu_get_properties1(mapi_object_type table_type, uint64_t id,
 }
 
 bool cu_get_properties(mapi_object_type table_type, uint64_t objid, cpid_t cpid,
-    const db_conn &psqlite, proptag_cspan pproptags, TPROPVAL_ARRAY *ppropvals)
+    const db_conn &psqlite, proptag_cspan pproptags, TPROPVAL_ARRAY *ppropvals,
+    cu_folder_memo *memo)
 {
+	cu_folder_memo own_memo;
+	if (memo == nullptr)
+		memo = &own_memo;
 	ppropvals->count = 0;
 	ppropvals->ppropval = cu_alloc<TAGGED_PROPVAL>(pproptags.size());
 	if (ppropvals->ppropval == nullptr)
 		return FALSE;
 	for (size_t i = 0; i < pproptags.size(); ++i) {
 		auto ret = cu_get_properties1(table_type, objid, cpid, psqlite,
-		           pproptags[i], ppropvals->ppropval[ppropvals->count]);
+		           pproptags[i], ppropvals->ppropval[ppropvals->count],
+		           *memo);
 		if (ret == GP_ADV)
 			++ppropvals->count;
 		else if (ret == GP_ERR)
@@ -2816,61 +2880,6 @@ static BOOL cu_update_object_cid(sqlite3 *psqlite, mapi_object_type table_type,
 	return pstmt.step() == SQLITE_DONE ? TRUE : false;
 }
 
-static int subj_pfxlen2(const char *s)
-{
-	auto p = strchr(s, ':');
-	if (p == nullptr)
-		return 0;
-	if (!HX_isspace(*++p))
-		return 0;
-	++p;
-	size_t len = p - s;
-	return std::clamp(len, size_t{0}, size_t{20});
-}
-
-/**
- * @s: input string in UTF-8 encoding
- *
- * Determines the length of the message prefix. The prefix may consist of only
- * up to three _codepoints_ (followed by colon and space), otherwise it is not
- * treated as a prefix. Returns the number of _bytes_ in @s that constitute the
- * prefix.
- */
-static int subj_pfxlen(const char *s) try
-{
-	/*
-	 * ICU is a large build dependency that we want to do without. NF[K]D
-	 * is not overly prevalent, and iconv & wchar are sufficient in
-	 * practice, e.g. supporting CJK.
-	 *
-	 * iconv to UTF-32 would add a BOM; conversion to UTF-32LE would need a
-	 * subsequent le32_to_cpu call (like what html_utf8_to_utf16 is doing).
-	 * The isw* functions still may not cover the entire Unicode range. So
-	 * we might as well just stay with wchar_t throughout.
-	 */
-	auto ustr = iconvtext(s, "UTF-8", "wchar_t");
-	if (errno != 0)
-		return -1;
-	wchar_t uc[6]{};
-	auto units = std::min(ustr.size() / sizeof(wchar_t), std::size(uc));
-	memcpy(uc, ustr.data(), units * sizeof(wchar_t));
-	if (uc[0] == L'\0' || !iswalnum(uc[0]))
-		return 0;
-	if (uc[1] == L':' && iswspace(uc[2]))
-		return subj_pfxlen2(s);
-	if (!iswalnum(uc[1]))
-		return 0;
-	if (uc[2] == L':' && iswspace(uc[3]))
-		return subj_pfxlen2(s);
-	if (!iswalnum(uc[2]))
-		return 0;
-	if (uc[3] == L':' && iswspace(uc[4]))
-		return subj_pfxlen2(s);
-	return 0;
-} catch (const std::bad_alloc &) {
-	return -1;
-}
-
 bool cu_rebuild_subjects(const char *&subj, const char *&pfx, const char *&norm)
 {
 	if (pfx == nullptr && norm != nullptr) {
@@ -2896,7 +2905,7 @@ bool cu_rebuild_subjects(const char *&subj, const char *&pfx, const char *&norm)
 		norm = p;
 		return true;
 	}
-	auto pfxlen = subj_pfxlen(subj);
+	auto pfxlen = calc_subject_prefix_len(subj);
 	if (pfxlen < 0 || pfxlen >= INT32_MAX)
 		return false;
 	auto newpfx = cu_alloc<char>(static_cast<size_t>(pfxlen) + 1);
@@ -4513,6 +4522,11 @@ bool cu_eval_msg_restriction(const db_conn &psqlite,
 		auto rcon = pres->cont;
 		if (!rcon->comparable())
 			return FALSE;
+		if (PROP_ID(rcon->proptag) == PROP_ID(PR_SEARCH_ALL_INDEXED_PROPS))
+			/* The needle of a string tag is a string. */
+			return (PROP_TYPE(rcon->proptag) == PT_UNICODE ||
+			       PROP_TYPE(rcon->proptag) == PT_STRING8) &&
+			       fts_eval_all_indexed(psqlite, message_id, *rcon);
 		if (!cu_get_property(MAPI_MESSAGE,
 		    message_id, cpid, psqlite, rcon->proptag, &pvalue))
 			return FALSE;
@@ -4644,21 +4658,25 @@ bool cu_srchfld_has_msgresult(sqlite3 *psqlite, uint64_t folder_id,
 	return TRUE;
 }
 
-BOOL common_util_get_mid_string(sqlite3 *psqlite,
-	uint64_t message_id, char **ppmid_string)
+BOOL common_util_get_mid_string(const db_conn &db,
+    uint64_t message_id, char **ppmid_string)
 {
-	char sql_string[128];
-	
-	snprintf(sql_string, std::size(sql_string), "SELECT mid_string FROM"
-	          " messages WHERE message_id=%llu", LLU{message_id});
-	auto pstmt = gx_sql_prep(psqlite, sql_string);
-	if (pstmt == nullptr || pstmt.step() != SQLITE_ROW)
+	xstmt own_stmt;
+	auto pstmt = cu_optim_stmt(db, &prepared_statements::msg_midstr,
+	             "SELECT mid_string FROM messages WHERE message_id=?",
+	             own_stmt);
+	if (pstmt == nullptr)
+		return false;
+	auto cl_0 = HX::make_scope_exit([&]() { sqlite3_reset(pstmt); });
+	sqlite3_bind_int64(pstmt, 1, message_id);
+	if (gx_sql_step(pstmt) != SQLITE_ROW)
 		return FALSE;
 	if (SQLITE_NULL == sqlite3_column_type(pstmt, 0)) {
 		*ppmid_string = NULL;
 		return TRUE;
 	}
-	*ppmid_string = common_util_dup(pstmt.col_text(0));
+	*ppmid_string = common_util_dup(znul(S2A(
+	                sqlite3_column_text(pstmt, 0))));
 	return *ppmid_string != nullptr ? TRUE : false;
 }
 
@@ -4760,31 +4778,23 @@ bool timeindex_covers(proptag_t tag)
 	       tag == PR_CLIENT_SUBMIT_TIME;
 }
 
-/* Stores below schema EV-22 do not have the table at all. */
-bool timeindex_present(sqlite3 *db)
-{
-	auto stm = gx_sql_prep(db, "SELECT 1 FROM sqlite_master WHERE "
-	           "type='table' AND name='msgtime_index'");
-	return stm != nullptr && stm.step() == SQLITE_ROW;
-}
-
-bool timeindex_delete(sqlite3 *db, uint64_t fid, uint64_t mid)
+bool timeindex_delete(const db_conn &db, uint64_t fid, uint64_t mid)
 {
 	if (fid == 0)
 		return true;
-	if (!timeindex_present(db))
+	if (!db.timeindex_present())
 		return true;
 	const auto &q = mid == 0 ?
 		fmt::format("DELETE FROM msgtime_index WHERE folder_id={}", fid) :
 		fmt::format("DELETE FROM msgtime_index WHERE folder_id={} AND message_id={}", fid, mid);
-	return gx_sql_exec(db, q) == SQLITE_OK;
+	return db.exec(q) == SQLITE_OK;
 }
 
-bool timeindex_insert(sqlite3 *db, uint64_t fid, uint64_t mid)
+bool timeindex_insert(const db_conn &db, uint64_t fid, uint64_t mid)
 {
 	if (fid == 0)
 		return true; /* embedded message */
-	if (!timeindex_present(db))
+	if (!db.timeindex_present())
 		return true; /* store predates the index */
 	auto q = fmt::format(
 		"INSERT INTO msgtime_index "
@@ -4798,10 +4808,10 @@ bool timeindex_insert(sqlite3 *db, uint64_t fid, uint64_t mid)
 		static_cast<uint32_t>(PR_LAST_MODIFICATION_TIME),
 		static_cast<uint32_t>(PR_MESSAGE_DELIVERY_TIME),
 		static_cast<uint32_t>(PR_CLIENT_SUBMIT_TIME), fid, mid);
-	return gx_sql_exec(db, q) == SQLITE_OK;
+	return db.exec(q) == SQLITE_OK;
 }
 
-bool timeindex_refresh(sqlite3 *db, uint64_t fid, uint64_t mid)
+bool timeindex_refresh(const db_conn &db, uint64_t fid, uint64_t mid)
 {
 	if (!timeindex_delete(db, fid, mid))
 		/* ignore */;
@@ -5026,17 +5036,16 @@ bool cu_copy_message(const db_conn &db, uint64_t message_id, uint64_t folder_id,
 	    &propvals, &tmp_problems))
 		return false;
 	/* Only now are the copy's timestamps final. */
-	return timeindex_insert(psqlite, folder_id, *pdst_mid);
+	return timeindex_insert(db, folder_id, *pdst_mid);
 }
 
 bool common_util_get_named_propids(sqlite3 *psqlite, bool b_create,
-    const PROPNAME_ARRAY &names, PROPID_ARRAY *ppropids) try
+    std::span<const property_name> names, PROPID_ARRAY *ppropids) try
 {
-	auto ppropnames = &names;
 	auto &propids = *ppropids;
 	char sql_string[128];
 	
-	ppropids->resize(ppropnames->count);
+	ppropids->resize(names.size());
 	if (b_create) {
 		snprintf(sql_string, std::size(sql_string), "SELECT"
 			" count(*) FROM named_properties");
@@ -5044,8 +5053,7 @@ bool common_util_get_named_propids(sqlite3 *psqlite, bool b_create,
 		if (pstmt == nullptr || pstmt.step() != SQLITE_ROW)
 			return FALSE;
 		/* if there are too many property names in table, stop creating */
-		if (sqlite3_column_int64(pstmt, 0) + ppropnames->count >
-		    MAXIMUM_PROPNAME_NUMBER)
+		if (pstmt.col_int64(0) + names.size() > MAXIMUM_PROPNAME_NUMBER)
 			/* at some point we may want to return ecNPQuotaExceeded */
 			b_create = FALSE;
 	}
@@ -5061,22 +5069,11 @@ bool common_util_get_named_propids(sqlite3 *psqlite, bool b_create,
 		if (pstmt1 == nullptr)
 			return FALSE;
 	}
-	for (size_t i = 0; i < ppropnames->count; ++i) {
-		char guid_string[GUIDSTR_SIZE];
-		ppropnames->ppropname[i].guid.to_str(guid_string, std::size(guid_string));
-		std::string name_string;
-		switch (ppropnames->ppropname[i].kind) {
+	for (size_t i = 0; i < names.size(); ++i) {
+		auto name_string = names[i].repr(10);
+		switch (names[i].kind) {
 		case MNID_ID:
-			name_string = "GUID="s + guid_string + ",LID=" +
-			              std::to_string(ppropnames->ppropname[i].lid);
-			break;
 		case MNID_STRING:
-			if (strlen(ppropnames->ppropname[i].pname) >= 1024) {
-				propids[i] = 0;
-				continue;
-			}
-			name_string = "GUID="s + guid_string + ",NAME=" +
-			              ppropnames->ppropname[i].pname;
 			break;
 		default:
 			propids[i] = 0;
@@ -5106,15 +5103,13 @@ bool common_util_get_named_propids(sqlite3 *psqlite, bool b_create,
 }
 
 BOOL common_util_get_named_propnames(sqlite3 *psqlite,
-    std::span<const propid_t> propids, PROPNAME_ARRAY *ppropnames)
+    std::span<const propid_t> propids, PROPNAME_ARRAY *ppropnames) try
 {
+	auto &propnames = *ppropnames;
 	char *ptoken;
-	char temp_name[1024];
+	std::string temp_name;
 	
-	ppropnames->ppropname = cu_alloc<PROPERTY_NAME>(propids.size());
-	if (ppropnames->ppropname == nullptr)
-		return FALSE;
-	ppropnames->count = propids.size();
+	propnames.resize(propids.size());
 	auto pstmt = gx_sql_prep(psqlite, "SELECT name_string "
 	             "FROM named_properties WHERE propid=?");
 	if (pstmt == nullptr)
@@ -5125,42 +5120,42 @@ BOOL common_util_get_named_propnames(sqlite3 *psqlite,
 			sqlite3_reset(pstmt);
 			goto NOT_FOUND_PROPNAME;
 		}
-		gx_strlcpy(temp_name, pstmt.col_text(0), std::size(temp_name));
+		temp_name = pstmt.col_text(0);
 		sqlite3_reset(pstmt);
-		if (strncasecmp(temp_name, "GUID=", 5) != 0)
+		if (strncasecmp(temp_name.c_str(), "GUID=", 5) != 0)
 			goto NOT_FOUND_PROPNAME;
-		ptoken = strchr(temp_name + 5, ',');
+		ptoken = strchr(&temp_name[5], ',');
 		if (ptoken == nullptr)
 			goto NOT_FOUND_PROPNAME;
 		*ptoken++ = '\0';
-		if (!ppropnames->ppropname[i].guid.from_str(temp_name + 5))
+		if (!propnames[i].guid.from_str(&temp_name[5]))
 			goto NOT_FOUND_PROPNAME;
 		if (0 == strncasecmp(ptoken, "LID=", 4)) {
-			ppropnames->ppropname[i].kind = MNID_ID;
-			ppropnames->ppropname[i].lid = strtol(ptoken + 4, nullptr, 0);
-			if (ppropnames->ppropname[i].lid == 0)
+			propnames[i].kind = MNID_ID;
+			propnames[i].lid = strtol(&ptoken[4], nullptr, 0);
+			if (propnames[i].lid == 0)
 				goto NOT_FOUND_PROPNAME;
-			ppropnames->ppropname[i].pname = NULL;
+			propnames[i].name.clear();
 			continue;
 		} else if (0 == strncasecmp(ptoken, "NAME=", 5)) {
-			ppropnames->ppropname[i].kind = MNID_STRING;
+			propnames[i].kind = MNID_STRING;
 			HX_strrtrim(ptoken + 5);
 			HX_strltrim(ptoken + 5);
 			if (ptoken[5] == '\0')
 				goto NOT_FOUND_PROPNAME;
-			ppropnames->ppropname[i].pname =
-					common_util_dup(ptoken + 5);
-			if (ppropnames->ppropname[i].pname == nullptr)
-				return FALSE;
-			ppropnames->ppropname[i].lid = 0;
+			propnames[i].name = &ptoken[5];
+			propnames[i].lid = 0;
 			continue;
 		}
  NOT_FOUND_PROPNAME:
-		ppropnames->ppropname[i].kind = KIND_NONE;
-		ppropnames->ppropname[i].lid = 0;
-		ppropnames->ppropname[i].pname = NULL;
+		propnames[i].kind = KIND_NONE;
+		propnames[i].lid = 0;
+		propnames[i].name.clear();
 	}
 	return TRUE;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "E-2413: ENOMEM");
+	return false;
 }
 
 BOOL cu_is_folder_present(sqlite3 *psqlite,
@@ -5662,9 +5657,8 @@ uint32_t common_util_calculate_attachment_size(
 propid_t cu_acceptlang_propid(sqlite3 *db)
 {
 	const PROPERTY_NAME arr[] = {{MNID_STRING, PS_INTERNET_HEADERS, 0, deconst("Accept-Language")}};
-	const PROPNAME_ARRAY pn = {std::size(arr), deconst(arr)};
 	PROPID_ARRAY ids{};
-	return common_util_get_named_propids(db, false, pn, &ids) &&
+	return common_util_get_named_propids(db, false, arr, &ids) &&
 	       ids.size() > 0 ? ids.front() : 0;
 }
 

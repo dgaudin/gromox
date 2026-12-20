@@ -7,13 +7,15 @@
 #include <cstdint>
 #include <ctime>
 #include <libHX/endian.h>
+#include <libHX/string.h>
 #include <gromox/ext_buffer.hpp>
 #include <gromox/rop_util.hpp>
 #include <gromox/util.hpp>
-#include "exceptions.hpp"
-#include "ews.hpp"
+#include "../wsbase/exceptions.hpp"
+#include "plugin.hpp"
+#include "rules_xml.hpp"
 #include "serialization.hpp"
-#include "structures.hpp"
+#include "../wsbase/structures.hpp"
 
 using namespace gromox::EWS;
 using namespace gromox::EWS::Exceptions;
@@ -30,8 +32,6 @@ using namespace std::string_literals;
 #define XMLDUMPT(name) toXMLNode(xml, "t:"#name, name) ///< Write member into XML node (Types namespace)
 #define XMLINITA(name) name(fromXMLAttr<decltype(name)>(xml, #name)) ///< Initialize member from XML attribute
 #define XMLDUMPA(name) toXMLAttr(xml, #name, name) ///< Write member into XML attribute
-
-#define EXT_TRY(expr) EWSContext::ext_error(expr)
 
 static void xml_set_filtered_text(tinyxml2::XMLElement *xml, const char *text)
 {
@@ -74,26 +74,12 @@ XMLError ExplicitConvert<EWS::time_point>::deserialize(const tinyxml2::XMLElemen
 
 void sAttachmentId::serialize(XMLElement *xml) const
 {
-	char buff[128], enc[256];
-	EXT_PUSH ext_push;
-	ext_push.init(buff, 128, 0, nullptr);
-	EXT_TRY(ext_push.p_msg_eid(*this));
-	EXT_TRY(ext_push.p_uint32(attachment_num));
-	EXT_TRY(ext_push.p_int8(tBaseItemId::ID_ATTACHMENT));
-	base64_encode_sized({ext_push.m_cdata, ext_push.m_offset}, enc, 256, nullptr);
-	xml->SetAttribute("Id", enc);
+	xml->SetAttribute("Id", base64_encode(serializeId()).c_str());
 }
 
 void sOccurrenceId::serialize(XMLElement *xml) const
 {
-	char buff[128], enc[256];
-	EXT_PUSH ext_push;
-	ext_push.init(buff, 128, 0, nullptr);
-	EXT_TRY(ext_push.p_msg_eid(*this));
-	EXT_TRY(ext_push.p_uint32(basedate));
-	EXT_TRY(ext_push.p_int8(tBaseItemId::ID_OCCURRENCE));
-	base64_encode_sized({ext_push.m_cdata, ext_push.m_offset}, enc, 256, nullptr);
-	xml->SetAttribute("Id", enc);
+	xml->SetAttribute("Id", base64_encode(serializeId()).c_str());
 }
 
 /**
@@ -112,16 +98,6 @@ sBase64Binary::sBase64Binary(const XMLElement *xml)
  */
 sBase64Binary::sBase64Binary(const XMLAttribute *xml) : std::string(base64_decode(xml->Value()))
 {}
-
-/**
- * @brief     Return Base64 encoded data
- *
- * @return    std::string containing base64 encoded data
- */
-std::string sBase64Binary::serialize() const
-{
-	return empty() ? std::string() : base64_encode(*this);
-}
 
 /**
  * @brief     Store Base64 encoded data in xml element
@@ -184,77 +160,6 @@ sFolderEntryId::sFolderEntryId(const XMLAttribute *xml)
 {
 	sBase64Binary bin(xml);
 	init(bin.data(), bin.size());
-}
-
-/**
- * @brief     Generate entry ID object
- *
- * @return    Base64 binary containing entry ID
- */
-sBase64Binary sFolderEntryId::serialize() const
-{
-	sBase64Binary bin;
-	bin.resize(46);
-	EXT_PUSH ext_push;
-	ext_push.init(bin.data(), 46, 0, nullptr);
-	EXT_TRY(ext_push.p_folder_eid(*this));
-	bin.resize(ext_push.m_offset);
-	return bin;
-}
-
-/**
- * @brief     Generate entry ID object
- *
- * @return    Base64 binary containing entry ID
- */
-sBase64Binary sMessageEntryId::serialize() const
-{
-	sBase64Binary bin;
-	bin.resize(70);
-	EXT_PUSH ext_push;
-	ext_push.init(bin.data(), 70, 0, nullptr);
-	EXT_TRY(ext_push.p_msg_eid(*this));
-	bin.resize(ext_push.m_offset);
-	return bin;
-}
-
-/**
- * @brief     Serialize sync state
- *
- * @return    Base64 encoded state
- */
-std::string sSyncState::serialize()
-{
-	tpropval_array_ptr pproplist(tpropval_array_init());
-	if (!pproplist)
-		throw EWSError::NotEnoughMemory(E3035);
-	binary_ptr ser(given.serialize());
-	if (!ser || pproplist->set(MetaTagIdsetGiven1, ser.get()) == ecServerOOM)
-		throw EWSError::NotEnoughMemory(E3036);
-	ser.reset(seen.serialize());
-	if (!ser || pproplist->set(MetaTagCnsetSeen, ser.get()) == ecServerOOM)
-		throw EWSError::NotEnoughMemory(E3037);
-	ser.reset();
-	if (!seen_fai.empty()) {
-		ser.reset(seen_fai.serialize());
-		if (!ser || pproplist->set(MetaTagCnsetSeenFAI, ser.get()) == ecServerOOM)
-			throw EWSError::NotEnoughMemory(E3038);
-	}
-	if (!read.empty()) {
-		ser.reset(read.serialize());
-		if (!ser || pproplist->set(MetaTagCnsetRead, ser.get()) == ecServerOOM)
-			throw EWSError::NotEnoughMemory(E3039);
-	}
-	ser.reset();
-	if (readOffset != 0 && pproplist->set(MetaTagReadOffset, &readOffset) == ecServerOOM)
-		throw EWSError::NotEnoughMemory(E3039);
-
-	EXT_PUSH stateBuffer;
-	if (!stateBuffer.init(nullptr, 0, EXT_FLAG_WCOUNT) ||
-	    stateBuffer.p_tpropval_a(*pproplist) != pack_result::ok)
-		throw EWSError::NotEnoughMemory(E3040);
-
-	return base64_encode({stateBuffer.m_cdata, stateBuffer.m_offset});
 }
 
 /**
@@ -1365,7 +1270,7 @@ tFractionalPageView::tFractionalPageView(const tinyxml2::XMLElement *xml) :
 {
 	/* Denominator == 0 would raise SIGFPE in offset() */
 	if (Denominator <= 0 || Numerator < 0)
-		throw EWSError::SchemaValidation(E3629);
+		throw mb_error::SchemaValidation(E3653);
 }
 
 void tFreeBusyView::serialize(XMLElement *xml) const
@@ -1510,8 +1415,12 @@ void tItem::serialize(XMLElement *xml) const
 	XMLDUMPT(ConversationId);
 	XMLDUMPT(UniqueBody);
 	XMLDUMPT(Flag);
+	XMLDUMPT(StoreEntryId);
 	XMLDUMPT(Preview);
 	XMLDUMPT(TextBody);
+	XMLDUMPT(IconIndex);
+	XMLDUMPT(SearchKey);
+	XMLDUMPT(SortKey);
 }
 
 tItemChange::tItemChange(const XMLElement *xml) :
@@ -1589,6 +1498,8 @@ void tMessage::serialize(tinyxml2::XMLElement *xml) const
 	XMLDUMPT(BccRecipients);
 	XMLDUMPT(IsReadReceiptRequested);
 	XMLDUMPT(IsDeliveryReceiptRequested);
+	XMLDUMPT(ConversationIndex);
+	XMLDUMPT(ConversationTopic);
 	XMLDUMPT(From);
 	XMLDUMPT(InternetMessageId);
 	XMLDUMPT(IsRead);
@@ -2019,53 +1930,6 @@ void tSubscriptionId::serialize(tinyxml2::XMLElement *xml) const
 	xml->SetText(base64_encode({reinterpret_cast<const char *>(a), sizeof(a)}).c_str());
 }
 
-/**
- * @brief      Encode a watermark of this subscription
- *
- * A watermark is the subscription key followed by the sequence number of
- * the next event, both little endian, in base64.
- *
- * @param      seq   Sequence number of the next event
- *
- * @return     Watermark string
- */
-std::string tSubscriptionId::watermark(uint64_t seq) const
-{
-	char buf[12];
-	for (unsigned int i = 0; i < 4; ++i)
-		buf[i] = static_cast<char>(tsub_rawkey >> (8 * i));
-	for (unsigned int i = 0; i < 8; ++i)
-		buf[4+i] = static_cast<char>(seq >> (8 * i));
-	return base64_encode({buf, sizeof(buf)});
-}
-
-/**
- * @brief      Decode a watermark of this subscription
- *
- * @param      wm    Watermark string
- *
- * @throw      EWSError::InvalidWatermark   Malformed or foreign watermark
- *
- * @return     Sequence number of the next event
- */
-uint64_t tSubscriptionId::watermark_seq(const std::string &wm) const
-{
-	auto blob = base64_decode(wm);
-	if (blob.size() != 12)
-		throw EWSError::InvalidWatermark(E3633);
-	auto byte = [&](unsigned int i) {
-		return static_cast<uint64_t>(static_cast<uint8_t>(blob[i]));
-	};
-	uint64_t key = 0, seq = 0;
-	for (unsigned int i = 0; i < 4; ++i)
-		key |= byte(i) << (8 * i);
-	for (unsigned int i = 0; i < 8; ++i)
-		seq |= byte(4 + i) << (8 * i);
-	if (key != tsub_rawkey)
-		throw EWSError::InvalidWatermark(E3633);
-	return seq;
-}
-
 tSuggestionsViewOptions::tSuggestionsViewOptions(const tinyxml2::XMLElement *xml) :
 	XMLINIT(GoodThreshold),
 	XMLINIT(MaximumResultsByDay),
@@ -2081,10 +1945,6 @@ void tSyncFolderHierarchyCU::serialize(XMLElement *xml) const
 {
 	XMLDUMPT(folder);
 }
-
-tSyncFolderHierarchyDelete::tSyncFolderHierarchyDelete(const sBase64Binary& fEntryID) :
-	FolderId(fEntryID)
-{}
 
 void tSyncFolderHierarchyDelete::serialize(XMLElement *xml) const
 {
@@ -2864,7 +2724,7 @@ void mGetInboxRulesResponse::serialize(XMLElement *xml) const
 		return;
 	auto list = xml->InsertNewChildElement("m:InboxRules");
 	for (const auto &rule : InboxRules)
-		Rules::write_rule(list, rule);
+		EWS::Rules::write_rule(list, rule);
 }
 
 mUpdateInboxRulesRequest::mUpdateInboxRulesRequest(const XMLElement *xml) :
@@ -2874,7 +2734,7 @@ mUpdateInboxRulesRequest::mUpdateInboxRulesRequest(const XMLElement *xml) :
 	if (ops == nullptr)
 		throw DeserializationError(E3046("Operations", xml->Name()));
 	try {
-		Operations = Rules::parse_operations(ops);
+		Operations = EWS::Rules::parse_operations(ops);
 	} catch (const Rules::ParseError &e) {
 		throw DeserializationError(E3605(e.what()));
 	}
@@ -2883,7 +2743,7 @@ mUpdateInboxRulesRequest::mUpdateInboxRulesRequest(const XMLElement *xml) :
 void mUpdateInboxRulesResponse::serialize(XMLElement *xml) const
 {
 	mResponseMessageType::serialize(xml);
-	Rules::write_errors(xml, RuleOperationErrors);
+	EWS::Rules::write_errors(xml, RuleOperationErrors);
 }
 
 mGetItemRequest::mGetItemRequest(const XMLElement *xml) :
@@ -2918,6 +2778,166 @@ void mAddEntityFeedbackResponse::serialize(XMLElement *xml) const
 	XMLDUMPM(ErrorCount);
 	XMLDUMPM(ErrorDetails);
 }
+
+sSearchScope::sSearchScope(const XMLElement *xml)
+{
+	if (xml == nullptr)
+		return;
+	any = xml->FirstChildElement() != nullptr;
+	for (auto e = xml->FirstChildElement("PrimaryMailboxSearchScope"); e != nullptr;
+	     e = e->NextSiblingElement("PrimaryMailboxSearchScope")) {
+		auto &scope = PrimaryMailboxSearchScope.emplace_back();
+		auto folder = e->FirstChildElement("FolderScope");
+		if (folder == nullptr)
+			continue;
+		if (auto id = folder->FirstChildElement("FolderId")) {
+			auto attr = id->Attribute("Id");
+			scope.FolderId.emplace(znul(attr));
+		} else if (auto wk = folder->FirstChildElement("WellKnownFolder")) {
+			auto name = wk->GetText();
+			scope.WellKnownFolder.emplace(std::string_view(znul(name)));
+		}
+	}
+}
+
+mStartSearchSessionRequest::mStartSearchSessionRequest(const XMLElement *xml) :
+	XMLINIT(SearchSessionId), XMLINIT(WarmupOptions),
+	SearchScope(xml->FirstChildElement("SearchScope")), XMLINIT(IdFormat)
+{}
+
+mGetSearchSuggestionsRequest::mGetSearchSuggestionsRequest(const XMLElement *xml) :
+	XMLINIT(SearchSessionId), XMLINIT(SuggestionTypes),
+	XMLINIT(MaxSuggestionsCountPerSuggestionType)
+{}
+
+void tSearchSuggestions::serialize(XMLElement *xml) const
+{
+	XMLDUMPT(TDSuggestionsBatchId);
+	XMLDUMPT(TDSuggestionsInstanceId);
+	xml->InsertNewChildElement("t:Suggestions");
+}
+
+void mGetSearchSuggestionsResponse::serialize(XMLElement *xml) const
+{
+	mResponseMessageType::serialize(xml);
+	XMLDUMPM(SearchSuggestions);
+}
+
+mExecuteSearchRequest::mExecuteSearchRequest(const XMLElement *xml) :
+	XMLINIT(SearchSessionId),
+	SearchScope(xml->FirstChildElement("SearchScope")), XMLINIT(Query),
+	XMLINIT(ResultRowCount), XMLINIT(ResultRowOffset),
+	XMLINIT(MaxPreviewLength), XMLINIT(IdFormat), XMLINIT(ItemTypes),
+	XMLINIT(SearchRestrictions), XMLINIT(IncludeDeleted),
+	XMLINIT(SortOrder), XMLINIT(ReturnAdditionalIds)
+{}
+
+/**
+ * Return the name of an item type as ExecuteSearch reports it
+ *
+ * EXC names most types like the schema does, but not for messages.
+ */
+static const char *searchTypeName(const sItem &item)
+{
+	return std::visit([](const auto &i) STATIC_IN_CXX23 -> const char * {
+		using T = std::decay_t<decltype(i)>;
+		if constexpr (std::is_same_v<T, tMessage>)
+			return "Message";
+		else if constexpr (std::is_same_v<T, tMeetingMessage>)
+			return "MeetingMessageType";
+		else if constexpr (std::is_same_v<T, tMeetingRequestMessage>)
+			return "MeetingRequestMessageType";
+		else if constexpr (std::is_same_v<T, tMeetingResponseMessage>)
+			return "MeetingResponseMessageType";
+		else if constexpr (std::is_same_v<T, tMeetingCancellationMessage>)
+			return "MeetingCancellationMessageType";
+		else if constexpr (std::is_same_v<T, tCalendarItem>)
+			return "CalendarItemType";
+		else if constexpr (std::is_same_v<T, tContact>)
+			return "ContactItemType";
+		else if constexpr (std::is_same_v<T, tTask>)
+			return "TaskType";
+		else
+			return "ItemType";
+	}, item);
+}
+
+static std::string hexId(const std::string &bin)
+{
+	auto hex = bin2hex(bin);
+	HX_strupper(hex.data());
+	return hex;
+}
+
+/* Rewrite the ids of a search result item after it was serialized */
+static void searchResultIds(XMLElement *e, const tItem &item, bool hexIds,
+    bool additionalIds)
+{
+	auto iid = e->FirstChildElement("t:ItemId");
+	auto pid = e->FirstChildElement("t:ParentFolderId");
+	auto cid = e->FirstChildElement("t:ConversationId");
+	if (hexIds) {
+		if (iid != nullptr && item.ItemId) {
+			iid->SetAttribute("Id", hexId(item.ItemId->Id).c_str());
+			iid->DeleteAttribute("ChangeKey");
+		}
+		if (pid != nullptr && item.ParentFolderId) {
+			pid->SetAttribute("Id", hexId(item.ParentFolderId->Id).c_str());
+			pid->DeleteAttribute("ChangeKey");
+		}
+		if (cid != nullptr && item.ConversationId)
+			cid->SetAttribute("Id", hexId(item.ConversationId->Id).c_str());
+		return;
+	}
+	if (!additionalIds)
+		return;
+	if (iid != nullptr && item.ItemId) {
+		iid->SetAttribute("xsi:type", "SearchResultItemIdType");
+		toXMLNode(iid, "t:EntryId", sBase64Binary(std::string(item.ItemId->Id)));
+	}
+	if (cid != nullptr && item.ConversationId) {
+		cid->SetAttribute("xsi:type", "SearchResultConversationIdType");
+		toXMLNode(cid, "t:OutlookConversationId",
+			sBase64Binary("\x04" + item.ConversationId->Id));
+	}
+}
+
+void tSearchResults::serialize(XMLElement *xml) const
+{
+	if (!Items.empty()) {
+		auto list = xml->InsertNewChildElement("t:Items");
+		for (const sItem &item : Items) {
+			auto e = list->InsertNewChildElement("t:Item");
+			e->SetAttribute("xsi:type", searchTypeName(item));
+			const auto &base = std::visit([e](const auto &i) -> const tItem & {
+				i.serialize(e);
+				return i;
+			}, item);
+			searchResultIds(e, base, hexIds, additionalIds);
+		}
+	}
+	XMLDUMPT(MoreResultsAvailable);
+	XMLDUMPT(RefinerTelemetryBatchId);
+	XMLDUMPT(SearchResultsCount);
+	XMLDUMPT(TotalResultsCount);
+	if (!SearchTerms.empty()) {
+		auto terms = xml->InsertNewChildElement("t:SearchTerms");
+		for (const auto &term : SearchTerms)
+			terms->InsertNewChildElement("t:SearchTerm")->SetText(term.c_str());
+	}
+	if (!QueryId.empty())
+		xml->InsertNewChildElement("t:QueryId")->SetAttribute("Id", QueryId.c_str());
+}
+
+void mExecuteSearchResponse::serialize(XMLElement *xml) const
+{
+	mResponseMessageType::serialize(xml);
+	XMLDUMPM(SearchResults);
+}
+
+mEndSearchSessionRequest::mEndSearchSessionRequest(const XMLElement *xml) :
+	XMLINIT(SearchSessionId)
+{}
 
 mFindPeopleRequest::mFindPeopleRequest(const XMLElement *xml) :
 	XMLINIT(QueryString)

@@ -67,18 +67,30 @@ BOOL exmdb_server::get_all_named_propids(const char *dir,
 	return false;
 }
 
-BOOL exmdb_server::get_named_propids(const char *dir,
-	BOOL b_create, const PROPNAME_ARRAY *ppropnames,
-	PROPID_ARRAY *ppropids)
+BOOL exmdb_server::get_named_propids(const char *dir, BOOL b_create,
+    std::span<const property_name> propnames, PROPID_ARRAY *ppropids)
 {
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
 		return FALSE;
+	/* Existing names need no write lock */
+	if (!common_util_get_named_propids(pdb->psqlite, false,
+	    propnames, ppropids))
+		return false;
+	if (!b_create)
+		return TRUE;
+	bool missing = false;
+	for (size_t i = 0; i < propnames.size() && !missing; ++i)
+		missing = ppropids->at(i) == 0 &&
+		          (propnames[i].kind == MNID_ID ||
+		          propnames[i].kind == MNID_STRING);
+	if (!missing)
+		return TRUE;
 	auto transact = gx_sql_begin(pdb->psqlite, txn_mode::write);
 	if (!transact)
 		return false;
 	if (!common_util_get_named_propids(pdb->psqlite,
-	    b_create, *ppropnames, ppropids))
+	    b_create, propnames, ppropids))
 		return FALSE;
 	return transact.commit() == SQLITE_OK ? TRUE : false;
 }
@@ -381,13 +393,14 @@ BOOL exmdb_server::subscribe_notification(const char *dir,
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
 		return FALSE;
+	auto sub_id = pdb->alloc_handle_id();
+	if (sub_id == 0)
+		return false;
 	/* Single lookup at most, so no transaction. */
 	folder_id = cu_resolve_folder(pdb->psqlite, folder_id);
 	auto dbase = pdb->lock_base_wr();
-	uint32_t last_id = dbase->nsub_list.size() == 0 ? 0 :
-	                   dbase->nsub_list.back().sub_id;
 	nsub_node sub, *pnsub = &sub;
-	pnsub->sub_id = last_id + 1;
+	pnsub->sub_id = sub_id;
 	auto remote_id = exmdb_server::get_remote_id();
 	if (remote_id != nullptr)
 		sub.remote_id.emplace(remote_id);
@@ -409,7 +422,7 @@ BOOL exmdb_server::subscribe_notification(const char *dir,
 	}
 	pnsub->message_id = message_id == 0 ? 0 : message_id.gcv();
 	dbase->nsub_list.emplace_back(std::move(sub));
-	*psub_id = last_id + 1;
+	*psub_id = sub_id;
 	return TRUE;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __PRETTY_FUNCTION__);
@@ -473,8 +486,6 @@ BOOL exmdb_server::check_contact_address(const char *dir,
 {
 	char sql_string[198];
 	PROPID_ARRAY propids;
-	PROPNAME_ARRAY propnames;
-	PROPERTY_NAME propname_buff[3];
 	
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
@@ -482,17 +493,14 @@ BOOL exmdb_server::check_contact_address(const char *dir,
 	auto sql_transact = gx_sql_begin(pdb->psqlite, txn_mode::read);
 	if (!sql_transact)
 		return false;
-	propnames.count = 3;
-	propnames.ppropname = propname_buff;
-	for (size_t i = 0; i < std::size(propname_buff); ++i) {
-		propname_buff[i].guid = PSETID_Address;
-		propname_buff[i].kind = MNID_ID;
-	}
-	propname_buff[0].lid = PidLidEmail1EmailAddress;
-	propname_buff[1].lid = PidLidEmail2EmailAddress;
-	propname_buff[2].lid = PidLidEmail3EmailAddress;
+
+	const PROPERTY_NAME propnames[] = {
+		{MNID_ID, PSETID_Address, PidLidEmail1EmailAddress},
+		{MNID_ID, PSETID_Address, PidLidEmail2EmailAddress},
+		{MNID_ID, PSETID_Address, PidLidEmail3EmailAddress},
+	};
 	if (!common_util_get_named_propids(pdb->psqlite,
-	    false, propnames, &propids) || propids.size() != 3)
+	    false, propnames, &propids) || propids.size() != std::size(propnames))
 		return FALSE;	
 	const proptag_t proptags[] = {
 		PROP_TAG(PT_UNICODE, propids[0]),

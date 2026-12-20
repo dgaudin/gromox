@@ -20,6 +20,7 @@
 #include <gromox/mapidefs.h>
 #include <gromox/paths.h>
 #include <gromox/safeint.hpp>
+#include <gromox/textmaps.hpp>
 #include <gromox/util.hpp>
 #include <gromox/zcore_client.hpp>
 #include <gromox/zcore_rpc.hpp>
@@ -2468,7 +2469,7 @@ static ZEND_FUNCTION(mapi_getidsfromnames)
 	if (err != ecSuccess)
 		pthrow(err);
 	auto result = zclient_getnamedpropids(pstore->hsession,
-	              pstore->hobject, &propnames, &propids);
+	              pstore->hobject, propnames, &propids);
 	if (result != ecSuccess)
 		pthrow(result);
 	zarray_init(return_value);
@@ -2821,20 +2822,20 @@ static ZEND_FUNCTION(mapi_getnamesfromids)
 	if (result != ecSuccess)
 		pthrow(result);
 	zarray_init(return_value);
-	for (unsigned int i = 0; i < propnames.count; ++i) {
-		if (propnames.ppropname[i].kind == KIND_NONE)
+	for (size_t i = 0; i < propnames.size(); ++i) {
+		if (propnames[i].kind == KIND_NONE)
 			continue;
 		snprintf(num_buff, 20, "%i", proptag_to_phptag(proptags.pproptag[i]));
 		zval prop, *pzprop = &prop;
 		zarray_init(pzprop);
 		add_assoc_stringl(pzprop, "guid",
-			(char*)&propnames.ppropname[i].guid,
+			(char*)&propnames[i].guid,
 			sizeof(GUID));
-		if (propnames.ppropname[i].kind == MNID_ID)
-			add_assoc_long(pzprop, "id", propnames.ppropname[i].lid);
+		if (propnames[i].kind == MNID_ID)
+			add_assoc_long(pzprop, "id", propnames[i].lid);
 		else
 			add_assoc_string(pzprop, "name",
-				propnames.ppropname[i].pname);
+				propnames[i].name.c_str());
 		add_assoc_zval(return_value, num_buff, pzprop);
 	}
 	MAPI_G(hr) = ecSuccess;
@@ -4048,7 +4049,7 @@ static ZEND_FUNCTION(mapi_enable_exceptions)
 		RETVAL_FALSE;
 		return;
 	}
-	auto ce = *reinterpret_cast<zend_class_entry **>(zend_hash_find(CG(class_table), clsname));
+	auto ce = zend_lookup_class(clsname);
 	if (ce != nullptr) {
 		MAPI_G(exceptions_enabled) = 1;
 		MAPI_G(exception_ce) = ce;
@@ -4284,6 +4285,27 @@ static ZEND_FUNCTION(mapi_ianatz_to_tzdef)
 }
 
 /**
+ * Return the words of search keywords in @locale, each mapping to its
+ * English name, e.g. "betreff" => "subject".
+ */
+static ZEND_FUNCTION(mapi_search_keywords)
+{
+	char *locale = nullptr;
+	size_t locale_len = 0;
+	if (zend_parse_parameters(ZEND_NUM_ARGS(), "s", &locale,
+	    &locale_len) == FAILURE || locale == nullptr)
+		pthrow(ecInvalidParam);
+	textmaps_init();
+	array_init(return_value);
+	auto map = search_keywords(locale);
+	if (map != nullptr)
+		for (const auto &[word, name] : *map)
+			add_assoc_stringl_ex(return_value, word.c_str(),
+			    word.size(), name.c_str(), name.size());
+	MAPI_G(hr) = ecSuccess;
+}
+
+/**
  * mapi_strerror : string
  *
  * @code:	error code
@@ -4445,6 +4467,7 @@ static zend_function_entry mapi_functions[] = {
 	F(mapi_linkmessage)
 	F(mapi_linkmessages)
 	F(mapi_ianatz_to_tzdef)
+	F(mapi_search_keywords)
 	F(mapi_strerror)
 	{NULL, NULL, NULL}
 #undef A

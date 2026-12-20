@@ -6,59 +6,45 @@
 #include <fmt/format.h>
 #include <gromox/mapidefs.h>
 
-namespace gromox::EWS::Exceptions {
+namespace gromox::wsbase::Exceptions {
 
 /**
- * @brief      Base class for EWS request errors
+ * @brief      Base class for request errors
  */
-class InputError : public std::runtime_error {
+class GX_EXPORT InputError : public std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
 
 /**
  * @brief      Deserialization of request data failed
  */
-class DeserializationError : public InputError {
+class GX_EXPORT DeserializationError : public InputError {
 	using InputError::InputError;
-};
-
-/**
- * @brief      SOAP protocol error
- */
-class SOAPError : public InputError {
-	using InputError::InputError;
-};
-
-/**
- * @brief      Unknown request (no handler defined)
- */
-class UnknownRequestError : public std::runtime_error {
-	using std::runtime_error::runtime_error;
 };
 
 /**
  * @brief      Generic error during request processing
  */
-class DispatchError : public std::runtime_error {
+class GX_EXPORT DispatchError : public std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
 
 /**
- * @brief      Specific EWS error class
+ * @brief      Error with a response code
  *
- * Provides a mechanism to signal specific error codes, as defined in the EWS
- * specification (Messages.xsd:11).
+ * Provides a mechanism to signal specific error codes. The names are the
+ * response codes of Exchange, which every front end can map.
  *
- * EWSErrors should be converted into error response messages instead of a
- * SOAP client or server error.
+ * A front end converts it into an error response message, not into a
+ * protocol level client or server error.
  */
-class EWSError : public DispatchError {
+class GX_EXPORT mb_error : public DispatchError {
 	public:
-	EWSError(const char*, const std::string&);
+	mb_error(const char *, const std::string &);
 
 	std::string type;
 
-#define ERR(name) static inline EWSError name(const std::string& m) {return EWSError("Error" #name, m);}
+#define ERR(name) static inline mb_error name(const std::string &m) { return mb_error("Error" #name, m); }
 	ERR(AccessDenied) ///< Calling account does not have necessary rights
 	ERR(CalendarCannotMoveOrCopyOccurrence) ///< Move/Copy of a single occurrence
 	ERR(CalendarCannotUseIdForOccurrenceId) ///< Id does not refer to an occurrence
@@ -77,8 +63,8 @@ class EWSError : public DispatchError {
 	ERR(ChangeKeyRequiredForWriteOperations) ///< Write without a change key
 	ERR(CorruptData) ///< Generic error for corrupt input data
 	ERR(CrossMailboxMoveCopy) ///< Attempted move or copy operation across different stores
-	ERR(DeleteDistinguishedFolder) ///< Attempt to delete distinguished folder (Wait. That's illegal.)
 	ERR(ExceededFindCountLimit) ///< Search would return more items than allowed
+	ERR(DeleteDistinguishedFolder) ///< Attempt to delete distinguished folder (Wait. That's illegal.)
 	ERR(FolderExists) ///< Creating a folder with a name that already exists
 	ERR(FolderNotFound) ///< Folder ID could not be converted or resolved
 	ERR(FolderPropertyRequestFailed) ///< Failed to retrieve item property
@@ -89,10 +75,12 @@ class EWSError : public DispatchError {
 	ERR(InboxRulesValidationError) ///< At least one inbox rule operation does not validate
 	ERR(InternalServerError) ///< Generic error
 	ERR(InternalServerTransientError) ///< Temporary failure, the client may try again
+	ERR(InvalidArgument) ///< Value of a request element is not acceptable
 	ERR(InvalidAttachmentId) ///< Cannot deserialize attachment ID
 	ERR(InvalidFolderId) ///< Cannot deserialize folder ID
 	ERR(InvalidFreeBusyViewType) ///< Requested free busy view type is invalid
 	ERR(InvalidId) ///< ItemId or ChangeKey malformed
+	ERR(InvalidIdMalformed) ///< Id is not in the expected format
 	ERR(InvalidIdNotAnItemAttachmentId) ///< Attachment id expected, but got something else
 	ERR(InvalidItemForOperationRemoveItem) ///< RemoveItem not on a cancellation
 	ERR(InvalidMergedFreeBusyInterval) ///< Bad MergedFreeBusyIntervalInMinutes
@@ -101,7 +89,7 @@ class EWSError : public DispatchError {
 	ERR(InvalidPercentCompleteValue) ///< PercentComplete outside 0 to 100
 	ERR(InvalidPropertySet) ///< Property cannot be set on this item
 	ERR(InvalidRecipients) ///< Recipient list is malformed
-	ERR(InvalidRequest) ///< Request is malformed or contains invalid values
+	ERR(InvalidRequest) ///< Request cannot be understood
 	ERR(InvalidRestriction) ///< Restriction cannot be deserialized
 	ERR(InvalidRoutingType) ///< RoutingType holds an unrecognized value
 	ERR(InvalidSendItemSaveSettings) ///< Specifying target folder when not saving
@@ -131,7 +119,6 @@ class EWSError : public DispatchError {
 	ERR(SubscriptionAccessDenied) ///< Trying to access subscription from another user
 	ERR(TimeIntervalTooBig) ///< Free/busy window longer than allowed
 	ERR(TimeZone) ///< Invalid or missing time zone
-	ERR(UnsupportedQueryFilter) ///< QueryString uses unsupported syntax
 	ERR(ValueOutOfRange) ///< Value cannot be interpreted correctly (only applied to dates according to official documentation)
 #undef ERR
 };
@@ -141,14 +128,14 @@ class EWSError : public DispatchError {
  *
  * Provides an easily searchable marker.
  */
-class NotImplementedError : public std::runtime_error {
+class GX_EXPORT NotImplementedError : public std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
 
 /**
  * @brief      An invalid value was assigned to an StrEnum
  */
-class EnumError : public std::runtime_error {
+class GX_EXPORT EnumError : public std::runtime_error {
 	using std::runtime_error::runtime_error;
 };
 
@@ -714,45 +701,68 @@ E(3624, "PercentComplete must be between 0 and 100");
 E(3625, "IsComplete is read-only, set Status or PercentComplete instead");
 E(3626, "tasks and calendar items cannot be flagged");
 E(3627, "insufficient access rights for free/busy data");
-E(3628, "changing folder permissions requires owner rights");
-E(3629, "invalid FractionalPageView: Denominator must be positive and Numerator non-negative");
-E(3630, "NumberOfOccurrences must be positive");
-E(3631, "recurrence end date is earlier than its start date");
-E(3632, "cannot move distinguished folder");
-E(3633, "watermark is not valid for this subscription");
-E(3634, "unsupported QueryString syntax");
-E(3635, "push subscriptions are not supported, use pull or streaming");
-E(3636, "no permission to change the read state of the items in this folder");
-E(3637, "failed to load the items of the folder");
-E(3638, "failed to change the read state of an item");
-E(3639, "failed to load the reminders");
-E(3640, "no permission to change the reminder of this item");
-E(3641, "Snooze requires NewReminderTime");
-E(3642, "unknown reminder action");
-E(3643, "failed to update the reminder");
-E(3644, "unknown ReminderType");
-E(3645, "search folders exist in private mailboxes only");
-E(3646, "only the mailbox owner can define a search folder");
-E(3647, "SearchParameters needs at least one base folder");
-E(3648, "base folders must be in the mailbox of the search folder");
-E(3649, "SearchParameters needs a restriction");
-E(3650, "failed to set the search criteria");
-E(3651, "a search folder cannot be inside one of its base folders");
-E(3652, "too many search folders in this mailbox");
-E(3653, "a base folder of the search does not exist");
-E(3654, "at most 100 mailboxes per availability request");
-E(3655, "GetFolder batch exceeds ews_max_get_folders, send smaller ones");
-E(3656, "the id is not the one of a message");
-E(3657, "SyncState is not valid base64");
-E(3658, "SyncState cannot be decoded");
-E(3659, "MimeContent is empty or not valid base64");
-E(3660, "insufficient permissions to move messages out of the source folder");
-E(3661, "insufficient permissions to move the message out of its folder");
-E(3662, "insufficient permissions to take the sent item out of its folder");
-E(3663, "insufficient permissions to send the item out of its folder");
-E(3664, "CalendarView range is wider than allowed (ews_max_calendar_view_span)");
-E(3665, "CalendarView needs both StartDate and EndDate");
-E(3666, "CalendarView would expand more than 65536 occurrences in one request");
+E(3628, "conversations can only be listed by the store owner");
+E(3629, "too many strings in a list");
+E(3630, "only messages of a private store can be sent later");
+E(3631, "the message was submitted before");
+E(3632, "failed to write the sender of the message to send later");
+E(3633, "failed to submit the message for a later send");
+E(3634, "SearchSessionId is not a GUID");
+E(3635, "SearchSessionId must not be the null GUID");
+E(3636, "no search scope specified");
+E(3637, "WarmupOptions does not name anything to prepare");
+E(3638, "IdFormat is not supported by this operation");
+E(3639, "SuggestionTypes does not name a kind of suggestion");
+E(3640, "MaxSuggestionsCountPerSuggestionType must not be negative");
+E(3641, "ItemTypes must name exactly one kind of item");
+E(3642, "this kind of item cannot be searched");
+E(3643, "ResultRowCount and ResultRowOffset must not be negative");
+E(3644, "the query has too many terms");
+E(3645, "results cannot be sorted by relevance");
+E(3646, "failed to search a folder");
+E(3647, "insufficient access rights to search the folder");
+E(3648, "Id is malformed");
+E(3649, "failed to list the folders to search");
+E(3650, "MaxPreviewLength must not be negative");
+inline std::string E3651(const char *m) { return fmt::format("E-3651: invalid query string: {}", m); }
+E(3652, "changing folder permissions requires owner rights");
+E(3653, "invalid FractionalPageView: Denominator must be positive and Numerator non-negative");
+E(3654, "NumberOfOccurrences must be positive");
+E(3655, "recurrence end date is earlier than its start date");
+E(3656, "cannot move distinguished folder");
+E(3657, "watermark is not valid for this subscription");
+E(3658, "push subscriptions are not supported, use pull or streaming");
+E(3659, "no permission to change the read state of the items in this folder");
+E(3660, "failed to load the items of the folder");
+E(3661, "failed to change the read state of an item");
+E(3662, "failed to load the reminders");
+E(3663, "no permission to change the reminder of this item");
+E(3664, "Snooze requires NewReminderTime");
+E(3665, "unknown reminder action");
+E(3666, "failed to update the reminder");
+E(3667, "unknown ReminderType");
+E(3668, "search folders exist in private mailboxes only");
+E(3669, "only the mailbox owner can define a search folder");
+E(3670, "SearchParameters needs at least one base folder");
+E(3671, "base folders must be in the mailbox of the search folder");
+E(3672, "SearchParameters needs a restriction");
+E(3673, "failed to set the search criteria");
+E(3674, "a search folder cannot be inside one of its base folders");
+E(3675, "too many search folders in this mailbox");
+E(3676, "a base folder of the search does not exist");
+E(3677, "at most 100 mailboxes per availability request");
+E(3678, "GetFolder batch exceeds ews_max_get_folders, send smaller ones");
+E(3679, "the id is not the one of a message");
+E(3680, "SyncState is not valid base64");
+E(3681, "SyncState cannot be decoded");
+E(3682, "MimeContent is empty or not valid base64");
+E(3683, "insufficient permissions to move messages out of the source folder");
+E(3684, "insufficient permissions to move the message out of its folder");
+E(3685, "insufficient permissions to take the sent item out of its folder");
+E(3686, "insufficient permissions to send the item out of its folder");
+E(3687, "CalendarView range is wider than allowed (ews_max_calendar_view_span)");
+E(3688, "CalendarView needs both StartDate and EndDate");
+E(3689, "CalendarView would expand more than 65536 occurrences in one request");
 
 #undef E
 }

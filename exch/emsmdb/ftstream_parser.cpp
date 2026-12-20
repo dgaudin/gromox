@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only WITH linking exception
-// SPDX-FileCopyrightText: 2024–2025 grommunio GmbH
+// SPDX-FileCopyrightText: 2024–2026 grommunio GmbH
 // This file is part of Gromox.
 #include <algorithm>
 #include <cerrno>
@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unistd.h>
 #include <utility>
@@ -158,30 +159,28 @@ static char *ftstream_parser_read_string(fxstream_parser *pstream, BOOL *pb_cont
 	return pbuff;
 }
 
-static char *ftstream_parser_read_naked_wstring(fxstream_parser *pstream)
+static std::optional<std::string>
+ftstream_parser_read_naked_wstring(fxstream_parser *pstream)
 {
-	uint32_t len;
-	char buff[1024];
-	uint32_t offset;
-	
-	offset = 0;
+	std::string buff, out;
 	while (true) {
-		if (read(pstream->fd, &buff[offset], 2) != 2)
-			return NULL;
-		if (buff[offset] == '\0' && buff[offset+1] == '\0')
+		char c[2];
+		if (read(pstream->fd, c, 2) != 2)
+			return std::nullopt;
+		buff.append(c, 2);
+		if (c[0] == '\0' && c[1] == '\0')
 			break;
-		offset += 2;
-		if (offset == sizeof(buff))
-			return NULL;
+		if (buff.size() >= 510)
+			/* 255 UTF-16 code units */
+			return std::nullopt;
 	}
-	len = offset + 2;
-	pstream->offset += len;
-	auto pbuff = cu_alloc<char>(2 * len);
-	if (pbuff == nullptr)
-		return NULL;
-	if (!utf16le_to_utf8(buff, len, pbuff, 2 * len))
-		return NULL;
-	return pbuff;
+	pstream->offset += buff.size();
+	auto bufsize = utf16_to_utf8_xlen(buff.size());
+	out.resize(bufsize);
+	if (!utf16le_to_utf8(buff.data(), buff.size(), out.data(), bufsize))
+		return std::nullopt;
+	out.resize(strlen(out.c_str()));
+	return out;
 }
 
 static BOOL ftstream_parser_read_guid(fxstream_parser *pstream, GUID *pguid)
@@ -231,30 +230,29 @@ static BOOL ftstream_parser_read_binary(fxstream_parser *pstream, BINARY *pbin,
 	return TRUE;
 }
 
-static PROPERTY_NAME *ftstream_parser_read_property_name(fxstream_parser *pstream)
+static PROPERTY_XNAME ftstream_parser_read_property_name(fxstream_parser *pstream)
 {
-	auto pname = cu_alloc<PROPERTY_NAME>();
-	if (pname == nullptr)
-		return NULL;
-	if (!ftstream_parser_read_guid(pstream, &pname->guid))
-		return NULL;	
-	if (read(pstream->fd, &pname->kind, sizeof(uint8_t)) != sizeof(uint8_t))
-		return NULL;
-	pstream->offset += sizeof(uint8_t);
-	pname->lid = 0;
-	pname->pname = NULL;
-	switch (pname->kind) {
+	PROPERTY_XNAME pname;
+	uint8_t kind = KIND_NONE;
+	if (!ftstream_parser_read_guid(pstream, &pname.guid) ||
+	    read(pstream->fd, &kind, sizeof(kind)) != 1)
+		return pname;
+	++pstream->offset;
+	switch (kind) {
 	case MNID_ID:
-		if (!ftstream_parser_read_uint32(pstream, &pname->lid))
-			return nullptr;
-		return pname;
-	case MNID_STRING:
-		pname->pname = ftstream_parser_read_naked_wstring(pstream);
-		if (pname->pname == nullptr)
-			return NULL;
-		return pname;
+		if (ftstream_parser_read_uint32(pstream, &pname.lid))
+			pname.kind = kind;
+		break;
+	case MNID_STRING: {
+		auto name = ftstream_parser_read_naked_wstring(pstream);
+		if (!name.has_value())
+			break;
+		pname.name = std::move(*name);
+		pname.kind = kind;
+		break;
 	}
-	return NULL;
+	}
+	return pname;
 }
 
 static int ftstream_parser_read_element(fxstream_parser &stream,
@@ -264,7 +262,6 @@ static int ftstream_parser_read_element(fxstream_parser &stream,
 	uint32_t count;
 	BOOL b_continue;
 	uint32_t atom_element = 0;
-	PROPERTY_NAME *ppropname;
 	
 	uint32_t origin_offset = pstream->offset;
 	if (origin_offset == pstream->st_size)
@@ -308,10 +305,10 @@ static int ftstream_parser_read_element(fxstream_parser &stream,
 	if (propid == PROP_ID_INVALID)
 		mlog(LV_WARN, "W-1272: ftstream with PROP_ID_INVALID seen");
 	if (is_nameprop_id(propid)) {
-		ppropname = ftstream_parser_read_property_name(pstream);
-		if (ppropname == nullptr)
+		auto name = ftstream_parser_read_property_name(pstream);
+		if (name.kind == KIND_NONE)
 			return FTSTREAM_PARSER_READ_FAIL;
-		if (pstream->plogon->get_named_propid(TRUE, *ppropname, &propid) != ecSuccess)
+		if (pstream->plogon->get_named_propid(TRUE, static_cast<property_name>(name), &propid) != ecSuccess)
 			return FTSTREAM_PARSER_READ_FAIL;
 	}
 	if (pstream->st_size == pstream->offset)

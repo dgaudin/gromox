@@ -7,7 +7,7 @@
 #include <gromox/defs.h>
 #include <gromox/util.hpp>
 
-#include "exceptions.hpp"
+#include "soaperror.hpp"
 #include "soaputil.hpp"
 
 using std::string;

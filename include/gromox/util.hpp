@@ -88,6 +88,9 @@ extern GX_EXPORT BOOL decode_hex_binary(const char *src, void *dst, int dstlen);
 extern GX_EXPORT int gx_snprintf1(char *, size_t, const char *, unsigned int, const char *, ...) __attribute__((format(printf, 5, 6)));
 extern GX_EXPORT int gx_vsnprintf1(char *, size_t, const char *, unsigned int, const char *, va_list);
 
+struct BINARY;
+struct TZDEF;
+
 namespace gromox {
 
 /**
@@ -98,6 +101,15 @@ namespace gromox {
  */
 enum hex2bin_mode {
 	HEX2BIN_EMPTY, HEX2BIN_STOP, HEX2BIN_ZERO, HEX2BIN_SKIP,
+};
+
+/**
+ * %UTF8FOLD_CASE:     fold the case of letters
+ * %UTF8FOLD_NONSPACE: remove diacritics of Latin, Greek and Cyrillic letters
+ */
+enum {
+	UTF8FOLD_CASE = 0x1U,
+	UTF8FOLD_NONSPACE = 0x2U,
 };
 
 struct GX_EXPORT xpg_locale {
@@ -134,6 +146,11 @@ extern GX_EXPORT int iconv_validate();
 extern GX_EXPORT const std::string_view *ianatz_to_tzdef(const char *);
 extern GX_EXPORT const std::string_view *wintz_to_tzdef(const char *);
 extern GX_EXPORT std::vector<std::string_view> wintz_all_tzdefs();
+extern const std::string_view *lookup_tz_get_sv(const std::string &) = delete;
+extern GX_EXPORT const std::string_view *lookup_tz_get_sv(const char *);
+extern std::optional<TZDEF> lookup_tz_get_tzdef(const std::string &) = delete;
+extern GX_EXPORT std::optional<TZDEF> lookup_tz_get_tzdef(const char *);
+extern GX_EXPORT std::optional<TZDEF> binary_to_tzdef(const BINARY *);
 extern GX_EXPORT bool parse_impersonation_address(const char *address, std::string &store_user, std::string &auth_user, bool &is_impersonation);
 extern GX_EXPORT void mlog_init(const char *ident, const char *file, unsigned int level, const char *user = nullptr);
 extern GX_EXPORT void mlog(unsigned int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -142,6 +159,8 @@ extern GX_EXPORT int class_match_prefix(const char *h, const char *n);
 extern GX_EXPORT int class_match_suffix(const char *h, const char *n);
 extern GX_EXPORT void replace_unsafe_basename(char *);
 extern GX_EXPORT size_t utf8_printable_prefix(const void *, size_t);
+extern GX_EXPORT std::string utf8_fold(std::string_view, unsigned int flags);
+extern GX_EXPORT unsigned int utf8_fold_version();
 extern GX_EXPORT uint64_t apptime_to_nttime_approx(double);
 extern GX_EXPORT std::string gx_utf8_to_punycode(const char *);
 extern GX_EXPORT bool str_isascii(const char *);
@@ -158,6 +177,7 @@ extern GX_EXPORT std::string base64_decode(std::string_view);
 extern GX_EXPORT std::string base64url_encode(std::string_view);
 extern GX_EXPORT std::string base64url_decode(std::string_view);
 extern GX_EXPORT std::string sss_obf_reverse(std::string_view);
+extern GX_EXPORT bool content_word_match(const char *lhs, const char *rhs, bool icase, bool whole_words);
 
 /* _xlen - exact length (chars); _len - allocation size, i.e. \0-terminated */
 /* All the classic 8-bit charsets map to within the Unicode Basic Multilingual Plane */
@@ -184,5 +204,7 @@ extern GX_EXPORT const uint8_t utf8_byte_num[256];
 extern GX_EXPORT bool simple_zone_to_minwest(const char *s, int *west, char **end);
 extern GX_EXPORT bool rfc822_zone_to_minwest(const char *s, int *west, char **end);
 extern GX_EXPORT size_t mail_lwsp_len(const char *p, const char *end);
+extern GX_EXPORT int icu_available();
+extern GX_EXPORT int calc_subject_prefix_len(const char *);
 
 }

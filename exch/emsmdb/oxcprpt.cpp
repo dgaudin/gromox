@@ -27,8 +27,8 @@
 using namespace gromox;
 
 ec_error_t rop_getpropertyidsfromnames(uint8_t flags,
-    const PROPNAME_ARRAY *ppropnames, PROPID_ARRAY *ppropids, LOGMAP *plogmap,
-    uint8_t logon_id, uint32_t hin)
+    std::span<const property_name> ppropnames, PROPID_ARRAY *ppropids,
+    LOGMAP *plogmap, uint8_t logon_id, uint32_t hin)
 {
 	BOOL b_create;
 	ems_objtype object_type;
@@ -56,7 +56,7 @@ ec_error_t rop_getpropertyidsfromnames(uint8_t flags,
 	else
 		return ecInvalidParam;
 
-	if (ppropnames->count == 0 && object_type == ems_objtype::logon) {
+	if (ppropnames.empty() && object_type == ems_objtype::logon) {
 		if (!exmdb_client->get_all_named_propids(plogon->get_dir(), ppropids))
 			return ecError;
 		return ecSuccess;
@@ -455,14 +455,19 @@ ec_error_t rop_deletepropertiesnoreplicate(proptag_cspan pproptags,
 		pproblems, plogmap, logon_id, hin);
 }
 
+/**
+ * ropQueryNamedProperties often returns ecBufferTooSmall on EXC. Instead of
+ * returning just the NP info for properties present on the object, EXC 15.2
+ * responds with the entire NP table. A blank store in EXC has about 346 NPs
+ * from setup (23 KB response; 8.5 KB LZXp), and 476 after opening OL2021,
+ * which is already enough to bust the 32 KB uncompressed length limit for
+ * standard ROPs.
+ */
 ec_error_t rop_querynamedproperties(uint8_t query_flags, const GUID *pguid,
     PROPIDNAME_ARRAY *ppropidnames, LOGMAP *plogmap,
     uint8_t logon_id, uint32_t hin) try
 {
 	ems_objtype object_type;
-	PROPID_ARRAY propids;
-	PROPTAG_ARRAY proptags;
-	PROPNAME_ARRAY propnames;
 	
 	auto plogon = plogmap->get_logon_object(logon_id);
 	if (plogon == nullptr)
@@ -472,11 +477,12 @@ ec_error_t rop_querynamedproperties(uint8_t query_flags, const GUID *pguid,
 		return ecNullObject;
 	if ((query_flags & QUERY_FLAG_NOIDS) &&
 		(query_flags & QUERY_FLAG_NOSTRINGS)) {
-		ppropidnames->count = 0;
-		ppropidnames->ppropid = NULL;
-		ppropidnames->ppropname = NULL;
+		ppropidnames->ppropid.clear();
+		ppropidnames->ppropname.clear();
 		return ecSuccess;
 	}
+
+	PROPTAG_ARRAY proptags;
 	switch (object_type) {
 	case ems_objtype::logon: {
 		auto err = static_cast<logon_object *>(pobject)->get_all_proptags(&proptags);
@@ -505,42 +511,37 @@ ec_error_t rop_querynamedproperties(uint8_t query_flags, const GUID *pguid,
 	default:
 		return ecNotSupported;
 	}
+
+	PROPID_ARRAY propids;
 	for (const auto tag : proptags) {
 		auto propid = PROP_ID(tag);
 		if (is_nameprop_id(propid))
 			propids.emplace_back(propid);
 	}
-	if (propids.empty()) {
-		ppropidnames->count = 0;
-		ppropidnames->ppropid = NULL;
-		ppropidnames->ppropname = NULL;
+	ppropidnames->ppropid.clear();
+	ppropidnames->ppropname.clear();
+	if (propids.empty())
 		return ecSuccess;
-	}
-	ppropidnames->count = 0;
-	ppropidnames->ppropid = cu_alloc<propid_t>(propids.size());
-	if (ppropidnames->ppropid == nullptr)
-		return ecServerOOM;
-	ppropidnames->ppropname = cu_alloc<PROPERTY_NAME>(propids.size());
-	if (ppropidnames->ppropid == nullptr)
-		return ecServerOOM;
+
+	PROPNAME_ARRAY propnames;
 	auto err = plogon->get_named_propnames(propids, &propnames);
 	if (err != ecSuccess)
 		return err;
 	if (propnames.size() != propids.size())
 		return ecError;
 	for (size_t i = 0; i < propids.size(); ++i) {
-		if (propnames.ppropname[i].kind == KIND_NONE)
+		if (propnames[i].kind == KIND_NONE)
 			continue;
-		if (pguid != nullptr && *pguid != propnames.ppropname[i].guid)
+		if (pguid != nullptr && *pguid != propnames[i].guid)
 			continue;
 		if ((query_flags & QUERY_FLAG_NOSTRINGS) &&
-		    propnames.ppropname[i].kind == MNID_STRING)
+		    propnames[i].kind == MNID_STRING)
 			continue;
 		if ((query_flags & QUERY_FLAG_NOIDS) &&
-		    ppropidnames->ppropname[i].kind == MNID_ID)
+		    propnames[i].kind == MNID_ID)
 			continue;
-		ppropidnames->ppropid[ppropidnames->count] = propids[i];
-		ppropidnames->ppropname[ppropidnames->count++] = ppropidnames->ppropname[i];
+		ppropidnames->ppropid.emplace_back(propids[i]);
+		ppropidnames->ppropname.emplace_back(std::move(propnames[i]));
 	}
 	return ecSuccess;
 } catch (const std::bad_alloc &) {

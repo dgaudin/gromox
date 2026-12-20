@@ -998,28 +998,28 @@ static const char* common_util_get_dir()
 	return g_dir_key;
 }
 
-static bool common_util_get_propids(const PROPNAME_ARRAY &names,
+static bool common_util_get_propids(std::span<const property_name> names,
 	PROPID_ARRAY *ppropids)
 {
 	return exmdb_client->get_named_propids(common_util_get_dir(),
-	       false, &names, ppropids);
+	       false, names, ppropids);
 }
 
-static bool common_util_get_propids_create(const PROPNAME_ARRAY &names,
+static bool common_util_get_propids_create(std::span<const property_name> names,
     PROPID_ARRAY *ids)
 {
 	return exmdb_client->get_named_propids(common_util_get_dir(),
-	       TRUE, &names, ids);
+	       TRUE, names, ids);
 }
 
-static BOOL common_util_get_propname(propid_t propid, PROPERTY_NAME **pppropname) try
+static bool common_util_get_propname(propid_t propid, property_name *name) try
 {
 	PROPNAME_ARRAY propnames;
 	
 	if (!exmdb_client->get_named_propnames(common_util_get_dir(),
 	    {&propid, 1}, &propnames) || propnames.size() != 1)
 		return FALSE;
-	*pppropname = propnames.ppropname;
+	*name = std::move(propnames[0]);
 	return TRUE;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __func__);
@@ -1065,11 +1065,9 @@ static bool cu_deposit_repr_copy(store_object &store,
 			msgcopy_np_sendonbehalf)},
 		{MNID_STRING, PSETID_Gromox, 0, deconst(msgcopy_np_exclusive)},
 	};
-	static constexpr uint16_t np_count = std::size(xn);
-	const PROPNAME_ARRAY name_req = {np_count, deconst(xn)};
 	PROPID_ARRAY name_rsp;
 	if (!exmdb_client->get_named_propids(mres.maildir.c_str(), false,
-	    &name_req, &name_rsp) || name_rsp.size() != name_req.size()) {
+	    xn, &name_rsp) || name_rsp.size() != std::size(xn)) {
 		mlog(LV_WARN, "W-1197: cannot resolve the copy settings of <%s>, "
 			"so no copy of %s was deposited", delegator, log_id);
 		return false;
@@ -1079,7 +1077,7 @@ static bool cu_deposit_repr_copy(store_object &store,
 		return false;
 	auto tag = PROP_TAG(PT_BOOLEAN, name_rsp[0]);
 	proptag_t xtag = name_rsp[1] == 0 ? 0 : PROP_TAG(PT_BOOLEAN, name_rsp[1]);
-	proptag_t tag_buff[np_count];
+	proptag_t tag_buff[std::size(xn)];
 	size_t ntags = 0;
 	tag_buff[ntags++] = tag;
 	if (xtag != 0)
@@ -1306,10 +1304,9 @@ ec_error_t cu_send_message(store_object &store, message_object &msg,
 
 static propid_t cu_acceptlang_propid(store_object &store)
 {
-	const PROPERTY_NAME arr[] = {{MNID_STRING, PS_INTERNET_HEADERS, 0, deconst("Accept-Language")}};
-	const PROPNAME_ARRAY pn = {std::size(arr), deconst(arr)};
+	const property_name pn[] = {{MNID_STRING, PS_INTERNET_HEADERS, 0, deconst("Accept-Language")}};
 	PROPID_ARRAY ids{};
-	return store.get_named_propids(false, &pn, &ids) == ecSuccess &&
+	return store.get_named_propids(false, pn, &ids) == ecSuccess &&
 	       ids.size() > 0 ? ids[0] : 0;
 }
 
@@ -2059,11 +2056,10 @@ void *cu_read_storenamedprop(const char *dir, const GUID &guid,
 {
 	if (*dir == '\0')
 		return nullptr;
-	const PROPERTY_NAME xn = {MNID_STRING, guid, 0, deconst(name)};
-	const PROPNAME_ARRAY name_req = {1, deconst(&xn)};
+	const property_name name_req[] = {{MNID_STRING, guid, 0, deconst(name)}};
 	PROPID_ARRAY name_rsp{};
-	if (!exmdb_client->get_named_propids(dir, false, &name_req, &name_rsp) ||
-	    name_rsp.size() != name_req.size() || name_rsp[0] == 0)
+	if (!exmdb_client->get_named_propids(dir, false, name_req,
+	    &name_rsp) || name_rsp.size() != 1 || name_rsp[0] == 0)
 		return nullptr;
 	auto proptag = PROP_TAG(proptype, name_rsp[0]);
 	TPROPVAL_ARRAY values{};
@@ -2078,11 +2074,10 @@ errno_t cu_write_storenamedprop(const char *dir, const GUID &guid,
 {
 	if (*dir == '\0')
 		return EINVAL;
-	const PROPERTY_NAME xn = {MNID_STRING, guid, 0, deconst(name)};
-	const PROPNAME_ARRAY name_req = {1, deconst(&xn)};
+	const property_name name_req[] = {{MNID_STRING, guid, 0, deconst(name)}};
 	PROPID_ARRAY name_rsp{};
-	if (!exmdb_client->get_named_propids(dir, true, &name_req, &name_rsp) ||
-	    name_rsp.size() != name_req.size() || name_rsp[0] == 0)
+	if (!exmdb_client->get_named_propids(dir, true, name_req, &name_rsp) ||
+	    name_rsp.size() != 1 || name_rsp[0] == 0)
 		return EINVAL;
 	TAGGED_PROPVAL pv = {PROP_TAG(proptype, name_rsp[0])};
 	BINARY bin;
@@ -2125,13 +2120,14 @@ ec_error_t cu_fbdata_to_ical(const char *user, const char *fbuser,
 	return ecServerOOM;
 }
 
-bool permrow_entryids_equal(const PERMISSION_ROW &row, const uint32_t *oidp, const BINARY *other)
+bool permrow_entryids_equal(const PERMISSION_ROW &row, const int64_t *oidp,
+    const BINARY *other)
 {
 	auto other_cb = other != nullptr ? other->cb : 0;
 	if (row.entryid.cb != other_cb)
 		return false;
 	if (row.entryid.cb != 0)
 		return memcmp(row.entryid.pv, other->pv, other_cb) == 0;
-	auto oid = oidp != nullptr ? *oidp : 0xdeadbeefU;
+	auto oid = oidp != nullptr ? static_cast<uint32_t>(*oidp) : 0xdeadbeefU;
 	return row.member_id == oid;
 }

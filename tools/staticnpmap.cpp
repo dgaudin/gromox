@@ -11,7 +11,9 @@
 
 struct namedprop_bimap {
 	public:
+	std::pair<gromox::propid_t, bool> emplace_2(gromox::propid_t, const PROPERTY_XNAME &);
 	std::pair<gromox::propid_t, bool> emplace_2(gromox::propid_t, PROPERTY_XNAME &&);
+	gromox::propid_t emplace(gromox::propid_t a, const PROPERTY_XNAME &b) { return emplace_2(a, PROPERTY_XNAME(b)).first; }
 	gromox::propid_t emplace(gromox::propid_t a, PROPERTY_XNAME &&b) { return emplace_2(a, std::move(b)).first; }
 
 	gi_name_map fwd;
@@ -20,6 +22,22 @@ struct namedprop_bimap {
 };
 
 static struct namedprop_bimap static_namedprop_map;
+
+std::pair<gromox::propid_t, bool>
+namedprop_bimap::emplace_2(gromox::propid_t desired_propid,
+    const PROPERTY_XNAME &name)
+{
+	if (desired_propid == 0)
+		desired_propid = nextid;
+	if (desired_propid == UINT16_MAX)
+		return {0, false};
+	auto [iter, newly_added] = rev.emplace(static_cast<property_name>(name).repr(10), desired_propid);
+	if (!newly_added)
+		return {iter->second, false};
+	fwd.emplace(PROP_TAG(PT_UNSPECIFIED, desired_propid), name);
+	nextid = std::max(nextid, static_cast<gromox::propid_t>(desired_propid + 1));
+	return {desired_propid, true};
+}
 
 std::pair<gromox::propid_t, bool>
 namedprop_bimap::emplace_2(gromox::propid_t desired_propid,
@@ -33,14 +51,7 @@ namedprop_bimap::emplace_2(gromox::propid_t desired_propid,
 	 * Purpose of the rmap is to detect previously-added names.
 	 * A text representation is used so we don't have to hash<PROPERTY_XNAME>.
 	 */
-	char guid[GUIDSTR_SIZE];
-	std::string txt;
-	name.guid.to_str(guid, std::size(guid));
-	if (name.kind == MNID_ID)
-		txt = std::string("GUID=") + guid + ",LID=" + std::to_string(name.lid);
-	else
-		txt = std::string("GUID=") + guid + ",NAME=" + name.name;
-	auto [iter, newly_added] = rev.emplace(std::move(txt), desired_propid);
+	auto [iter, newly_added] = rev.emplace(static_cast<property_name>(name).repr(10), desired_propid);
 	if (!newly_added)
 		return {iter->second, false};
 	fwd.emplace(PROP_TAG(PT_UNSPECIFIED, desired_propid), std::move(name));
@@ -48,12 +59,13 @@ namedprop_bimap::emplace_2(gromox::propid_t desired_propid,
 	return {desired_propid, true};
 }
 
-static bool ee_get_propids(const PROPNAME_ARRAY &names, PROPID_ARRAY *ids) __attribute__((unused));
-static bool ee_get_propids(const PROPNAME_ARRAY &names, PROPID_ARRAY *ids) try
+static bool ee_get_propids(std::span<const property_name> names, PROPID_ARRAY *ids) __attribute__((unused));
+static bool ee_get_propids(std::span<const property_name> names, PROPID_ARRAY *ids) try
 {
-	ids->resize(names.count);
-	for (size_t i = 0; i < names.count; ++i)
-		(*ids)[i] = static_namedprop_map.emplace(0, names.ppropname[i]);
+	auto z = names.size();
+	ids->resize(z);
+	for (size_t i = 0; i < z; ++i)
+		(*ids)[i] = static_namedprop_map.emplace(0, names[i]);
 	return true;
 } catch (const std::bad_alloc &) {
 	gromox::mlog(LV_ERR, "E-2237: ENOMEM");

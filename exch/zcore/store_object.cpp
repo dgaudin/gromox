@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only WITH linking exception
-// SPDX-FileCopyrightText: 2021–2025 grommunio GmbH
+// SPDX-FileCopyrightText: 2021–2026 grommunio GmbH
 // This file is part of Gromox.
 #ifdef HAVE_CONFIG_H
 #	include "config.h"
 #endif
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -53,7 +54,7 @@ static bool propname_to_packed(const PROPERTY_NAME &n, std::string &dst)
 	if (n.kind == MNID_ID)
 		dst = guid + ":lid:"s + std::to_string(n.lid);
 	else if (n.kind == MNID_STRING)
-		dst = guid + ":name:"s + n.pname;
+		dst = guid + ":name:"s + n.name;
 	else
 		return false;
 	HX_strlower(dst.data());
@@ -150,33 +151,27 @@ bool store_object::primary_mode() const
 ec_error_t store_object::get_named_propnames(std::span<const propid_t> propids,
     PROPNAME_ARRAY *ppropnames) try
 {
+	auto &outnames = *ppropnames;
+	outnames.clear();
+	if (propids.empty())
+		return ecSuccess;
+
+	propids = propids.subspan(0, std::min(propids.size(), static_cast<size_t>(INT_MAX)));
+	outnames.resize(propids.size());
 	PROPID_ARRAY tmp_propids;
 	PROPNAME_ARRAY tmp_propnames;
-	
-	if (propids.empty()) {
-		ppropnames->count = 0;
-		return ecSuccess;
-	}
-	auto pindex_map = cu_alloc<int>(propids.size());
-	if (pindex_map == nullptr)
-		return ecServerOOM;
-	ppropnames->ppropname = cu_alloc<PROPERTY_NAME>(propids.size());
-	if (ppropnames->ppropname == nullptr)
-		return ecServerOOM;
-	ppropnames->count = propids.size();
+	std::vector<int> pindex_map(propids.size());
 	auto pstore = this;
 	for (size_t i = 0; i < propids.size(); ++i) {
 		if (!is_nameprop_id(propids[i])) {
-			ppropnames->ppropname[i].guid = PS_MAPI;
-			ppropnames->ppropname[i].kind = MNID_ID;
-			ppropnames->ppropname[i].lid = propids[i];
+			outnames[i] = {MNID_ID, PS_MAPI, propids[i]};
 			pindex_map[i] = i;
 			continue;
 		}
 		auto iter = propid_hash.find(propids[i]);
 		if (iter != propid_hash.end()) {
 			pindex_map[i] = i;
-			ppropnames->ppropname[i] = static_cast<PROPERTY_NAME>(iter->second);
+			outnames[i] = iter->second;
 		} else {
 			tmp_propids.emplace_back(propids[i]);
 			pindex_map[i] = -static_cast<int>(tmp_propids.size());
@@ -184,6 +179,7 @@ ec_error_t store_object::get_named_propnames(std::span<const propid_t> propids,
 	}
 	if (tmp_propids.empty())
 		return ecSuccess;
+
 	if (!exmdb_client->get_named_propnames(
 	    pstore->dir, tmp_propids, &tmp_propnames))
 		return ecRpcFailed;
@@ -192,11 +188,10 @@ ec_error_t store_object::get_named_propnames(std::span<const propid_t> propids,
 	for (size_t i = 0; i < propids.size(); ++i) {
 		if (pindex_map[i] >= 0)
 			continue;
-		ppropnames->ppropname[i] = tmp_propnames.ppropname[-pindex_map[i]-1];
-		if (ppropnames->ppropname[i].kind == MNID_ID ||
-		    ppropnames->ppropname[i].kind == MNID_STRING)
-			store_object_cache_propname(pstore,
-				propids[i], ppropnames->ppropname[i]);
+		outnames[i] = std::move(tmp_propnames[-pindex_map[i]-1]);
+		if (outnames[i].kind == MNID_ID ||
+		    outnames[i].kind == MNID_STRING)
+			store_object_cache_propname(pstore, propids[i], outnames[i]);
 	}
 	return ecSuccess;
 } catch (const std::bad_alloc &) {
@@ -205,34 +200,28 @@ ec_error_t store_object::get_named_propnames(std::span<const propid_t> propids,
 }
 
 ec_error_t store_object::get_named_propids(BOOL b_create,
-    const PROPNAME_ARRAY *ppropnames, PROPID_ARRAY *ppropids) try
+    std::span<const property_name> names, PROPID_ARRAY *ppropids) try
 {
 	auto &propids = *ppropids;
+	propids.clear();
+	if (names.empty())
+		return ecSuccess;
+
+	names = names.subspan(0, std::min(names.size(), static_cast<size_t>(INT_MAX)));
+	propids.resize(names.size());
 	PROPID_ARRAY tmp_propids;
 	PROPNAME_ARRAY tmp_propnames;
-	
-	if (0 == ppropnames->count) {
-		ppropids->clear();
-		return ecSuccess;
-	}
-	auto pindex_map = cu_alloc<int>(ppropnames->count);
-	if (pindex_map == nullptr)
-		return ecServerOOM;
-	propids.resize(ppropnames->count);
-	tmp_propnames.count = 0;
-	tmp_propnames.ppropname = cu_alloc<PROPERTY_NAME>(ppropnames->count);
-	if (tmp_propnames.ppropname == nullptr)
-		return ecServerOOM;
+	tmp_propnames.reserve(names.size());
+	std::vector<int> pindex_map(names.size());
 	auto pstore = this;
-	for (size_t i = 0; i < ppropnames->count; ++i) {
-		if (ppropnames->ppropname[i].guid == PS_MAPI) {
-			propids[i] = ppropnames->ppropname[i].kind == MNID_ID ?
-			                       ppropnames->ppropname[i].lid : 0;
+	for (size_t i = 0; i < names.size(); ++i) {
+		if (names[i].guid == PS_MAPI) {
+			propids[i] = names[i].kind == MNID_ID ? names[i].lid : 0;
 			pindex_map[i] = i;
 			continue;
 		}
 		std::string ps;
-		if (!propname_to_packed(ppropnames->ppropname[i], ps)) {
+		if (!propname_to_packed(names[i], ps)) {
 			propids[i] = 0;
 			pindex_map[i] = i;
 			continue;
@@ -242,24 +231,24 @@ ec_error_t store_object::get_named_propids(BOOL b_create,
 			pindex_map[i] = i;
 			propids[i] = iter->second;
 		} else {
-			tmp_propnames.ppropname[tmp_propnames.count++] = ppropnames->ppropname[i];
-			pindex_map[i] = -tmp_propnames.count;
+			tmp_propnames.emplace_back(names[i]);
+			pindex_map[i] = -static_cast<int>(tmp_propnames.size());
 		}
 	}
-	if (tmp_propnames.count == 0)
+	if (tmp_propnames.empty())
 		return ecSuccess;
+
 	if (!exmdb_client->get_named_propids(pstore->dir,
-	    b_create, &tmp_propnames, &tmp_propids))
+	    b_create, tmp_propnames, &tmp_propids))
 		return ecRpcFailed;
 	if (tmp_propids.size() != tmp_propnames.size())
 		return ecError;
-	for (size_t i = 0; i < ppropnames->count; ++i) {
+	for (size_t i = 0; i < names.size(); ++i) {
 		if (pindex_map[i] >= 0)
 			continue;
 		propids[i] = tmp_propids[-pindex_map[i]-1];
 		if (propids[i] != 0)
-			store_object_cache_propname(pstore,
-				propids[i], ppropnames->ppropname[i]);
+			store_object_cache_propname(pstore, propids[i], names[i]);
 	}
 	return ecSuccess;
 } catch (const std::bad_alloc &) {
@@ -1060,7 +1049,7 @@ static ec_error_t store_object_get_folder_permissions(store_object *pstore,
 					sizeof(PERMISSION_ROW)*pperm_set->count);
 			pperm_set->prows = pperm_row;
 		}
-		auto mbid = permission_set.pparray[i]->get<uint32_t>(PR_MEMBER_ID);
+		auto mbid = permission_set.pparray[i]->get<const int64_t>(PR_MEMBER_ID);
 		auto pentryid = permission_set.pparray[i]->get<BINARY>(PR_ENTRYID);
 		size_t j;
 		for (j = 0; j < pperm_set->count; j++)
@@ -1076,8 +1065,7 @@ static ec_error_t store_object_get_folder_permissions(store_object *pstore,
 		auto &cur = pperm_set->prows[pperm_set->count];
 		cur.flags = RIGHT_NORMAL;
 		cur.member_rights = *v;
-		v = permission_set.pparray[i]->get<uint32_t>(PR_MEMBER_ID);
-		cur.member_id = v != nullptr ? *v : 0xdeadbeefU;
+		cur.member_id = mbid != nullptr ? static_cast<uint32_t>(*mbid) : 0xdeadbeefU;
 		cur.entryid = pentryid != nullptr ? *pentryid : BINARY{};
 		++pperm_set->count;
 	}

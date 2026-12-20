@@ -34,6 +34,7 @@
 #include <gromox/textmaps.hpp>
 #include <gromox/util.hpp>
 #include "db_engine.hpp"
+#include "fts.hpp"
 #include "parser.hpp"
 
 using LLU = unsigned long long;
@@ -90,59 +91,50 @@ static bool table_sum_table_count(db_conn &db, uint32_t table_id, uint32_t *prow
 /**
  * @username:   Used for retrieving public store readstates
  */
-static uint32_t table_sum_hierarchy(sqlite3 *psqlite,
-	uint64_t folder_id, const char *username, BOOL b_depth)
+static uint32_t table_sum_hierarchy(const db_conn &db,
+	uint64_t folder_id, const char *username, BOOL b_depth) try
 {
-	uint32_t count;
-	uint32_t permission;
-	char sql_string[128];
-	
-	if (!b_depth) {
-		if (username == STORE_OWNER_GRANTED) {
-			snprintf(sql_string, std::size(sql_string), "SELECT count(*) FROM"
-			          " folders WHERE parent_id=%llu", LLU{folder_id});
-			auto pstmt = gx_sql_prep(psqlite, sql_string);
-			if (pstmt == nullptr || pstmt.step() != SQLITE_ROW)
-				return 0;
-			count = sqlite3_column_int64(pstmt, 0);
-		} else {
-			count = 0;
-			snprintf(sql_string, std::size(sql_string), "SELECT folder_id FROM "
-			          "folders WHERE parent_id=%llu", LLU{folder_id});
-			auto pstmt = gx_sql_prep(psqlite, sql_string);
-			if (pstmt == nullptr)
-				return 0;
-			while (pstmt.step() == SQLITE_ROW) {
-				if (!cu_get_folder_permission(psqlite,
-				    sqlite3_column_int64(pstmt, 0),
-				    username, &permission))
-					continue;
-				if (!(permission & (frightsReadAny | frightsVisible | frightsOwner)))
-					continue;
-				count ++;
-			}
-		}
-	} else {
-		count = 0;
-		snprintf(sql_string, std::size(sql_string), "SELECT folder_id FROM "
-		          "folders WHERE parent_id=%llu", LLU{folder_id});
+	auto &psqlite = db.psqlite;
+	if (username == STORE_OWNER_GRANTED && b_depth)
+		return cu_fld_count_subfolders(db, folder_id);
+	if (username == STORE_OWNER_GRANTED) {
+		char sql_string[128];
+		snprintf(sql_string, std::size(sql_string), "SELECT count(*) FROM"
+		          " folders WHERE parent_id=%llu", LLU{folder_id});
 		auto pstmt = gx_sql_prep(psqlite, sql_string);
-		if (pstmt == nullptr)
+		if (pstmt == nullptr || pstmt.step() != SQLITE_ROW)
 			return 0;
-		while (pstmt.step() == SQLITE_ROW) {
-			if (username != STORE_OWNER_GRANTED) {
-				if (!cu_get_folder_permission(psqlite,
-				    sqlite3_column_int64(pstmt, 0), username, &permission))
-					continue;
-				if (!(permission & (frightsReadAny | frightsVisible | frightsOwner)))
-					continue;
-			}
-			count += table_sum_hierarchy(psqlite,
-				sqlite3_column_int64(pstmt, 0), username, TRUE);
-			count ++;
-		}
+		return sqlite3_column_int64(pstmt, 0);
 	}
-	return count;
+	auto pstmt = gx_sql_prep(psqlite, "SELECT folder_id FROM folders "
+	             "WHERE parent_id=?");
+	if (pstmt == nullptr)
+		return 0;
+	uint32_t count = 0;
+	std::vector<uint64_t> todo;
+	auto parent = folder_id;
+	while (true) {
+		pstmt.bind_int64(1, parent);
+		while (pstmt.step() == SQLITE_ROW) {
+			auto fid = pstmt.col_uint64(0);
+			uint32_t permission;
+			if (fid == folder_id ||
+			    !cu_get_folder_permission(psqlite, fid, username, &permission) ||
+			    !(permission & (frightsReadAny | frightsVisible | frightsOwner)))
+				continue;
+			++count;
+			if (b_depth)
+				todo.push_back(fid);
+		}
+		pstmt.reset();
+		if (todo.empty())
+			return count;
+		parent = todo.back();
+		todo.pop_back();
+	}
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __func__);
+	return 0;
 }
 
 /**
@@ -150,45 +142,54 @@ static uint32_t table_sum_hierarchy(sqlite3 *psqlite,
  */
 static bool table_load_hierarchy(const db_conn &db,
 	uint64_t folder_id, const char *username, uint8_t table_flags,
-	const RESTRICTION *prestriction, sqlite3_stmt *pstmt, int depth,
-	uint32_t *prow_count)
+	const RESTRICTION *prestriction, sqlite3_stmt *pstmt,
+	uint32_t *prow_count) try
 {
-	uint64_t folder_id1;
-	uint32_t permission;
-	char sql_string[256];
-	
-	snprintf(sql_string, std::size(sql_string), "SELECT folder_id FROM"
-	         " folders WHERE parent_id=%llu AND is_deleted=%u",
-	         LLU{folder_id}, !!(table_flags & TABLE_FLAG_SOFTDELETES));
 	auto &psqlite = db.psqlite;
-	auto pstmt1 = gx_sql_prep(psqlite, sql_string);
+	auto pstmt1 = gx_sql_prep(psqlite, "SELECT folder_id FROM folders "
+	              "WHERE parent_id=? AND is_deleted=?");
 	if (pstmt1 == nullptr)
 		return FALSE;
-	while (pstmt1.step() == SQLITE_ROW) {
-		folder_id1 = sqlite3_column_int64(pstmt1, 0);
-		if (username != STORE_OWNER_GRANTED) {
-			if (!cu_get_folder_permission(psqlite,
-			    folder_id1, username, &permission))
-				continue;
-			if (!(permission & (frightsReadAny | frightsVisible | frightsOwner)))
-				continue;
+	pstmt1.bind_int64(2, !!(table_flags & TABLE_FLAG_SOFTDELETES));
+	std::vector<std::pair<uint64_t, int>> todo;
+	auto push_children = [&](uint64_t parent, int depth) {
+		auto mark = todo.size();
+		pstmt1.bind_int64(1, parent);
+		while (pstmt1.step() == SQLITE_ROW) {
+			auto fid = pstmt1.col_uint64(0);
+			/* A parent loop can only return through @folder_id */
+			if (fid != folder_id)
+				todo.emplace_back(fid, depth);
 		}
-		if (prestriction != nullptr &&
-		    !cu_eval_folder_restriction(db, folder_id1, prestriction))
-			goto LOAD_SUBFOLDER;
-		sqlite3_bind_int64(pstmt, 1, folder_id1);
-		sqlite3_bind_int64(pstmt, 2, depth);
-		if (gx_sql_step(pstmt) != SQLITE_DONE)
-			return FALSE;
-		(*prow_count) ++;
-		sqlite3_reset(pstmt);
- LOAD_SUBFOLDER:
-		if ((table_flags & TABLE_FLAG_DEPTH) &&
-		    !table_load_hierarchy(db, folder_id1, username,
-		    table_flags, prestriction, pstmt, depth + 1, prow_count))
-			return FALSE;
+		pstmt1.reset();
+		std::reverse(todo.begin() + mark, todo.end());
+	};
+	push_children(folder_id, 1);
+	while (!todo.empty()) {
+		auto [folder_id1, depth] = todo.back();
+		todo.pop_back();
+		uint32_t permission;
+		if (username != STORE_OWNER_GRANTED &&
+		    (!cu_get_folder_permission(psqlite, folder_id1,
+		    username, &permission) ||
+		    !(permission & (frightsReadAny | frightsVisible | frightsOwner))))
+			continue;
+		if (prestriction == nullptr ||
+		    cu_eval_folder_restriction(db, folder_id1, prestriction)) {
+			sqlite3_bind_int64(pstmt, 1, folder_id1);
+			sqlite3_bind_int64(pstmt, 2, depth);
+			if (gx_sql_step(pstmt) != SQLITE_DONE)
+				return FALSE;
+			(*prow_count) ++;
+			sqlite3_reset(pstmt);
+		}
+		if (table_flags & TABLE_FLAG_DEPTH)
+			push_children(folder_id1, depth + 1);
 	}
 	return TRUE;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __func__);
+	return false;
 }
 
 /**
@@ -205,8 +206,7 @@ BOOL exmdb_server::sum_hierarchy(const char *dir, eid_t folder_id,
 		return false;
 	folder_id = cu_resolve_folder(pdb->psqlite, folder_id);
 	auto fid_val = folder_id.gcv();
-	*pcount = table_sum_hierarchy(pdb->psqlite,
-					fid_val, username, b_depth);
+	*pcount = table_sum_hierarchy(*pdb, fid_val, username, b_depth);
 	return TRUE;
 }
 	
@@ -222,12 +222,14 @@ BOOL exmdb_server::load_hierarchy_table(const char *dir, eid_t folder_id,
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
 		return FALSE;
+	auto table_id = pdb->alloc_handle_id();
+	if (table_id == 0)
+		return false;
 	if (!exmdb_server::is_private())
 		exmdb_server::set_public_username(username);
 	auto cl_0 = HX::make_scope_exit([]() STATIC_IN_CXX23 { exmdb_server::set_public_username(nullptr); });
 	folder_id = cu_resolve_folder(pdb->psqlite, folder_id);
 	auto fid_val = folder_id.gcv();
-	auto table_id = pdb->next_table_id();
 	auto table_transact = gx_sql_begin(pdb->m_sqlite_eph, txn_mode::write);
 	if (!table_transact)
 		return false;
@@ -276,7 +278,7 @@ BOOL exmdb_server::load_hierarchy_table(const char *dir, eid_t folder_id,
 	if (!sql_transact)
 		return false;
 	if (!table_load_hierarchy(*pdb, fid_val, username, table_flags,
-	    prestriction, pstmt, 1, prow_count))
+	    prestriction, pstmt, prow_count))
 		return FALSE;
 	sql_transact = xtransaction();
 	pstmt.finalize();
@@ -474,6 +476,8 @@ static bool table_load_content_leaf(db_conn &db, sqlite3 *psqlite,
 	while (gx_sql_step(pstmt) == SQLITE_ROW) {
 		if (psorts->ccategories <= 0) {
 			sqlite3_bind_null(pstmt_insert, 9);
+			/* the row_id this row is expected to get */
+			sqlite3_bind_int64(pstmt_insert, 12, prev_id + 1);
 		} else if (0 == sqlite3_column_int64(pstmt, 1)) {
 			/* unread(0) in extremum for message row */
 			sqlite3_bind_int64(pstmt_insert, 9, 0);
@@ -727,15 +731,19 @@ static std::string gct_makequery(uint64_t fid_val, unsigned int flags,
 
 /**
  * @username:   Used for retrieving public store readstates
- *
- * ptable_id can remain untouched when the folder does not exist.
+ * @remote_id:  The client which is to receive notifications for the table,
+ *              or nullptr for the in-process consumer. This is the table's
+ *              owner, not the calling thread's peer. Search population
+ *              reloads tables from a thread without a peer.
+ * @ptable_id:  The ID to give the table. It is set to 0 when the folder of a
+ *              private store does not exist.
  *
  * Under public mode username, always available for read state.
  */
 static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
     cpid_t cpid, uint64_t fid_val, const char *username, uint8_t table_flags,
 	const RESTRICTION *prestriction, const SORTORDER_SET *psorts,
-   uint32_t *ptable_id, uint32_t *prow_count) try
+   const char *remote_id, uint32_t *ptable_id, uint32_t *prow_count) try
 {
 	unsigned int multi_index = 0; /* stbl column number (1-based) for MV propval */
 	unsigned int col_read = 0; /* stbl column number for read_state */
@@ -768,7 +776,7 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 		b_search = pstmt.col_int64(0) != 0;
 	}
 	auto cl_1 = HX::make_scope_exit([]() STATIC_IN_CXX23 { exmdb_server::set_public_username(nullptr); });
-	uint32_t table_id = *ptable_id != 0 ? *ptable_id : db.next_table_id();
+	auto table_id = *ptable_id;
 	auto table_transact = gx_sql_begin(db.m_sqlite_eph, txn_mode::write);
 	if (!table_transact)
 		return false;
@@ -795,7 +803,6 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 	xstmt pstmt, pstmt1;
 	sqlite3 *psqlite = nullptr;
 	ptnode->table_id = table_id;
-	auto remote_id = exmdb_server::get_remote_id();
 	auto cl_0 = HX::make_scope_exit([&]() {
 		pstmt.finalize();
 		pstmt1.finalize();
@@ -843,10 +850,8 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 	if (NULL != psorts) {
 		/*
 		 * The propvals of the sort criterion proptags are copied from
-		 * the individual messages to rows in stbl. By way of stbl's
-		 * PRIMARY KEY, rows automatically get sorted as part of
-		 * filling the table. Then we read out the msgids from the rows
-		 * in primary key order.
+		 * the individual messages to rows in stbl. Block 4 reads the
+		 * msgids back in sorted order.
 		 */
 		ptnode->psorts = sortorder_set_dup(psorts);
 		if (ptnode->psorts == nullptr)
@@ -912,13 +917,6 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 		sql_string += ", read_state INTEGER DEFAULT 0, inst_num INTEGER DEFAULT 0)";
 		if (gx_sql_exec(psqlite, sql_string) != SQLITE_OK)
 			return false;
-		for (size_t i = 0; i < tag_count; ++i) {
-			auto tmp_proptag = tmp_proptags[i];
-			sql_string = fmt::format("CREATE INDEX stbl_{} ON stbl (v{:x})",
-			             i, tmp_proptag);
-			if (gx_sql_exec(psqlite, sql_string) != SQLITE_OK)
-				return false;
-		}
 		sql_string = "INSERT INTO stbl VALUES (?";
 		for (size_t i = 0; i < tag_count; ++i)
 			sql_string += ", ?";
@@ -1018,6 +1016,10 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 		pstmt1.finalize();
 	}
 
+	std::optional<fts_candidates> fts_cand;
+	if (prestriction != nullptr && conv_id == nullptr)
+		fts_cand = fts_narrow(db, exmdb_server::get_dir(), cpid, prestriction);
+
 	/*
 	 * [Block 3] Loop for reading the folder content. The first pass either
 	 * fills the MAPI content table, or, in case a sort criteria is
@@ -1026,6 +1028,8 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 	uint64_t last_row_id = 0;
 	while (!rows_done && pstmt.step() == SQLITE_ROW) {
 		uint64_t mid_val = pstmt.col_uint64(0);
+		if (fts_cand.has_value() && !fts_cand->contains(mid_val))
+			continue;
 		if (conv_id != nullptr) {
 			uint64_t parent_fid = 0;
 			if (cu_msg_is_fai(db, mid_val))
@@ -1126,10 +1130,48 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 
 	/* [Block 4] Second pass copying from stbl into the MAPI content table. */
 	if (NULL != psorts) {
+		/*
+		 * With one stbl row per message and an ORDER BY that ends in
+		 * message_id, the row order depends neither on the query plan
+		 * nor on how SQLite sorts. A single sort in memory is then
+		 * cheaper than the indexes. MAX/MIN keys are left out of
+		 * ORDER BY, so such tables stay indexed.
+		 */
+		bool b_plain = psorts->ccategories == 0 &&
+		               ptnode->instance_tag == 0 &&
+		               ptnode->extremum_tag == 0;
+		/*
+		 * stbl is complete. SQLite may refuse to change temp_store
+		 * while a transaction is open.
+		 */
+		if (psort_transact.commit() != SQLITE_OK)
+			return false;
+		/*
+		 * Indexing the filled table costs less than upkeep per row.
+		 * The keys are sorted in memory for it, so that stbl stays
+		 * out of the temp directory.
+		 */
+		if (gx_sql_exec(psqlite, "PRAGMA temp_store=MEMORY") != SQLITE_OK)
+			return false;
+		for (size_t i = 0; !b_plain && i < tag_count; ++i) {
+			sql_string = fmt::format("CREATE INDEX stbl_{} ON stbl (v{:x})",
+			             i, tmp_proptags[i]);
+			if (gx_sql_exec(psqlite, sql_string) != SQLITE_OK)
+				return false;
+		}
+		/*
+		 * Rows can tie in the queries on an indexed stbl. Their order
+		 * is up to the sorter, which therefore runs with its usual
+		 * setup.
+		 */
+		if (!b_plain &&
+		    gx_sql_exec(psqlite, "PRAGMA temp_store=DEFAULT") != SQLITE_OK)
+			return false;
 		sql_string = fmt::format("INSERT INTO t{} "
 		             "(inst_id, row_type, row_stat, parent_id, depth, "
-		             "count, inst_num, value, extremum, prev_id, unread) VALUES"
-		             " (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", table_id);
+		             "count, inst_num, value, extremum, prev_id, "
+		             "unread, idx) VALUES "
+		             "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", table_id);
 		pstmt = db.eph_prep(sql_string);
 		if (pstmt == nullptr)
 			return false;
@@ -1165,8 +1207,6 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 			if (db.eph_exec(sql_string) != SQLITE_OK)
 				return FALSE;
 		}
-		if (psort_transact.commit() != SQLITE_OK)
-			return false;
 		sqlite3_close_v2(psqlite);
 		psqlite = NULL;
 		/* index the content table */
@@ -1209,7 +1249,12 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 			pstmt.finalize();
 			pstmt1.finalize();
 		} else {
-			sql_string = fmt::format("UPDATE t{} SET idx=row_id", table_id);
+			/*
+			 * The rows were inserted with the idx that consecutive
+			 * row_ids imply. This fixes up any row that deviates.
+			 */
+			sql_string = fmt::format("UPDATE t{} SET idx=row_id "
+			             "WHERE idx IS NOT row_id", table_id);
 			if (db.eph_exec(sql_string) != SQLITE_OK)
 				return false;
 		}
@@ -1229,8 +1274,6 @@ static bool table_load_content_table(db_conn &db, db_base_wr_ptr &dbase,
 	if (table_transact.commit() != SQLITE_OK)
 		return false;
 	dbase->tables.table_list.splice(dbase->tables.table_list.end(), std::move(holder));
-	if (*ptable_id == 0)
-		*ptable_id = table_id;
 	*prow_count = 0;
 	table_sum_table_count(db, table_id, prow_count);
 	return TRUE;
@@ -1262,15 +1305,108 @@ BOOL exmdb_server::load_content_table(const char *dir, cpid_t cpid,
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
 		return FALSE;
+	*ptable_id = pdb->alloc_handle_id();
+	if (*ptable_id == 0)
+		return false;
 	auto dbase = pdb->lock_base_wr();
 	auto sql_transact = gx_sql_begin(pdb->psqlite, txn_mode::read);
 	if (!sql_transact)
 		return false;
-	*ptable_id = 0;
 	folder_id = cu_resolve_folder(pdb->psqlite, folder_id);
 	auto fid_val = folder_id.gcv();
 	return table_load_content_table(*pdb, dbase, cpid, fid_val, username,
-	       table_flags, prestriction, psorts, ptable_id, prow_count);
+	       table_flags, prestriction, psorts, exmdb_server::get_remote_id(),
+	       ptable_id, prow_count);
+}
+
+/**
+ * Look up the messages of @folder_ids that match @prestriction, newest first
+ * by delivery, submit, creation or modification time, then by message id.
+ * Only those after @before_time/@before_mid in that order count. Returns up
+ * to @count of them, @more says whether there are others.
+ */
+BOOL exmdb_server::search_messages(const char *dir, cpid_t cpid,
+    std::span<const eid_t> folder_ids, const SRestriction *prestriction,
+    uint64_t before_time, eid_t before_mid, uint32_t count,
+    std::vector<eid_t> *mids, std::vector<uint64_t> *times, BOOL *more) try
+{
+	mids->clear();
+	times->clear();
+	*more = false;
+	auto pdb = db_engine_get_db(dir);
+	if (!pdb)
+		return false;
+	/* As for a table load, see fts_narrow */
+	auto dbase = pdb->lock_base_rd();
+	auto sql_transact = gx_sql_begin(pdb->psqlite, txn_mode::read);
+	if (!sql_transact)
+		return false;
+	std::unordered_set<uint64_t> fids;
+	for (auto fid : folder_ids)
+		fids.insert(cu_resolve_folder(pdb->psqlite, fid).gcv());
+
+	std::string timeSql = "COALESCE(";
+	for (auto tag : {PR_MESSAGE_DELIVERY_TIME, PR_CLIENT_SUBMIT_TIME,
+	     PR_CREATION_TIME, PR_LAST_MODIFICATION_TIME})
+		timeSql += fmt::format("(SELECT propval FROM message_properties "
+		           "AS p WHERE p.message_id=m.message_id AND "
+		           "p.proptag={}), ", static_cast<uint32_t>(tag));
+	timeSql += "0)";
+	struct hit {
+		uint64_t time, mid;
+		auto operator<=>(const hit &) const = default;
+	};
+	const hit before{before_time, before_mid.gcv()};
+	std::vector<hit> hits;
+	auto add = [&](uint64_t time, uint64_t mid) {
+		hit h{time, mid};
+		if (before > h)
+			hits.emplace_back(h);
+	};
+	auto cand = prestriction != nullptr ?
+	            fts_narrow(*pdb, dir, cpid, prestriction) : std::nullopt;
+	if (cand.has_value()) {
+		auto stm = pdb->prep("SELECT m.parent_fid, " + timeSql +
+		           " FROM messages AS m WHERE m.message_id=? AND "
+		           "m.is_associated=0 AND m.is_deleted=0");
+		if (stm == nullptr)
+			return false;
+		for (auto mid : cand->mids) {
+			stm.bind_int64(1, mid);
+			if (stm.step() == SQLITE_ROW &&
+			    fids.contains(stm.col_uint64(0)))
+				add(stm.col_uint64(1), mid);
+			stm.reset();
+		}
+	} else {
+		auto stm = pdb->prep("SELECT m.message_id, " + timeSql +
+		           " FROM messages AS m WHERE m.parent_fid=? AND "
+		           "m.is_associated=0 AND m.is_deleted=0");
+		if (stm == nullptr)
+			return false;
+		for (auto fid : fids) {
+			stm.bind_int64(1, fid);
+			while (stm.step() == SQLITE_ROW)
+				add(stm.col_uint64(1), stm.col_uint64(0));
+			stm.reset();
+		}
+	}
+	std::sort(hits.begin(), hits.end(), std::greater<>());
+	for (const auto &h : hits) {
+		if (prestriction != nullptr &&
+		    !cu_eval_msg_restriction(*pdb, cpid, h.mid, prestriction))
+			continue;
+		if (mids->size() == count) {
+			*more = true;
+			break;
+		}
+		mids->emplace_back(1, h.mid);
+		times->emplace_back(h.time);
+	}
+	return TRUE;
+} catch (const std::bad_alloc &) {
+	mlog(LV_ERR, "%s: ENOMEM", __PRETTY_FUNCTION__);
+	return false;
 }
 
 BOOL exmdb_server::reload_content_table(const char *dir, uint32_t table_id)
@@ -1303,8 +1439,8 @@ BOOL exmdb_server::reload_content_table(const char *dir, uint32_t table_id)
 		return false;
 	b_result = table_load_content_table(*pdb, dbase, ptnode->cpid,
 			ptnode->folder_id, ptnode->username, ptnode->table_flags,
-			ptnode->prestriction, ptnode->psorts, &table_id,
-			&row_count);
+			ptnode->prestriction, ptnode->psorts, ptnode->remote_id,
+			&table_id, &row_count);
 	pdb->notify_cttbl_reload(table_id, *dbase, notifq);
 	dg_notify(std::move(notifq));
 	return b_result;
@@ -1366,12 +1502,14 @@ BOOL exmdb_server::load_permission_table(const char *dir, eid_t folder_id,
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
 		return FALSE;
+	auto table_id = pdb->alloc_handle_id();
+	if (table_id == 0)
+		return false;
 	auto sql_transact = gx_sql_begin(pdb->psqlite, txn_mode::read);
 	if (!sql_transact)
 		return false;
 	folder_id = cu_resolve_folder(pdb->psqlite, folder_id);
 	auto fid_val  = folder_id.gcv();
-	auto table_id = pdb->next_table_id();
 	auto table_transact = gx_sql_begin(pdb->m_sqlite_eph, txn_mode::write);
 	if (!table_transact)
 		return false;
@@ -1539,9 +1677,11 @@ BOOL exmdb_server::load_rule_table(const char *dir, eid_t folder_id,
 	auto pdb = db_engine_get_db(dir);
 	if (!pdb)
 		return FALSE;
+	auto table_id = pdb->alloc_handle_id();
+	if (table_id == 0)
+		return false;
 	folder_id = cu_resolve_folder(pdb->psqlite, folder_id);
 	auto fid_val  = folder_id.gcv();
-	auto table_id = pdb->next_table_id();
 	auto table_transact = gx_sql_begin(pdb->m_sqlite_eph, txn_mode::write);
 	if (!table_transact)
 		return false;
@@ -1814,6 +1954,9 @@ static bool query_hierarchy(db_conn &db, cpid_t cpid, uint32_t table_id,
 	auto sql_transact = gx_sql_begin(db.psqlite, txn_mode::read);
 	if (!sql_transact)
 		return false;
+	if (!db.begin_optim())
+		return FALSE;
+	auto cl_0 = HX::make_scope_exit([&]() { db.end_optim(); });
 	while (pstmt.step() == SQLITE_ROW) {
 		auto folder_id = pstmt.col_uint64(0);
 		auto mrow = pset->pparray[pset->count] = cu_alloc<TPROPVAL_ARRAY>();
@@ -1823,6 +1966,7 @@ static bool query_hierarchy(db_conn &db, cpid_t cpid, uint32_t table_id,
 		mrow->ppropval = cu_alloc<TAGGED_PROPVAL>(pproptags.size());
 		if (mrow->ppropval == nullptr)
 			return FALSE;
+		cu_folder_memo memo;
 		for (const auto tag : pproptags) {
 			void *pvalue = nullptr;
 			if (tag == PR_DEPTH) {
@@ -1833,7 +1977,7 @@ static bool query_hierarchy(db_conn &db, cpid_t cpid, uint32_t table_id,
 				*v = sqlite3_column_int64(pstmt, 1);
 			} else {
 				if (!cu_get_property(MAPI_FOLDER, folder_id, cpid,
-				    db, tag, &pvalue))
+				    db, tag, &pvalue, &memo))
 					return FALSE;
 				if (pvalue == nullptr)
 					continue;
@@ -2310,6 +2454,7 @@ static bool match_tbl_hier(cpid_t cpid, uint32_t table_id, BOOL b_forward,
 		ppropvals->ppropval = cu_alloc<TAGGED_PROPVAL>(pproptags.size());
 		if (ppropvals->ppropval == nullptr)
 			return FALSE;
+		cu_folder_memo memo;
 		for (const auto tag : pproptags) {
 			void *pvalue;
 			if (tag == PR_DEPTH) {
@@ -2320,7 +2465,7 @@ static bool match_tbl_hier(cpid_t cpid, uint32_t table_id, BOOL b_forward,
 				*v = sqlite3_column_int64(pstmt, 2);
 			} else {
 				if (!cu_get_property(MAPI_FOLDER, folder_id, cpid,
-				    db, tag, &pvalue))
+				    db, tag, &pvalue, &memo))
 					return FALSE;
 				if (pvalue == nullptr)
 					continue;
@@ -2641,6 +2786,7 @@ static bool read_tblrow_hier(cpid_t cpid, uint32_t table_id,
 	ppropvals->ppropval = cu_alloc<TAGGED_PROPVAL>(pproptags.size());
 	if (ppropvals->ppropval == nullptr)
 		return FALSE;
+	cu_folder_memo memo;
 	for (const auto tag : pproptags) {
 		void *pvalue = nullptr;
 		if (tag == PR_DEPTH) {
@@ -2651,7 +2797,7 @@ static bool read_tblrow_hier(cpid_t cpid, uint32_t table_id,
 			*v = depth;
 		} else {
 			if (!cu_get_property(MAPI_FOLDER, folder_id, cpid,
-			    db, tag, &pvalue))
+			    db, tag, &pvalue, &memo))
 				return FALSE;
 			if (pvalue == nullptr)
 				continue;

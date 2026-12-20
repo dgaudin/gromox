@@ -10,6 +10,7 @@
 #include <shared_mutex>
 #include <sqlite3.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <gromox/clock.hpp>
 #include <gromox/database.h>
@@ -108,13 +109,20 @@ struct instance_node {
 	void *pcontent = nullptr;
 };
 
+/**
+ * Statements kept between begin_optim and end_optim. Each one is prepared
+ * when it is first asked for.
+ */
 struct prepared_statements {
-	void begin(sqlite3 *, bool pvt_store);
 	gromox::xstmt msg_norm, msg_str, rcpt_norm, rcpt_str, msg_read,
-		msg_atx, msg_fai;
+		msg_atx, msg_fai, msg_parent, msg_size, msg_cn, msg_midstr,
+		msg_rcpts, fld_children, fld_name_parent;
 };
 
-struct db_close;
+struct db_close {
+	STATIC_IN_CXX23 void operator()(sqlite3 *x) CONST_BEFORE_CXX23;
+};
+
 using db_handle = std::unique_ptr<sqlite3, db_close>;
 
 /**
@@ -136,15 +144,21 @@ struct db_base {
 	gromox::time_point last_time{};
 	/* memory database for holding rop table objects instance */
 	struct {
-		std::atomic<uint32_t> last_id = 0;
 		bool b_batch = false; /* message database is in batch-mode */
 		std::list<table_node> table_list;
 	} tables;
 	std::vector<nsub_node> nsub_list;
 	std::vector<dynamic_node> dynamic_list; /* dynamic searches */
+	/* search folder => CI_TOTALLY or TWIR_TOTALLY of the last population */
+	std::unordered_map<uint64_t, uint32_t> search_method;
 	std::vector<instance_node> instance_list;
+	std::atomic<bool> timeindex_seen{false};
+	std::mutex hid_lock; /* protects hid_first, hid_next, hid_spent */
+	uint64_t hid_first = 0; /* first generation of this db_base */
+	uint32_t hid_next = 0;
+	bool hid_spent = false; /* hid_first is 2^24 generations back */
+	std::atomic<unsigned int> hid_fails{0}; /* number of failed draws */
 
-	uint32_t next_instance_id() const;
 	instance_node *get_instance(uint32_t);
 	inline const instance_node *get_instance_c(uint32_t id) const { return const_cast<db_base *>(this)->get_instance(id); }
 	const table_node *find_table(uint32_t) const;
@@ -237,6 +251,7 @@ struct db_conn {
 	void cancel_batch_mode(db_base &);
 	bool begin_optim();
 	void end_optim() { m_prepstm.reset(); }
+	bool timeindex_present() const;
 
 	gromox::xstmt prep(const char *q) const { return gromox::gx_sql_prep(psqlite, q); }
 	gromox::xstmt prep(const std::string &q) const { return gromox::gx_sql_prep(psqlite, q.c_str()); }
@@ -246,7 +261,7 @@ struct db_conn {
 	gromox::xstmt eph_prep(const std::string &q) const { return gromox::gx_sql_prep(m_sqlite_eph, q.c_str()); }
 	int eph_exec(const char *q) const { return gromox::gx_sql_exec(m_sqlite_eph, q); }
 	int eph_exec(const std::string &q) const { return gromox::gx_sql_exec(m_sqlite_eph, q.c_str()); }
-	inline uint32_t next_table_id() { return ++m_base->tables.last_id; }
+	uint32_t alloc_handle_id();
 
 	sqlite3 *psqlite = nullptr, *m_sqlite_eph = nullptr;
 	std::unique_ptr<prepared_statements> m_prepstm;
@@ -281,13 +296,13 @@ extern BOOL db_engine_cgkreset(const char *dir, uint32_t flags);
 BOOL db_engine_unload_db(const char *path);
 extern bool db_engine_claim(const char *path);
 extern void db_engine_release(const char *path);
-extern bool db_engine_enqueue_populating_criteria(const char *dir, cpid_t, uint64_t folder_id, bool recursive, const RESTRICTION *, std::vector<uint64_t> &&scope_list);
+extern bool db_engine_enqueue_populating_criteria(const char *dir, cpid_t, uint64_t folder_id, uint32_t search_flags, const RESTRICTION *, std::vector<uint64_t> &&scope_list);
+extern void db_engine_cancel_populating(const char *dir, uint64_t folder_id);
 extern bool db_engine_check_populating(const char *dir, uint64_t folder_id);
 extern void dg_notify(db_conn::NOTIFQ &&);
 
-extern std::atomic<unsigned int> g_exmdb_schema_upgrades, g_exmdb_search_pacing;
-extern std::atomic<unsigned long long> g_exmdb_search_pacing_time, g_exmdb_lock_timeout;
-extern std::atomic<unsigned int> g_exmdb_search_yield, g_exmdb_search_nice;
+extern std::atomic<unsigned int> g_exmdb_schema_upgrades, g_exmdb_search_nice;
+extern std::atomic<unsigned long long> g_exmdb_lock_timeout;
 extern std::atomic<unsigned int> g_exmdb_pvt_folder_softdel;
 extern std::string g_exmdb_ics_log_file, exmdb_eph_prefix;
 /* Max number of cached DB connections per store, 0 = unlimited */

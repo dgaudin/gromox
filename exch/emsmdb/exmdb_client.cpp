@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only WITH linking exception
-// SPDX-FileCopyrightText: 2022–2025 grommunio GmbH
+// SPDX-FileCopyrightText: 2022–2026 grommunio GmbH
 // This file is part of Gromox.
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +23,7 @@ std::optional<exmdb_client_shm> exmdb_client{std::in_place_t{}};
 int exmdb_client_shm::run()
 {
 	void (*register_proc)(void*);
+	void (*register_rearm)(void *);
 	void (*pass_service)(const char *, void *); // cross-plugin symbol exchange
 	
 #define EXMIDL(n, p) do { \
@@ -49,6 +50,8 @@ int exmdb_client_shm::run()
 
 	E(register_proc, "exmdb_client_register_proc");
 	register_proc(reinterpret_cast<void *>(emsmdb_interface_event_proc));
+	E(register_rearm, "exmdb_client_register_rearm");
+	register_rearm(reinterpret_cast<void *>(emsmdb_interface_rearm));
 
 	E(pass_service, "pass_service");
 #undef E
@@ -63,11 +66,9 @@ int exmdb_client_shm::run()
 BOOL exmdb_client_shm::get_named_propid(const char *dir, BOOL b_create,
     const property_name &name, uint16_t *ppropid)
 {
-	auto ppropname = &name;
 	PROPID_ARRAY tmp_propids;
-	const PROPNAME_ARRAY tmp_propnames = {1, deconst(ppropname)};
 	if (!exmdb_client->get_named_propids(dir, b_create,
-	    &tmp_propnames, &tmp_propids) || tmp_propids.size() != 1)
+	    {&name, 1}, &tmp_propids) || tmp_propids.size() != 1)
 		return FALSE;	
 	*ppropid = tmp_propids[0];
 	return TRUE;
@@ -81,7 +82,7 @@ BOOL exmdb_client_shm::get_named_propname(const char *dir, propid_t propid,
 	if (!exmdb_client->get_named_propnames(dir, {&propid, 1}, &tmp_propnames) ||
 	    tmp_propnames.size() != 1)
 		return FALSE;	
-	*ppropname = *tmp_propnames.ppropname;
+	*ppropname = std::move(tmp_propnames[0]);
 	return TRUE;
 } catch (const std::bad_alloc &) {
 	mlog(LV_ERR, "%s: ENOMEM", __PRETTY_FUNCTION__);

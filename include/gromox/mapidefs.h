@@ -340,8 +340,16 @@ enum { /* for PR_FOLLOWUP_ICON */
 	olRedFlagIcon,
 };
 
+/*
+ * Cf. MS-OXOMSG v25.0 §2.2.1.10, MS-OXOCAL v25.0 §2.2.1.49, MS-OXOTASK v15.0
+ * §2.2.2.2.25
+ */
 enum { /* for PR_ICON_INDEX */
 	MAIL_ICON_UNSPECIFIED = -1,
+	MAIL_ICON_POST = 0x1,
+	MAIL_ICON_READ = 0x100,
+	MAIL_ICON_UNREAD = 0x101,
+	MAIL_ICON_CONTACT = 0x200,
 	MAIL_ICON_REPLIED = 0x105,
 	MAIL_ICON_FORWARDED = 0x106,
 	MAIL_ICON_APPOINTMENT_SINGLE = 0x400,
@@ -355,6 +363,10 @@ enum { /* for PR_ICON_INDEX */
 	MAIL_ICON_MEETING_CANCELLATION = 0x408,
 	MAIL_ICON_MEETING_UPDATE = 0x409,
 	MAIL_ICON_MEETING_FORWARDED = 0x40b,
+	MAIL_ICON_TASK_ITEM = 0x500,
+	MAIL_ICON_TASK_RECUR = 0x501,
+	MAIL_ICON_TASK_OWNED = 0x502,
+	MAIL_ICON_TASK_DELEGATED = 0x503,
 };
 
 enum mapi_importance {
@@ -1104,35 +1116,31 @@ struct GX_EXPORT PERMISSION_SET {
 };
 
 struct GX_EXPORT property_name {
-	uint8_t kind = 0;
+	uint8_t kind = KIND_NONE;
 	GUID guid{};
 	uint32_t lid = 0;
-	char *pname = nullptr;
+	/*
+	 * OXCDATA v19 §2.6.1 gives a practical length limit: 255 chars
+	 * (codepoints), the final U+0000 is included in that.
+	 */
+	std::string name;
+	/* upper bound for formatting buffers "GUID=<36 chars>,NAME=<255 octets>\0" */
+	static constexpr size_t repr_maxsize = 5 + 36 + 1 + 5 + 255 + 1;
 
+	std::string repr(unsigned int base = 10) const;
 	inline bool operator==(const property_name &o) const
-	{return kind == o.kind && guid == o.guid && (kind == MNID_STRING? !strcmp(pname, o.pname) : lid == o.lid);}
+	{
+		return kind == o.kind && guid == o.guid &&
+		       (kind == MNID_STRING ? name == o.name : lid == o.lid);
+	}
+
+	void clear() { kind = KIND_NONE; }
 };
 using PROPERTY_NAME = property_name;
-
-struct GX_EXPORT PROPERTY_XNAME {
-	PROPERTY_XNAME() = default;
-	PROPERTY_XNAME(const PROPERTY_NAME &);
-	explicit operator PROPERTY_NAME() const;
-	void clear() { kind = KIND_NONE; }
-
-	uint8_t kind = KIND_NONE;
-	uint32_t lid = 0;
-	GUID guid{};
-	std::string name;
-};
+using PROPERTY_XNAME = property_name;
 
 using PROPID_ARRAY = std::vector<gromox::propid_t>;
-
-struct GX_EXPORT PROPNAME_ARRAY {
-	uint16_t count = 0;
-	PROPERTY_NAME *ppropname = nullptr;
-	I_BEGIN_END(ppropname, count);
-};
+using PROPNAME_ARRAY = std::vector<property_name>;
 
 struct GX_EXPORT proptag_cspan : public std::span<const gromox::proptag_t> {
 	private:

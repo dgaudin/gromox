@@ -55,6 +55,7 @@ extern void zserver_init(size_t table_size, int cache_interval, int ping_interva
 extern int zserver_run();
 extern void zserver_stop();
 extern void zs_notification_proc(const char *dir, BOOL table, uint32_t notify_id, const DB_NOTIFY *);
+extern void zs_notification_rearm(const char *dir);
 extern USER_INFO *zs_get_info();
 extern USER_INFO_REF zs_query_session(GUID);
 extern ec_error_t zs_logon_token(const char *token, const char *rhost, GUID *ses);
@@ -115,7 +116,7 @@ extern ec_error_t zs_getpropvals(GUID ses, uint32_t obj_handle, const proptag_ve
 extern ec_error_t zs_deletepropvals(GUID ses, uint32_t obj_handle, proptag_cspan);
 extern ec_error_t zs_setmessagereadflag(GUID ses, uint32_t msg_handle, uint32_t flags);
 extern ec_error_t zs_openembedded(GUID ses, uint32_t atx_handle, uint32_t flags, uint32_t *obj_handle);
-extern ec_error_t zs_getnamedpropids(GUID ses, uint32_t store_handle, const PROPNAME_ARRAY *, PROPID_ARRAY *);
+extern ec_error_t zs_getnamedpropids(GUID ses, uint32_t store_handle, std::span<const property_name>, PROPID_ARRAY *);
 extern ec_error_t zs_getpropnames(GUID ses, uint32_t store_handle, std::span<const gromox::propid_t>, PROPNAME_ARRAY *);
 extern ec_error_t zs_copyto(GUID ses, uint32_t srcobj_handle, proptag_cspan exclprop, uint32_t dstobj_handle, uint32_t flags);
 extern ec_error_t zs_savechanges(GUID ses, uint32_t obj_handle);

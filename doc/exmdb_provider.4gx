@@ -67,7 +67,7 @@ Default: \fI4\fP
 On shutdown, close SQLite databases in parallel with as many threads as
 declared by this directive, capped by the number of processors actually
 available in the system. This improves the speed of the shutdown procedure. As
-of sqlite version 3.47, the parallel portion (\\alpha in the context of
+of sqlite version 3.47, the parallel portion (\ealpha in the context of
 Amdahl's law) is about 0.82.
 .br
 Default: \fI4\fP
@@ -117,6 +117,52 @@ Compress content files (bodytexts and attachments). Possible values: \fBno\fP,
 \fByes\fP (zstd\-6), \fBzstd-\fP\fIlevel\fP (level=1..19).
 .br
 Default: \fIzstd\-6\fP
+.TP
+\fBexmdb_fts_batch\fP
+The maximum number of messages that the full-text indexer reads from a store
+per transaction. A transaction also ends once it holds 256K of text.
+.br
+Default: \fI100\fP (max: \fI10000\fP)
+.TP
+\fBexmdb_fts_index\fP
+Maintain a trigram full-text index per store in
+\fImaildir\fP/exmdb/fts.sqlite3. It serves to find the messages that can
+match a content restriction or a string equality, for content tables and
+search folders. Results do not depend on the index.
+The store and its folders report PR_CI_SEARCH_ENABLED while the index is in
+use.
+The file can be deleted at any time and is built anew, and so is a damaged
+index. A request that changes the text of a message without a new change
+number notes this in the index, and fails if the index cannot be written.
+With the directive off, such a request removes the index of the store
+instead. This way no outdated index is found at a later start. The index
+needs an SQLite library with the FTS5 trigram tokenizer. Before SQLite 3.43,
+the file also holds a copy of the indexed text. A change of this directive
+takes effect at the next start.
+.br
+Default: \fIyes\fP
+.TP
+\fBexmdb_fts_interval\fP
+The minimum time between two index updates of the same store.
+.br
+Default: \fI30s\fP
+.br
+Lower limit: 1s
+.TP
+\fBexmdb_fts_max_text\fP
+The maximum amount of text that is indexed per message and column. The
+columns are subject, body, sender, recipients, attachment names and other
+properties.
+.br
+Default: \fI1M\fP
+.br
+Lower limit: 4K
+.TP
+\fBexmdb_fts_threads\fP
+The number of indexer threads per process. A change takes effect at the next
+start.
+.br
+Default: \fI1\fP (max: \fI64\fP)
 .TP
 \fBexmdb_hosts_allow\fP
 A space-separated list of individual host addresses that are allowed to
@@ -176,20 +222,6 @@ gromox:gromox and mode to 0770.
 .br
 Default: (empty)
 .TP
-\fBexmdb_search_pacing\fP
-When initially populating a search folder (static or dynamic), yield the lock
-on the sqlite database (file descriptor) after so many messages to give other
-clients a chance to perform an action.
-.br
-Default: \fI250\fP
-.TP
-\fBexmdb_search_pacing_time\fP
-When initially populating a search folder (static or dynamic), yield the lock
-on the sqlite database (file descriptor) after this much time has passed to
-give other clients a chance to perform an action.
-.br
-Default: \fI2s\fP
-.TP
 \fBexmdb_search_nice\fP
 Run the search folder population thread with adjusted niceness, which affects
 process scheduling. This is not an absolute priority as the nice(1) command
@@ -199,13 +231,6 @@ because Gromox will usually be running in an unprivileged setting where it is
 not possible to raise the priority).
 .br
 Default: \fI0\fP
-.TP
-\fBexmdb_search_yield\fP
-Make the search folder population thread not only give up the lock on the
-sqlite database temporarily, but also invoke pthread_yield(3) after every work
-block (cf. exmdb_search_pacing).
-.br
-Default: \fIno\fP
 .TP
 \fBexrpc_debug\fP
 Log every incoming exmdb network RPC and the return code of the operation in a
@@ -328,82 +353,6 @@ pdu := {
 }
 .EE
 .in
-<<<<<<< HEAD
-||||||| parent of 7d9dc1398 (exmdb: add delete_store EXRPC)
-.PP
-A request with an unknown call ID is answered with response code 7 and the
-connection is closed. Servers which do that return a string for
-PR_EC_SERVER_VERSION in the autoreply_getprop call. Gromox 3.0 and later
-without that property return an error entry for it and terminate on an
-unknown call ID.
-.SS Store creation
-The create_store call makes the mailbox directory and exmdb/exchange.sqlite3
-for a user or domain, like gromox\-mkprivate(8) and gromox\-mkpublic(8) do.
-The directory has to be the maildir or homedir of exactly one user or domain
-in the SQL database. This server must be the home server of that entry, and
-the directory must not lie above or below the directory of another entry. The
-service needs write permission on the directory above the mailbox directory.
-.PP
-Results other than ecSuccess:
-.IP \(bu 4
-ecDuplicateName: There is something at the place of the mailbox directory.
-.IP \(bu 4
-ecBusy: The store is in use or in maintenance mode.
-.IP \(bu 4
-STG_E_ACCESSDENIED: The service lacks filesystem permissions.
-.IP \(bu 4
-ecAccessDenied: The directory overlaps with that of another user or domain or
-is served by another host. create_store: the object has no mailbox.
-.IP \(bu 4
-ecInvalidParam: The directory name is malformed or of the wrong store type
-for the connection.
-.IP \(bu 4
-ecNotFound: No user or domain has that directory.
-.IP \(bu 4
-ecError: Anything else. The log of the service has the reason.
-=======
-.PP
-A request with an unknown call ID is answered with response code 7 and the
-connection is closed. Servers which do that return a string for
-PR_EC_SERVER_VERSION in the autoreply_getprop call. Gromox 3.0 and later
-without that property return an error entry for it and terminate on an
-unknown call ID.
-.SS Store creation and removal
-The create_store call makes the mailbox directory and exmdb/exchange.sqlite3
-for a user or domain, like gromox\-mkprivate(8) and gromox\-mkpublic(8) do.
-The directory has to be the maildir or homedir of exactly one user or domain
-in the SQL database. This server must be the home server of that entry, and
-the directory must not lie above or below the directory of another entry. The
-service needs write permission on the directory above the mailbox directory.
-.PP
-The delete_store call removes the mailbox directory of a user or domain that
-is marked as deleted. The directory is renamed to \fIdir\fP@deleting and then
-removed with its content. Symbolic links are removed and not followed. What
-cannot be removed stays in \fIdir\fP@deleting, and another call tries again.
-.PP
-Results other than ecSuccess:
-.IP \(bu 4
-ecDuplicateName: There is something at the place of the mailbox directory.
-.IP \(bu 4
-ecBusy: The store is in use or in maintenance mode.
-.IP \(bu 4
-STG_E_ACCESSDENIED: The service lacks filesystem permissions.
-.IP \(bu 4
-ecAccessDenied: The directory overlaps with that of another user or domain or
-is served by another host. create_store: the object has no mailbox.
-delete_store: the user or domain is not marked as deleted.
-.IP \(bu 4
-ecInvalidParam: The directory name is malformed or of the wrong store type
-for the connection. delete_store: it is not a directory or holds other
-mailboxes.
-.IP \(bu 4
-ecNotFound: No user or domain has that directory.
-.IP \(bu 4
-ecWarnWithErrors: The store was removed, but something is left in
-\fIdir\fP@deleting.
-.IP \(bu 4
-ecError: Anything else. The log of the service has the reason.
->>>>>>> 7d9dc1398 (exmdb: add delete_store EXRPC)
 .SH Files
 .IP \(bu 4
 \fIdata_file_path\fP/mail_bounce/

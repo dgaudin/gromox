@@ -1,309 +1,61 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
-// SPDX-FileCopyrightText: 2022–2026 grommunio GmbH
-// This file is part of Gromox.
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
-#include <variant>
+#include <utility>
 #include <vector>
 #include <gromox/clock.hpp>
 #include <gromox/element_data.hpp>
 #include <gromox/ext_buffer.hpp>
-#include <gromox/hpm_common.h>
-#include <gromox/http.hpp>
 #include <gromox/mapi_types.hpp>
 #include <include/gromox/pcl.hpp>
-
-#include "ObjectCache.hpp"
+#include "backend.hpp"
 #include "exceptions.hpp"
-#include "soaputil.hpp"
 #include "structures.hpp"
 
-struct DB_NOTIFY;
-
-namespace gromox::EWS::detail {
-
-struct AttachmentInstanceKey {
-	std::string dir;
-	uint64_t mid;
-	uint32_t aid;
-
-	inline bool operator==(const AttachmentInstanceKey& o) const
-	{return mid == o.mid && aid == o.aid && dir == o.dir;}
-};
-
-struct MessageInstanceKey {
-	std::string dir;
-	uint64_t mid;
-
-	inline bool operator==(const MessageInstanceKey& o) const
-	{return mid == o.mid && dir == o.dir;}
-};
-
-using ExmdbSubscriptionKey = std::pair<std::string, uint32_t>;
-using ContextKey = int;
-
-struct EmbeddedInstanceKey {
-	std::string dir;
-	uint32_t aid;
-
-	inline bool operator==(const EmbeddedInstanceKey& o) const
-	{ return aid == o.aid && dir == o.dir; }
-};
-
-} // namespace gromox::EWS::detail
-
-template<> struct std::hash<gromox::EWS::detail::AttachmentInstanceKey> {
-	STATIC_IN_CXX23 size_t operator()(const gromox::EWS::detail::AttachmentInstanceKey &) CONST_BEFORE_CXX23 noexcept;
-};
-
-template<> struct std::hash<gromox::EWS::detail::ExmdbSubscriptionKey> {
-	STATIC_IN_CXX23 size_t operator()(const gromox::EWS::detail::ExmdbSubscriptionKey &) CONST_BEFORE_CXX23 noexcept;
-};
-
-template<> struct std::hash<gromox::EWS::detail::MessageInstanceKey> {
-	STATIC_IN_CXX23 size_t operator()(const gromox::EWS::detail::MessageInstanceKey &) CONST_BEFORE_CXX23 noexcept;
-};
-
-template<> struct std::hash<gromox::EWS::detail::EmbeddedInstanceKey> {
-	STATIC_IN_CXX23 size_t operator()(const gromox::EWS::detail::EmbeddedInstanceKey &) CONST_BEFORE_CXX23 noexcept;
-};
-
-namespace gromox::EWS {
-
-class EWSContext;
+namespace gromox::wsbase {
 
 /**
- * @brief      Aggregation of plugin data and functions
+ * @brief      User a context works for
  */
-class EWSPlugin {
-	public:
-	using Handler = void (*)(const tinyxml2::XMLElement *, tinyxml2::XMLElement *, EWSContext &);
-
-	EWSPlugin();
-	~EWSPlugin();
-	http_status proc(detail::ContextKey, const void*, uint64_t);
-	static bool preproc(detail::ContextKey);
-	bool logEnabled(const std::string_view) const;
-
-	struct _exmdb {
-		_exmdb();
-
-	#define EXMIDL(n, p) GX_WUR EXMIDL_RETTYPE (*n) p;
-	#define EXMIDU(n, p) EXMIDL_RETTYPE (*n) p;
-	#define IDLOUT
-	#include <gromox/exmdb_idef.hpp>
-	#undef EXMIDL
-	#undef EXMIDU
-	#undef IDLOUT
-		bool get_message_property(const char*, const char*, cpid_t, uint64_t, uint32_t, void **ppval) const;
-		void (*register_proc)(void*);
-	} exmdb;
-
-	struct ExmdbInstance {
-		const EWSPlugin& plugin; ///< Plugin used to release the instance
-		std::string dir; ///< Home directory of domain or user
-		uint32_t instanceId; ///< Instance ID
-		/* exmdb needs the parent instance to exist while this one is used */
-		std::shared_ptr<const ExmdbInstance> parent;
-
-		ExmdbInstance(const EWSPlugin &, const std::string &, uint32_t,
-		    std::shared_ptr<const ExmdbInstance> = {});
-		ExmdbInstance(const ExmdbInstance&) = delete;
-		ExmdbInstance& operator=(const ExmdbInstance&) = delete;
-		~ExmdbInstance();
-	};
-
-	/**
-	 * @brief      Subscription management struct
-	 */
-	struct SubManager {
-		SubManager(const char *, const EWSPlugin &);
-		~SubManager();
-		NOMOVE(SubManager);
-
-		const EWSPlugin& ews; ///< Parent plugin
-		std::string username; ///< Name of the user who created the subscription
-		Structures::sMailboxInfo mailboxInfo; ///< Target mailbox metadata
-		std::mutex lock; ///< I/O mutex
-		std::vector<detail::ExmdbSubscriptionKey> inner_subs; ///< Exmdb subscription keys
-		std::unordered_set<uint64_t> folders; ///< Subscribed folder GC values, empty for all
-		std::list<Structures::sNotificationEvent> events; ///< Events that occurred since last check
-		/* Last GetEvents batch, kept until the client acks it */
-		std::list<Structures::sNotificationEvent> sent;
-		/* Sequence number of the first event in sent, or in events */
-		uint64_t sent_seq = 0;
-		detail::ContextKey waitingContext = -1; ///< ID of context waiting for events
-		bool overflow = false; ///< Backlog hit ews_max_pending_events; faulted out so the client re-subscribes and resyncs
-	};
-
-	void event(const char*, BOOL, uint32_t, const DB_NOTIFY*) const;
-	bool linkSubscription(const Structures::tSubscriptionId&, const EWSContext&) const;
-	std::shared_ptr<ExmdbInstance> loadAttachmentInstance(const std::string&, uint64_t, uint64_t, uint32_t) const;
-	std::shared_ptr<ExmdbInstance> loadEmbeddedInstance(const std::string &, const std::shared_ptr<ExmdbInstance> &) const;
-	std::shared_ptr<ExmdbInstance> loadMessageInstance(const std::string&, uint64_t, uint64_t) const;
-	std::shared_ptr<ExmdbInstance> loadCurrentMessageInstance(const std::string &, uint64_t, uint64_t, bool = false) const;
-	void unloadMessageInstance(const std::string&, uint64_t) const;
-	void unloadAttachmentInstance(const std::string &, uint64_t, uint32_t) const;
-	Structures::sFolderEntryId mkFolderEntryId(const Structures::sMailboxInfo&, uint64_t) const;
-	Structures::sMessageEntryId mkMessageEntryId(const Structures::sMailboxInfo&, uint64_t, uint64_t) const;
-	std::shared_ptr<SubManager> make_submgr(const Structures::tSubscriptionId &, const char *) const;
-	detail::ExmdbSubscriptionKey subscribe(const std::string&, uint16_t, bool, uint64_t, detail::SubscriptionKey) const;
-	std::shared_ptr<SubManager> get_submgr(detail::SubscriptionKey, gromox::time_duration) const;
-	std::string timestamp() const;
-	void unlinkSubscription(detail::ContextKey) const;
-	void detachSubscription(const Structures::tSubscriptionId &, detail::ContextKey) const;
-	bool unsubscribe(detail::SubscriptionKey, const char*) const;
-	void unsubscribe(const detail::ExmdbSubscriptionKey&) const;
-	void wakeContext(int, gromox::time_duration) const;
-
-	inline const SOAP::VersionInfo& server_version() const {return m_server_version;}
-
-	std::string x500_org_name; ///< organization name or empty string if not configured
-	std::string smtp_url;
-	std::string timestampFormat = " "; ///< format specification for log timestamps or empty to disable timestamps
-	int request_logging = 0; ///< 0 = none, 1 = request names, 2 = request data
-	int response_logging = 0; ///< 0 = none, 1 = response names, 2 = response data
-	int pretty_response = 0; ///< 0 = compact output, 1 = pretty printed response
-	bool lenient_change_keys = false; ///< Accept UpdateItem without the current change key
-	size_t max_user_photo_size = 5 << 20; ///< Maximum user photo file size (5 MiB)
-	uint32_t max_sync_changes = 512; ///< SyncFolderItems items per page; clamps client MaxChangesReturned, 0 = unlimited. Matches Exchange's 512 limit.
-	uint32_t max_get_folders = 1000; ///< GetFolder batch cap, 0 = unlimited
-	uint64_t max_calendar_view_span = 732 * 86400; ///< CalendarView window cap in seconds, 0 = unlimited (Exchange: 2 years)
-	uint32_t max_get_items = 0; ///< Optional GetItem batch cap, 0 = unlimited (Exchange does not cap this; overflow -> ErrorServerBusy)
-	uint32_t max_pending_events = 4000; ///< Per-subscription undelivered streaming-event cap, 0 = unlimited. Backlog past this faults the subscription out so the client re-subscribes and resyncs, instead of pinning RSS.
-	gromox::time_duration streaming_subscription_timeout = std::chrono::minutes(5);
-	gromox::time_duration cache_interval = std::chrono::seconds(5); ///< Interval for cache cleanup
-	gromox::time_duration cache_attachment_instance_lifetime = std::chrono::seconds(30); ///< Lifetime of attachment instances
-	gromox::time_duration cache_embedded_instance_lifetime = std::chrono::seconds(30); ///< Lifetime of embedded instances
-	gromox::time_duration cache_message_instance_lifetime = std::chrono::seconds(30); ///< Lifetime of message instances
-	gromox::time_duration event_stream_interval = std::chrono::seconds(45); ///< How often to send updates for GetStreamingEvents
-
-	int retr(detail::ContextKey);
-	void term(detail::ContextKey);
-
-	private:
-	template<typename T> using sptr = std::shared_ptr<T>;
-
-	struct DebugCtx;
-
-	struct WakeupNotify {
-		inline explicit WakeupNotify(detail::ContextKey id) : ctx_id(id) {}
-		detail::ContextKey ctx_id;
-		~WakeupNotify();
-	};
-
-	using CacheKey = std::variant<detail::AttachmentInstanceKey, detail::MessageInstanceKey, detail::SubscriptionKey, detail::ContextKey, detail::EmbeddedInstanceKey>;
-	using CacheObj = std::variant<sptr<ExmdbInstance>, sptr<SubManager>, sptr<WakeupNotify>>;
-
-	static const std::unordered_map<std::string, Handler> requestMap;
-
-	http_status fault(detail::ContextKey, http_status, const std::string_view);
-
-	mutable std::mutex subscriptionLock;
-	mutable std::unordered_map<detail::ExmdbSubscriptionKey, detail::SubscriptionKey> subscriptions;
-
-	std::vector<std::unique_ptr<EWSContext>> contexts;
-
-	/**
-	 * @brief      Timed object cache
-	 *
-	 * Objects are stored for a limited time and automatically removed once they
-	 * expire.
-	 *
-	 * Once stored, only copies of the stored elements can be retrieved to avoid
-	 * asynchronous destruction during access (use std::shared_ptr).
-	 */
-	class ObjectCache {
-		private:
-		mutable std::mutex objectLock; ///< Mutex to protect object map
-		using Container = std::pair<gromox::time_point, CacheObj>;
-		std::unordered_map<CacheKey, Container> objects; ///< Stored objects
-		using node_t = typename decltype(objects)::node_type;
-
-		std::condition_variable notify; ///< CV to signal stopping
-		std::thread scanThread; ///< Thread used for periodic scanning
-		gromox::atomic_bool running{false}; ///< Whether the scanner is running
-
-		public:
-		/**
-		 * @brief      Clear cache and stop scanner
-		 */
-		~ObjectCache() { stop(); }
-		void run(gromox::time_duration);
-		void stop();
-
-		/**
-		 * @brief      Add object to cache
-		 *
-		 * @param      lifespan  Object life span
-		 * @param      key       Object key
-		 * @param      args      Object constructor arguments
-		 *
-		 * @tparam     KeyArg    Type to derive key from
-		 * @tparam     Args      Object constructor arguments
-		 *
-		 * @return     true if emplaced, false if already present
-		 */
-		template<typename K, typename... Args>
-		bool emplace(gromox::time_duration lifespan, K &&key, Args &&...args)
-		{
-			std::lock_guard guard(objectLock);
-			auto res = objects.try_emplace(CacheKey(key), tp_now() + lifespan, std::forward<Args...>(args)...);
-			return res.second;
-		}
-
-		bool bump(const CacheKey &, gromox::time_duration);
-		CacheObj get(const CacheKey &) const;
-		CacheObj get(const CacheKey &, gromox::time_duration);
-		void evict(const CacheKey &);
-
-		/**
-		 * @brief      Remove all objects whose key matches @pred
-		 */
-		template<typename F> void evict_if(F &&pred)
-		{
-			std::vector<node_t> del; /* destroyed after unlocking */
-			std::lock_guard guard(objectLock);
-			for (auto it = objects.begin(); it != objects.end(); )
-				if (pred(it->first))
-					del.emplace_back(objects.extract(it++));
-				else
-					++it;
-		}
-		void scan();
-		void periodicScan(gromox::time_duration);
-	};
-
-	mutable ObjectCache cache;
-
-	std::unique_ptr<DebugCtx> debug;
-	std::vector<std::string> logFilters;
-	SOAP::VersionInfo m_server_version;
-	bool invertFilter = true;
-	bool teardown = false;
-
-	http_status dispatch(detail::ContextKey, HTTP_AUTH_INFO &, const void *, uint64_t);
-	void loadConfig();
+struct GX_EXPORT identity {
+	const char *username = nullptr, *maildir = nullptr, *lang = nullptr;
 };
 
 /**
- * @brief      EWS request context
+ * Request settings of a context
+ * @defer_send: SendItem leaves a message with a later send time to the store
  */
-class EWSContext {
+struct GX_EXPORT context_opts {
+	std::string culture; ///< Language for server text, empty for the language of the user
+	std::optional<Structures::sRecurrenceFrame> recurrence_frame; ///< Time zone of recurrences the caller passes
+	std::optional<Structures::tSerializableTimeZone> tz_context; ///< Time zone the caller asks for
+	bool defer_send = false;
+};
+
+/**
+ * Mailbox session of one user
+ *
+ * @identity:      The strings of the identity (must outlive the context)
+ * @m_act_user:    Buffer to hold the username set by act_as
+ * @m_act_maildir: Buffer to hold the maildir set by act_as
+ * @m_tz_context:  Time zone the request asks for
+ * @m_defer_send:  Whether SendItem may defer
+ */
+class GX_EXPORT context {
 	public:
-	enum State : uint8_t { S_DEFAULT, S_WRITE, S_DONE, S_STREAM_NOTIFY };
+	context(detail::ContextKey, const identity &, const backend &, context_opts = {});
+	NOMOVE(context);
 
-	EWSContext(detail::ContextKey, const HTTP_AUTH_INFO &, const char *, uint64_t, EWSPlugin &);
-	~EWSContext();
-	NOMOVE(EWSContext);
-
-	Structures::sFolder create(const std::string&, const Structures::sFolderSpec&, const Structures::sFolder&) const;
+	Structures::sFolder create(const std::string&, const Structures::sFolderSpec&, const Structures::sFolder&,
+	    RESTRICTION *(*build_search)(void *, const Structures::sGetNameId &, const Structures::sGetEssdn &) = nullptr,
+	    void *arg = nullptr) const;
 	Structures::sItem create(const std::string&, const Structures::sFolderSpec&, const MESSAGE_CONTENT&, bool = false) const;
 	std::optional<uint64_t> createCalendarItemFromMeetingRequest(const Structures::tItemId&, uint32_t, const std::string * = nullptr, uint32_t * = nullptr) const;
 	uint32_t occurrenceSequence(const std::string &, uint64_t, uint32_t, proptag_t) const;
@@ -311,9 +63,7 @@ class EWSContext {
 	std::optional<std::string> delegatePrincipal(const TPROPVAL_ARRAY &, const std::string &) const;
 	void checkPrincipalCalendar(const std::string &) const;
 	void remapNamedProps(const std::string &, const std::string &, MESSAGE_CONTENT &) const;
-	void disableEventStream();
 	const char* effectiveUser(const Structures::sFolderSpec&) const;
-	void enableEventStream(int);
 	std::string essdn_to_username(const std::string&) const;
 	std::string exportContent(const std::string&, const MESSAGE_CONTENT&, const std::string&) const;
 	std::optional<uint64_t> findMeetingObject(const Structures::tItemId &, const std::string * = nullptr) const;
@@ -322,6 +72,7 @@ class EWSContext {
 	uint32_t getAccountId(const std::string&, bool) const;
 	std::string getDir(const Structures::sFolderSpec&) const;
 	std::string storeOwner(const std::string &) const;
+	std::string storeEntryId(const std::string &) const;
 	bool actsAsOwner(const std::string &) const;
 	bool onSendAsList(const std::string &) const;
 	std::vector<TAGGED_PROPVAL> meetingIdentity(const std::string &) const;
@@ -340,7 +91,7 @@ class EWSContext {
 	Structures::sMailboxInfo getMailboxInfo(const std::string&, bool) const;
 	propid_t getNamedPropId(const std::string &, const PROPERTY_NAME &, bool = false) const;
 	void conflictItemIds(const Structures::sFolderSpec &, const std::string &, std::vector<Structures::tConflictingMeeting> &) const;
-	PROPID_ARRAY getNamedPropIds(const std::string&, const PROPNAME_ARRAY&, bool=false) const;
+	PROPID_ARRAY getNamedPropIds(const std::string &, std::span<const property_name>, bool create = false) const;
 	void getNamedTags(const std::string&, Structures::sShape&, bool=false) const;
 	bool isOrganizer(const std::string &, uint64_t) const;
 	Structures::sAttachment loadAttachment(const std::string&,const Structures::sAttachmentId&) const;
@@ -355,7 +106,7 @@ class EWSContext {
 	void checkOccurrence(const std::string &, uint64_t, uint32_t) const;
 	void deleteOccurrence(const std::string &, uint64_t, uint64_t, uint32_t) const;
 	void updateOccurrence(const std::string &, uint64_t, uint64_t, uint32_t, const TPROPVAL_ARRAY &, const proptag_cspan &) const;
-	void applyRecurrence(const std::string &, uint64_t, const tinyxml2::XMLElement *, Structures::sShape &) const;
+	void applyRecurrence(const std::string &, uint64_t, const Structures::tRecurrenceType &, Structures::sShape &) const;
 	void moveRecurrence(const std::string &, uint64_t, Structures::sShape &) const;
 	void updateAttendees(const std::string&, const Structures::sFolderSpec&, uint64_t, const Structures::sShape&, const TARRAY_SET&, bool) const;
 	void propagateAttendees(const std::string &, uint64_t, uint64_t, const std::vector<std::pair<std::string, uint32_t>> &, const std::vector<const TPROPVAL_ARRAY *> &) const;
@@ -376,7 +127,6 @@ class EWSContext {
 	void normalize(Structures::tEmailAddressType&) const;
 	void notifyReadReceipt(const std::string&, uint64_t) const;
 	void normalize(Structures::tMailbox&) const;
-	int notify();
 	uint32_t permissions(const std::string&, uint64_t) const;
 	void validate_sendas_perms(const std::string &) const;
 	void validate_sendas_perms(const MESSAGE_CONTENT &) const;
@@ -389,9 +139,13 @@ class EWSContext {
 	void assertCanReadPrivate(const std::string &, const Structures::sFolderSpec &, uint32_t, uint64_t) const;
 	void restrictShape(const std::string &, const Structures::sFolderSpec &, uint32_t, Structures::sShape &) const;
 	const BINARY *findContactPhoto(const std::string &dir, const std::string &email) const;
+	const BINARY *contact_photo(const std::string &dir, eid_t mid) const;
 	void send(const std::string &dir, uint64_t log_msg_id, const MESSAGE_CONTENT &) const;
+	bool assertSendable(const MESSAGE_CONTENT &) const;
+	void submitDeferred(const std::string &dir, const Structures::sMessageEntryId &, const MESSAGE_CONTENT &, bool keep) const;
 	std::vector<TAGGED_PROPVAL> submitIdentity(const std::string &dir, const TPROPVAL_ARRAY &, std::vector<proptag_t> &) const;
 	void stampSubmitIdentity(const std::string &dir, MESSAGE_CONTENT &) const;
+	static const char *submitMessageId(const TPROPVAL_ARRAY &);
 	void sendMeetingCancellation(const std::string&, const Structures::sMessageEntryId&, const Structures::sFolderSpec&, bool, std::optional<uint32_t> = std::nullopt) const;
 	void sendOccurrenceUpdate(const std::string &, const Structures::sMessageEntryId &, const Structures::sFolderSpec &, bool, uint32_t) const;
 	void suppressReadReceipt(const Structures::tItemId&) const;
@@ -407,8 +161,7 @@ class EWSContext {
 	bool sendMeetingResponse(const Structures::tItemId&, MESSAGE_CONTENT&, bool) const;
 	BINARY serialize(const XID&) const;
 	const char *culture() const;
-	bool streamEvents(const Structures::tSubscriptionId&) const;
-	void rcpt_add_unique(TARRAY_SET *, gromox::EWS::Structures::tEmailAddressType, uint32_t) const;
+	void rcpt_add_unique(TARRAY_SET *, gromox::wsbase::Structures::tEmailAddressType, uint32_t) const;
 	message_content_ptr toContent(const std::string &, std::string &) const;
 	message_content_ptr toContent(const std::string &, const Structures::sFolderSpec &, Structures::sCreateItem &, bool) const;
 	Structures::tSubscriptionId subscribe(const Structures::tPullSubscriptionRequest&) const;
@@ -426,21 +179,17 @@ class EWSContext {
 	void writeDelegateFlags(const std::string &, const std::string &, std::optional<bool>, bool) const;
 	void writePermissions(const std::string&, uint64_t, const std::vector<PERMISSION_DATA>&) const;
 
-	gromox::time_duration age() const { return tp_now() - m_created; }
-
 	inline detail::ContextKey context_id() const { return m_ctx_id; }
-	inline const HTTP_AUTH_INFO& auth_info() const {return m_auth_info;}
-	inline const EWSPlugin& plugin() const {return m_plugin;}
-	inline const SOAP::Envelope& request() const {return m_request;}
-	inline SOAP::Envelope& response() {return m_response;}
-
-	inline http_status code() const {return m_code;}
-	inline void code(http_status c) {m_code = c;}
-	inline bool log() const {return m_log;}
-	inline void log(bool l) {m_log = l;}
-	inline State state() const {return m_state;}
-	inline void state(State s) {m_state = s;}
-
+	inline const identity &auth_info() const { return m_auth_info; }
+	/*
+	 * Return the authenticated user. auth_info() names the impersonated
+	 * one.
+	 */
+	inline const char *actor() const { return m_actor; }
+	inline const backend &be() const { return m_be; }
+	/* Return the time zone of the request, if it names one */
+	inline const std::optional<Structures::tSerializableTimeZone> &tz_context() const { return m_tz_context; }
+	inline bool defer_send() const { return m_defer_send; }
 	static void* alloc(size_t);
 	template<typename T> static T* alloc(size_t=1);
 	template<typename T, typename... Args> static T* construct(Args&&...);
@@ -452,7 +201,10 @@ class EWSContext {
 	static void assertIdType(Structures::tBaseItemId::IdType, Structures::tBaseItemId::IdType);
 	static void ext_error(pack_result, const char* = nullptr, const char* = nullptr);
 
-private:
+	protected:
+	void act_as(std::string user, std::string maildir);
+
+	private:
 	const void* getFolderProp(const std::string&, uint64_t, uint32_t) const;
 	const void* getItemProp(const std::string&, uint64_t, uint32_t) const;
 	int32_t recurTzOffset(const std::string &, uint64_t, const APPOINTMENT_RECUR_PAT &) const;
@@ -463,10 +215,10 @@ private:
 	void sendInstance(const std::string &, const Structures::sFolderSpec &, uint64_t, const MESSAGE_CONTENT &, uint32_t, const char *, bool) const;
 
 	/* State shared by the occurrences of one recurring series */
-	struct sOccurrenceSeries {
+	struct GX_EXPORT sOccurrenceSeries {
 		struct exc_slot {
 			uint64_t replace_time; /* PidLidExceptionReplaceTime */
-			std::shared_ptr<EWSPlugin::ExmdbInstance> inst;
+			std::shared_ptr<backend::ExmdbInstance> inst;
 		};
 		uint64_t fid = 0, mid = 0;
 		APPOINTMENT_RECUR_PAT apr{};
@@ -494,24 +246,6 @@ private:
 	void loadOccurrenceInstances(const std::string &, sOccurrenceSeries &, Structures::sShape &) const;
 	Structures::sItem materializeOccurrence(const std::string &, sOccurrenceSeries &, uint32_t, Structures::sShape &) const;
 
-	struct NotificationContext {
-		enum State : uint8_t {
-			S_INIT, ///< Just initialized, flush data and wait
-			S_SLEEP, ///< Waiting for next wakeup
-			S_WRITE, ///< Just wrote data, proceed with sleeping
-			S_CLOSING, ///< All subscriptions died so we might as well
-			S_CLOSED ///< isded
-		};
-
-		inline explicit NotificationContext(gromox::time_point e) : state(S_INIT), expire(e) {}
-
-		State state;
-		std::vector<Structures::tSubscriptionId> nct_subs;
-		gromox::time_point expire;
-	};
-
-	void impersonate(const char*, const char*);
-
 	Structures::tSubscriptionId subscribe(const std::vector<Structures::sFolderId> &, uint16_t, bool, gromox::time_duration) const;
 
 	void toContent(const std::string &, Structures::tCalendarItem &, Structures::sShape &, message_content_ptr &) const;
@@ -534,22 +268,18 @@ private:
 	inline void updateProps(Structures::tItem&, Structures::sShape&, const TPROPVAL_ARRAY&) const {}
 	void updateProps(Structures::tCalendarItem&, Structures::sShape&, const TPROPVAL_ARRAY&) const;
 
-	PROPERTY_NAME *getPropertyName(const std::string &, propid_t) const;
+	property_name getPropertyName(const std::string &, propid_t) const;
 
 	detail::ContextKey m_ctx_id = -1;
-	http_status m_code = http_status::ok;
-	State m_state = S_DEFAULT;
-	bool m_log = false;
-	HTTP_REQUEST& m_orig;
-	HTTP_AUTH_INFO m_auth_info{};
-	SOAP::Envelope m_request;
-	SOAP::Envelope m_response;
-	EWSPlugin& m_plugin;
-	std::string impersonationUser; ///< Buffer to hold username of impersonated user
-	std::string impersonationMaildir; ///< Buffer to hold maildir of impersonated user
-	gromox::time_point m_created{};
-	std::unique_ptr<NotificationContext> m_notify;
+	identity m_auth_info;
+	const char *m_actor = nullptr;
+	const backend &m_be;
+	std::string m_act_user; ///< Buffer to hold the username set by act_as
+	std::string m_act_maildir; ///< Buffer to hold the maildir set by act_as
 	std::optional<Structures::sRecurrenceFrame> m_recurrence_frame; ///< Time zone of recurrences in the request
+	std::string m_culture; ///< Language the request asks for, or empty
+	std::optional<Structures::tSerializableTimeZone> m_tz_context;
+	bool m_defer_send = false;
 	mutable std::unordered_map<std::string, bool> m_seesPrivateItems; ///< Whether the user sees private items, per store
 };
 
@@ -565,7 +295,7 @@ private:
  * @return     Pointer to property or nullptr if not found.
  */
 template<typename T> const T *
-EWSContext::getFolderProp(const std::string &dir, uint64_t mid, proptag_t tag) const
+context::getFolderProp(const std::string &dir, uint64_t mid, proptag_t tag) const
 {
 	return static_cast<const T *>(getFolderProp(dir, mid, tag));
 }
@@ -582,7 +312,7 @@ EWSContext::getFolderProp(const std::string &dir, uint64_t mid, proptag_t tag) c
  * @return     Pointer to property or nullptr if not found.
  */
 template<typename T> const T *
-EWSContext::getItemProp(const std::string &dir, uint64_t mid, proptag_t tag) const
+context::getItemProp(const std::string &dir, uint64_t mid, proptag_t tag) const
 {
 	return static_cast<const T*>(getItemProp(dir, mid, tag));
 }
@@ -597,11 +327,11 @@ EWSContext::getItemProp(const std::string &dir, uint64_t mid, proptag_t tag) con
  * @return     Pointer to allocated memory
  */
 template<typename T>
-inline T* EWSContext::alloc(size_t count)
+inline T *context::alloc(size_t count)
 {
 	T* res = static_cast<T*>(alloc(sizeof(T)*count));
 	if (!res)
-		throw Exceptions::EWSError::NotEnoughMemory(Exceptions::E3129);
+		throw Exceptions::mb_error::NotEnoughMemory(Exceptions::E3129);
 	return res;
 }
 
@@ -615,33 +345,14 @@ inline T* EWSContext::alloc(size_t count)
  * @return     Pointer to allocated memory
  */
 template<typename T, typename... Args>
-inline T* EWSContext::construct(Args&&... args)
+inline T *context::construct(Args &&...args)
 {
 	static_assert(std::is_trivially_destructible_v<T>, "Can only construct trivially destructible types");
 	return new(alloc<T>()) T(std::forward<Args>(args)...);
 }
 
-extern bool isTrulyDeleted(const APPOINTMENT_RECUR_PAT &, uint32_t);
-extern uint32_t nthOccurrenceDate(const APPOINTMENT_RECUR_PAT &, uint32_t, bool = false);
-extern uint32_t lastOccurrenceDate(const APPOINTMENT_RECUR_PAT &);
-
-extern const std::string_view *lookup_tz_get_sv(const std::string &) = delete;
-inline const std::string_view *lookup_tz_get_sv(const char *name)
-{
-	auto sv = ianatz_to_tzdef(name);
-	return sv != nullptr ? sv : wintz_to_tzdef(name);
-}
-
-extern std::optional<TZDEF> lookup_tz_get_tzdef(const std::string &) = delete;
-inline std::optional<TZDEF> lookup_tz_get_tzdef(const char *name)
-{
-	auto sv = lookup_tz_get_sv(name);
-	return sv != nullptr ? EXT_PULL::bin_to_tzdef(*sv) : std::nullopt;
-}
-
-inline std::optional<TZDEF> binary_to_tzdef(const BINARY *sv)
-{
-	return sv != nullptr ? EXT_PULL::bin_to_tzdef(*sv) : std::nullopt;
-}
+extern GX_EXPORT bool isTrulyDeleted(const APPOINTMENT_RECUR_PAT &, uint32_t);
+extern GX_EXPORT uint32_t nthOccurrenceDate(const APPOINTMENT_RECUR_PAT &, uint32_t, bool = false);
+extern GX_EXPORT uint32_t lastOccurrenceDate(const APPOINTMENT_RECUR_PAT &);
 
 }

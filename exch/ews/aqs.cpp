@@ -32,6 +32,7 @@ struct token {
 	} kind = END;
 	std::string field, text;
 	bool negated = false; /* The term has a leading '-'. */
+	bool prefix = false; /* A trailing '*' was dropped from the text. */
 };
 
 class parser : private wsbase::resbuild<const Env> {
@@ -74,22 +75,30 @@ static bool is_sep(char c)
  * A trailing '*' asks for the words that start with the text. Terms are
  * matched as substrings, which covers that.
  */
-static void drop_wildcard(std::string &s)
+static bool drop_wildcard(std::string &s)
 {
-	while (s.size() > 1 && s.back() == '*')
+	bool dropped = false;
+	while (s.size() > 1 && s.back() == '*') {
 		s.pop_back();
+		dropped = true;
+	}
+	return dropped;
 }
 
 void parser::lex(std::string_view q)
 {
 	size_t i = 0;
-	auto read_phrase = [&]() {
+	auto read_phrase = [&](token &t) {
 		/* The position is at the opening quote. */
 		auto end = q.find('"', i + 1);
 		auto len = end == q.npos ? q.npos : end - i - 1;
-		std::string s(q.substr(i + 1, len));
+		t.text = q.substr(i + 1, len);
 		i = end == q.npos ? q.size() : end + 1;
-		return s;
+		/* A '*' inside the quotes is text, "budg"* is a prefix. */
+		while (end != q.npos && i < q.size() && q[i] == '*') {
+			t.prefix = true;
+			++i;
+		}
 	};
 	while (i < q.size()) {
 		char c = q[i];
@@ -116,7 +125,7 @@ void parser::lex(std::string_view q)
 		}
 		if (c == '"') {
 			t.kind = token::TERM;
-			t.text = read_phrase();
+			read_phrase(t);
 			m_tok.push_back(std::move(t));
 			continue;
 		}
@@ -131,13 +140,13 @@ void parser::lex(std::string_view q)
 			t.kind  = token::TERM;
 			t.field = std::move(word);
 			if (i < q.size() && q[i] == '"') {
-				t.text = read_phrase();
+				read_phrase(t);
 			} else {
 				size_t vs = i;
 				while (i < q.size() && !is_sep(q[i]))
 					++i;
 				t.text = q.substr(vs, i - vs);
-				drop_wildcard(t.text);
+				t.prefix = drop_wildcard(t.text);
 			}
 			m_tok.push_back(std::move(t));
 			continue;
@@ -155,7 +164,7 @@ void parser::lex(std::string_view q)
 		else {
 			t.kind = token::TERM;
 			t.text = std::move(word);
-			drop_wildcard(t.text);
+			t.prefix = drop_wildcard(t.text);
 		}
 		m_tok.push_back(std::move(t));
 	}
@@ -286,6 +295,12 @@ SRestriction parser::term(const token &t)
 	auto field = search_keyword(env.locale, t.field);
 	if (field == nullptr)
 		field = t.field.c_str();
+	/* Dates and yes/no values take no '*' */
+	auto exact = [&](const char *name) -> const std::string & {
+		if (t.prefix)
+			throw bad_value(name, v + "*");
+		return v;
+	};
 	SRestriction r;
 	if (t.field.empty()) {
 		r = contains(PR_SEARCH_ALL_INDEXED_PROPS, v);
@@ -323,12 +338,12 @@ SRestriction parser::term(const token &t)
 		r = id == 0 ? never() :
 		    contains(PROP_TAG(PT_MV_UNICODE, id), v);
 	} else if (field_is(field, {"hasattachment", "hasattachments"})) {
-		auto b = bool_value(v, env.locale);
+		auto b = bool_value(exact("hasattachment"), env.locale);
 		if (!b)
 			throw bad_value("hasattachment", v);
 		r = eq_bool(PR_HASATTACH, *b);
 	} else if (field_is(field, {"isread", "read"})) {
-		auto b = bool_value(v, env.locale);
+		auto b = bool_value(exact("isread"), env.locale);
 		if (!b)
 			throw bad_value("isread", v);
 		auto bm = mk<SBitMaskRestriction>();
@@ -337,9 +352,9 @@ SRestriction parser::term(const token &t)
 		bm->mask = MSGFLAG_READ;
 		r = res(RES_BITMASK, bm);
 	} else if (field_is(field, {"received", "datereceived"})) {
-		r = date(PR_MESSAGE_DELIVERY_TIME, v);
+		r = date(PR_MESSAGE_DELIVERY_TIME, exact("received"));
 	} else if (field_is(field, {"sent", "datesent"})) {
-		r = date(PR_CLIENT_SUBMIT_TIME, v);
+		r = date(PR_CLIENT_SUBMIT_TIME, exact("sent"));
 	} else {
 		/* The field is unknown. Search for the literal text. */
 		r = contains(PR_SEARCH_ALL_INDEXED_PROPS, t.field + ":" + v);

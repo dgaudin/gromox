@@ -109,6 +109,8 @@ static int t_freetext()
 	assert(is_content(parse("subject:fact**"), PR_SUBJECT, "fact"));
 	assert(is_content(parse("\"budg*\""),
 	       PR_SEARCH_ALL_INDEXED_PROPS, "budg*"));
+	assert(is_content(parse("\"budg\"*"), PR_SEARCH_ALL_INDEXED_PROPS, "budg"));
+	assert(is_content(parse("subject:\"fact\"*"), PR_SUBJECT, "fact"));
 	assert(is_content(parse("*"), PR_SEARCH_ALL_INDEXED_PROPS, "*"));
 	return EXIT_SUCCESS;
 }
@@ -203,6 +205,7 @@ static int t_fields()
 	assert(fails("hasattachment:maybe"));
 	assert(fails("hasattachment:yesterday"));
 	assert(fails("isread:maybe"));
+	assert(fails("isread:yes*"));
 	assert(fails("isread:yesterday"));
 	return EXIT_SUCCESS;
 }
@@ -240,6 +243,8 @@ static int t_dates()
 	assert(is_range(parse("sent:2026-03-04..2026-03-05"),
 	       PR_CLIENT_SUBMIT_TIME, mar4, mar4 + 2 * day));
 	assert(fails("received:yesterday"));
+	assert(fails("received:2026-03-04*"));
+	assert(fails("sent:\"2026-03-04\"*"));
 	assert(fails("received:1600-12-31"));
 	assert(fails("received:-001-01-01"));
 	assert(fails("received:2026-+1-+1"));

@@ -104,6 +104,12 @@ static int t_freetext()
 	/* A term with an unknown field name is searched for as it is. */
 	assert(is_content(parse("foo:bar"),
 	       PR_SEARCH_ALL_INDEXED_PROPS, "foo:bar"));
+	/* A trailing '*' asks for a prefix, outside of a phrase. */
+	assert(is_content(parse("budg*"), PR_SEARCH_ALL_INDEXED_PROPS, "budg"));
+	assert(is_content(parse("subject:fact**"), PR_SUBJECT, "fact"));
+	assert(is_content(parse("\"budg*\""),
+	       PR_SEARCH_ALL_INDEXED_PROPS, "budg*"));
+	assert(is_content(parse("*"), PR_SEARCH_ALL_INDEXED_PROPS, "*"));
 	return EXIT_SUCCESS;
 }
 

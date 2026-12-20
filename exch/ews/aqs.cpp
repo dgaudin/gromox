@@ -70,6 +70,16 @@ static bool is_sep(char c)
 	return is_blank(c) || c == '(' || c == ')';
 }
 
+/*
+ * A trailing '*' asks for the words that start with the text. Terms are
+ * matched as substrings, which covers that.
+ */
+static void drop_wildcard(std::string &s)
+{
+	while (s.size() > 1 && s.back() == '*')
+		s.pop_back();
+}
+
 void parser::lex(std::string_view q)
 {
 	size_t i = 0;
@@ -127,6 +137,7 @@ void parser::lex(std::string_view q)
 				while (i < q.size() && !is_sep(q[i]))
 					++i;
 				t.text = q.substr(vs, i - vs);
+				drop_wildcard(t.text);
 			}
 			m_tok.push_back(std::move(t));
 			continue;
@@ -144,6 +155,7 @@ void parser::lex(std::string_view q)
 		else {
 			t.kind = token::TERM;
 			t.text = std::move(word);
+			drop_wildcard(t.text);
 		}
 		m_tok.push_back(std::move(t));
 	}

@@ -1772,8 +1772,24 @@ find_result find_items(const context &ctx, const find_query &q,
 	items.reserve(results);
 	/* This is a calendar view. Items are keyed by start, to be ordered later. */
 	std::vector<std::pair<mapitime_t, sItem>> calItems;
-	size_t calBase = q.cal_expanded != nullptr ? *q.cal_expanded : 0;
+	size_t calBase = q.cal_expanded != nullptr ? *q.cal_expanded : 0, calSeen = 0;
+	auto countCal = HX::make_scope_exit([&]() {
+		if (q.cal_expanded != nullptr)
+			*q.cal_expanded = calBase + calSeen;
+	});
+	/*
+	 * Called outside the try below, which would skip just this item.
+	 * A series adds up to 65536 occurrences at once, hence a check after
+	 * the last row too.
+	 */
+	auto checkCal = [&]() {
+		calSeen = calItems.size();
+		if (calBase + calSeen > find_query::max_cal_occurrences)
+			throw mb_error::ExceededFindCountLimit(E3689);
+	};
 	for (auto row : rows) {
+		if (calView)
+			checkCal();
 		TPROPVAL_ARRAY &props = *row;
 		unclamp_binaries(ctx, dir, props);
 		shape.clean();
@@ -1781,12 +1797,6 @@ find_result find_items(const context &ctx, const find_query &q,
 		const BINARY *recur = recurTag != 0 ? props.get<const BINARY>(recurTag)   : nullptr;
 		const BINARY *eid   = recurTag != 0 ? props.get<const BINARY>(PR_ENTRYID) : nullptr;
 
-		/* Outside the try below, which would skip just this item */
-		if (calView && calBase + calItems.size() >= find_query::max_cal_occurrences) {
-			if (q.cal_expanded != nullptr)
-				*q.cal_expanded = calBase + calItems.size();
-			throw mb_error::ExceededFindCountLimit(E3689);
-		}
 		try {
 			if (recur != nullptr && recur->cb > 0 && eid != nullptr) {
 				/* This is a recurring master. Report its occurrences, not the series. */
@@ -1835,9 +1845,8 @@ find_result find_items(const context &ctx, const find_query &q,
 		return out;
 	}
 
+	checkCal();
 	size_t total = calItems.size();
-	if (q.cal_expanded != nullptr)
-		*q.cal_expanded = calBase + total;
 	/* Occurrences are produced per series, so order by start. */
 	std::stable_sort(calItems.begin(), calItems.end(),
 		[](const auto &a, const auto &b) { return a.first < b.first; });

@@ -55,6 +55,7 @@ using namespace gromox::wsbase::Structures;
  * often passing; clients such as Quatrelle try a transient error again,
  * and drop the change on ErrorInternalServerError.
  *
+ * @param      ctx        Request context, for the log
  * @param      op         Operation, for the log
  * @param      err        Failure
  * @param      transient  False when the element may have taken effect
@@ -63,9 +64,10 @@ using namespace gromox::wsbase::Structures;
  *
  * @return     Error for the response message of the element
  */
-mb_error storeFailure(const char *op, const DispatchError &err, bool transient)
+mb_error storeFailure(const context &ctx, const char *op,
+    const DispatchError &err, bool transient)
 {
-	mlog(LV_ERR, "ews: %s: %s", op, err.what());
+	mlog(LV_ERR, "%s: %s: %s", ctx.be().tag, op, err.what());
 	return transient ? mb_error::InternalServerTransientError(err.what()) :
 	       mb_error::InternalServerError(err.what());
 }
@@ -633,7 +635,7 @@ mCreateFolderResponse execute(mCreateFolderRequest &&request, const context &ctx
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("CreateFolder", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "CreateFolder", err));
 	}
 
 	return data;
@@ -1166,7 +1168,7 @@ mCreateItemResponse execute(mCreateItemRequest &&request, const context &ctx)
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("CreateItem", err, false));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "CreateItem", err, false));
 	}
 	return data;
 }
@@ -1242,12 +1244,12 @@ mCreateAttachmentResponse execute(mCreateAttachmentRequest &&request, const cont
 		} catch (const mb_error &err) {
 			data.ResponseMessages.emplace_back(err);
 		} catch (const DispatchError &err) {
-			data.ResponseMessages.emplace_back(storeFailure("CreateAttachment", err));
+			data.ResponseMessages.emplace_back(storeFailure(ctx, "CreateAttachment", err));
 		}
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("CreateAttachment", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "CreateAttachment", err));
 	}
 
 	return data;
@@ -1312,7 +1314,7 @@ mDeleteAttachmentResponse execute(mDeleteAttachmentRequest &&request, const cont
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("DeleteAttachment", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "DeleteAttachment", err));
 	}
 
 	return data;
@@ -1373,7 +1375,7 @@ mDeleteFolderResponse execute(mDeleteFolderRequest &&request, const context &ctx
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("DeleteFolder", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "DeleteFolder", err));
 	}
 
 	return data;
@@ -1454,7 +1456,7 @@ mDeleteItemResponse execute(mDeleteItemRequest &&request, const context &ctx)
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("DeleteItem", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "DeleteItem", err));
 	}
 
 	return data;
@@ -1492,7 +1494,7 @@ mEmptyFolderResponse execute(mEmptyFolderRequest &&request, const context &ctx)
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("EmptyFolder", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "EmptyFolder", err));
 	}
 
 	return data;
@@ -1892,7 +1894,7 @@ mGetAttachmentResponse execute(mGetAttachmentRequest &&request, const context &c
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("GetAttachment", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "GetAttachment", err));
 	}
 
 	return data;
@@ -1933,7 +1935,7 @@ mGetFolderResponse execute(mGetFolderRequest &&request, const context &ctx)
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("GetFolder", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "GetFolder", err));
 	}
 
 	return data;
@@ -2867,7 +2869,7 @@ sMoveCopyFolderResponse execute(const mBaseMoveCopyFolder &request, const contex
 	} catch (const mb_error &err) {
 		std::visit([&](auto& d){d.ResponseMessages.emplace_back(err);}, data);
 	} catch (const DispatchError &err) {
-		std::visit([&](auto& d){d.ResponseMessages.emplace_back(storeFailure(request.copy ? "CopyFolder" : "MoveFolder", err));}, data);
+		std::visit([&](auto& d){d.ResponseMessages.emplace_back(storeFailure(ctx, request.copy ? "CopyFolder" : "MoveFolder", err));}, data);
 	}
 
 	return data;
@@ -2927,7 +2929,7 @@ sMoveCopyItemResponse execute(const mBaseMoveCopyItem &request, const context &c
 	} catch (const mb_error &err) {
 		std::visit([&](auto& d){d.ResponseMessages.emplace_back(err);}, data);
 	} catch (const DispatchError &err) {
-		std::visit([&](auto& d){d.ResponseMessages.emplace_back(storeFailure(request.copy ? "CopyItem" : "MoveItem", err));}, data);
+		std::visit([&](auto& d){d.ResponseMessages.emplace_back(storeFailure(ctx, request.copy ? "CopyItem" : "MoveItem", err));}, data);
 	}
 
 	return data;
@@ -3373,7 +3375,7 @@ mSendItemResponse execute(mSendItemRequest &&request, const context &ctx)
 	} catch (const mb_error &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("SendItem", err, false));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "SendItem", err, false));
 	}
 
 	return data;

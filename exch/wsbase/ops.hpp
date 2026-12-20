@@ -135,7 +135,7 @@ extern GX_EXPORT sync_page sync_items(const context &, const Structures::sFolder
 extern GX_EXPORT void widen_addr(RESTRICTION &, const char *field_uri, const Structures::sGetEssdn &);
 
 static constexpr uint32_t fbRights = frightsFreeBusySimple | frightsFreeBusyDetailed;
-extern GX_EXPORT Exceptions::mb_error storeFailure(const char *, const Exceptions::DispatchError &, bool transient = true);
+extern GX_EXPORT Exceptions::mb_error storeFailure(const context &, const char *, const Exceptions::DispatchError &, bool transient = true);
 /* Rights that let a reader read some properties of the items in a folder */
 static constexpr uint32_t itemReadRights = frightsReadAny | fbRights;
 

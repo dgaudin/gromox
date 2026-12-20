@@ -217,7 +217,7 @@ void process(mConvertIdRequest &&request, XMLElement *response, EWSContext &ctx)
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("ConvertId", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "ConvertId", err));
 	}
 
 	data.serialize(response);
@@ -786,7 +786,7 @@ void process(mFindFolderRequest &&request, XMLElement *response, const EWSContex
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("FindFolder", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "FindFolder", err));
 	}
 
 	data.serialize(response);
@@ -892,7 +892,7 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("FindItem", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "FindItem", err));
 	}
 
 	data.serialize(response);
@@ -2095,7 +2095,7 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 		fail(err);
 	} catch (const DispatchError &err) {
 		/* A failed store access, not an HTTP 500 that hides what was done */
-		fail(storeFailure("PerformReminderAction", err));
+		fail(storeFailure(ctx, "PerformReminderAction", err));
 	}
 	data.serialize(response);
 }
@@ -2176,7 +2176,7 @@ void process(mMarkAllItemsAsReadRequest &&request, XMLElement *response,
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("MarkAllItemsAsRead", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "MarkAllItemsAsRead", err));
 	}
 	data.serialize(response);
 }
@@ -2243,7 +2243,7 @@ void process(mMarkAsJunkRequest &&request, XMLElement *response, const EWSContex
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("MarkAsJunk", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "MarkAsJunk", err));
 	}
 
 	data.serialize(response);
@@ -2623,7 +2623,7 @@ void process(mUpdateFolderRequest &&request, XMLElement *response, const EWSCont
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("UpdateFolder", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "UpdateFolder", err));
 	}
 
 	data.serialize(response);
@@ -3495,7 +3495,7 @@ void process(mUpdateItemRequest &&request, XMLElement *response, const EWSContex
 	} catch (const EWSError &err) {
 		data.ResponseMessages.emplace_back(err);
 	} catch (const DispatchError &err) {
-		data.ResponseMessages.emplace_back(storeFailure("UpdateItem", err));
+		data.ResponseMessages.emplace_back(storeFailure(ctx, "UpdateItem", err));
 	}
 
 	data.serialize(response);

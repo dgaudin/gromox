@@ -222,13 +222,25 @@ static bool recurrencepattern_to_rrule(const ical_component *tzcom,
 	if (by_count && rpat.occurrencecount > 0) {
 		line.append_value("COUNT", fmt::format("{}", rpat.occurrencecount));
 	} else if (rpat.endtype == IDC_RCEV_PAT_ERB_END || by_count) {
-		auto ut = rop_util_rtime_to_unix(rpat.enddate + apr.starttimeoffset);
-		if (ut < start_whole) {
+		/*
+		 * EndDate plus StartTimeOffset is the wall-clock start of the
+		 * last occurrence, in the zone of the series: UNTIL is that
+		 * time in @tzcom, not a UTC time to convert into it.
+		 */
+		auto wall = rop_util_rtime_to_unix(rpat.enddate + apr.starttimeoffset);
+		struct tm tm{};
+		time_t until = wall;
+		if (gmtime_r(&wall, &tm) == nullptr)
+			return false;
+		itime = ical_time{tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+		        tm.tm_hour, tm.tm_min, tm.tm_sec};
+		itime.type = tzcom != nullptr ? itime_type::floating : itime_type::utc;
+		if (!ical_itime_to_utc(tzcom, itime, &until))
+			return false;
+		if (until < start_whole)
 			line.append_value("COUNT", "1");
-		} else {
-			ical_utc_to_datetime(tzcom, ut, &itime);
+		else
 			line.append_value("UNTIL", itime.fmt());
-		}
 	}
 	if (rpat.patterntype == rptWeek) {
 		auto wd = weekday_to_str(rpat.firstdow);

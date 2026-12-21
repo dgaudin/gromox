@@ -1091,6 +1091,54 @@ static int t_sort_exceptions()
 }
 
 /* Blobs whose period or count would give INTERVAL=0 or COUNT=0 */
+/* Last occurrence of a series ending on a date, in a zone with a fixed offset */
+static int t_fb_recur_until_zone()
+{
+	/* Daily 08:00 to 09:00 wall-clock from 2026-11-02 */
+	static constexpr time_t day = 86400, nov2 = 1793577600;
+	APPOINTMENT_RECUR_PAT apr;
+	auto &rp = apr.recur_pat;
+	rp.recurfrequency = IDC_RCEV_PAT_ORB_DAILY;
+	rp.patterntype = rptMinute;
+	rp.period = 1440;
+	rp.endtype = IDC_RCEV_PAT_ERB_END;
+	rp.startdate = rop_util_unix_to_rtime(nov2);
+	apr.starttimeoffset = 480;
+	apr.endtimeoffset = 540;
+	for (const char *ofs : {"-0500", "+0100", "+0000"}) {
+		ical_component tz("VTIMEZONE");
+		tz.append_line("TZID", "fixed");
+		auto &stdc = tz.append_comp("STANDARD");
+		stdc.append_line("TZOFFSETFROM", ofs);
+		stdc.append_line("TZOFFSETTO", ofs);
+		stdc.append_line("DTSTART", "16010101T000000");
+		int west = 0;
+		if (!simple_zone_to_minwest(ofs, &west, nullptr))
+			return EXIT_FAILURE;
+		time_t h8 = nov2 + 8 * 3600 + 60 * west;
+		for (unsigned int last : {0U, 2U}) {
+			rp.enddate = rop_util_unix_to_rtime(nov2 + last * day);
+			std::vector<fb_instance> ev;
+			if (!fb_recur_times(&tz, h8, apr, nov2 - day, nov2 + 7 * day, ev)) {
+				printf("fb_recur: zone %s, EndDate +%u days: not expanded\n", ofs, last);
+				return EXIT_FAILURE;
+			}
+			std::vector<time_t> v, want;
+			for (const auto &e : ev)
+				v.emplace_back(e.start_time);
+			std::sort(v.begin(), v.end());
+			for (unsigned int i = 0; i <= last; ++i)
+				want.emplace_back(h8 + i * day);
+			if (v != want) {
+				printf("fb_recur: zone %s, EndDate +%u days: %zu occurrences\n",
+				       ofs, last, v.size());
+				return EXIT_FAILURE;
+			}
+		}
+	}
+	return EXIT_SUCCESS;
+}
+
 static int t_fb_recur_degenerate()
 {
 	/* Daily 08:00 to 09:00 UTC from 2026-11-02 */
@@ -1765,7 +1813,7 @@ static int runner()
 		t_cmp_binary, t_cmp_guid, t_cmp_svreid, t_cmp_icaltime,
 		t_wildcard, t_utf8_prefix, t_eidcvt, t_cvidx, t_fwd_notif_rcpt, t_bin2cstr, t_log_escape,
 		t_string, t_midstr, t_unfold, t_time, t_tzdef, t_floating_dt, t_essdn, t_fb_recur,
-		t_fb_recur_degenerate, t_sort_exceptions, t_fb_merged, t_yearly_period, t_yearly_export,
+		t_fb_recur_degenerate, t_fb_recur_until_zone, t_sort_exceptions, t_fb_merged, t_yearly_period, t_yearly_export,
 		t_utf8_fold, t_res_content_words, t_res_content_unicode,
 		t_res_mvprop, t_srchkey_words, t_array_growth, t_rfc822_years, t_stream_skip,
 		t_xml_attrs,

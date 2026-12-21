@@ -2918,6 +2918,38 @@ void context::loadSpecial(const std::string &dir, uint64_t fid, uint64_t mid,
 }
 
 /**
+ * @brief     Fill the attendee lists of a calendar item from its recipients
+ *
+ * Fills the lists that @special asks for, leaving out the organizer.
+ */
+static void fill_attendees(tCalendarItem &calItem, const TARRAY_SET &rcpts,
+    uint64_t special)
+{
+	for (const auto &rcpt : rcpts) {
+		auto recipientType = rcpt.get<const uint32_t>(PR_RECIPIENT_TYPE);
+		if (!recipientType)
+			continue;
+		auto flags = rcpt.get<const uint32_t>(PR_RECIPIENT_FLAGS);
+		if (flags != nullptr && (*flags & recipOrganizer))
+			continue;
+		switch (*recipientType) {
+		case MAPI_TO:
+			if (special & sShape::RequiredAttendees)
+				defaulted(calItem.RequiredAttendees).emplace_back(rcpt);
+			break;
+		case MAPI_CC:
+			if (special & sShape::OptionalAttendees)
+				defaulted(calItem.OptionalAttendees).emplace_back(rcpt);
+			break;
+		case MAPI_BCC:
+			if (special & sShape::Resources)
+				defaulted(calItem.Resources).emplace_back(rcpt);
+			break;
+		}
+	}
+}
+
+/**
  * @brief     Load calendar item attributes not contained in tags
  *
  * @param     dir     Store to load from
@@ -2949,28 +2981,7 @@ void context::loadSpecial(const std::string &dir, uint64_t fid, uint64_t mid,
 			m_be.tag, dir.c_str(), LLU{mid});
 		return;
 	}
-	for (const auto &rcpt : rcpts) {
-		auto recipientType = rcpt.get<const uint32_t>(PR_RECIPIENT_TYPE);
-		if (!recipientType)
-			continue;
-		auto flags = rcpt.get<const uint32_t>(PR_RECIPIENT_FLAGS);
-		if (flags != nullptr && (*flags & recipOrganizer))
-			continue;
-		switch (*recipientType) {
-		case MAPI_TO:
-			if (special & sShape::RequiredAttendees)
-				defaulted(calItem.RequiredAttendees).emplace_back(rcpt);
-			break;
-		case MAPI_CC:
-			if (special & sShape::OptionalAttendees)
-				defaulted(calItem.OptionalAttendees).emplace_back(rcpt);
-			break;
-		case MAPI_BCC:
-			if (special & sShape::Resources)
-				defaulted(calItem.Resources).emplace_back(rcpt);
-			break;
-		}
-	}
+	fill_attendees(calItem, rcpts, special);
 }
 
 /**
@@ -3280,6 +3291,43 @@ void context::loadOccurrenceInstances(const std::string &dir,
 }
 
 /**
+ * @brief      Give an exception the attendees of its embedded message
+ *
+ * The embedded message of an exception has its own recipient table, which
+ * holds the answers to that occurrence (MS-OXOCAL v22.1 §3.1.4.6.2): an
+ * attendee may decline one occurrence of a series it accepted. An
+ * exception without recipients keeps those of the series it was copied
+ * from.
+ *
+ * @param      dir    Store directory
+ * @param      inst   Instance of the embedded message
+ * @param      item   Occurrence built from the series
+ * @param      shape  Requested item shape
+ */
+void context::loadExceptionAttendees(const std::string &dir,
+    const backend::ExmdbInstance &inst, sItem &item, const sShape &shape) const
+{
+	auto special = shape.specials() & sShape::Attendees;
+	auto cal = std::get_if<tCalendarItem>(&item);
+	if (cal == nullptr || special == 0)
+		return;
+	uint16_t count = 0;
+	TARRAY_SET rcpts{};
+	if (!m_be.exmdb.get_message_instance_rcpts_num(dir.c_str(),
+	    inst.instanceId, &count) || count == 0 ||
+	    !m_be.exmdb.get_message_instance_rcpts(dir.c_str(),
+	    inst.instanceId, 0, count, &rcpts) || rcpts.count == 0)
+		return;
+	if (special & sShape::RequiredAttendees)
+		cal->RequiredAttendees.reset();
+	if (special & sShape::OptionalAttendees)
+		cal->OptionalAttendees.reset();
+	if (special & sShape::Resources)
+		cal->Resources.reset();
+	fill_attendees(*cal, rcpts, special);
+}
+
+/**
  * @brief      Build one occurrence of a series
  *
  * @param      dir      Store directory
@@ -3323,6 +3371,7 @@ sItem context::materializeOccurrence(const std::string &dir,
 			throw DispatchError(E3211);
 		sItem item = *s.base;
 		std::visit([&](auto &&it) { updateProps(it, shape, props); }, item);
+		loadExceptionAttendees(dir, *slot->inst, item, shape);
 		stamp(item, Enum::Exception);
 		return item;
 	}

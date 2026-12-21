@@ -245,6 +245,7 @@ class GX_EXPORT context {
 	sOccurrenceSeries loadOccurrenceSeries(const std::string &, uint64_t, uint64_t, Structures::sShape &) const;
 	void loadOccurrenceInstances(const std::string &, sOccurrenceSeries &, Structures::sShape &) const;
 	Structures::sItem materializeOccurrence(const std::string &, sOccurrenceSeries &, uint32_t, Structures::sShape &) const;
+	void loadExceptionAttendees(const std::string &, const backend::ExmdbInstance &, Structures::sItem &, const Structures::sShape &) const;
 
 	Structures::tSubscriptionId subscribe(const std::vector<Structures::sFolderId> &, uint16_t, bool, gromox::time_duration) const;
 

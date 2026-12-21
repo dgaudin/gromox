@@ -148,6 +148,14 @@ static std::optional<ical_component> tz_to_vtimezone(int year,
 	return com;
 }
 
+/*
+ * A blob may carry a period too short for its pattern, or a count of 0 for a
+ * series that ends after a number of occurrences. ical_parse_rrule refuses
+ * INTERVAL and COUNT below 1, and the series would then be missing from
+ * free/busy and from the expanded views. Take the shortest interval, and
+ * end such a series at its EndDate as MS-OXOCAL v22.1 §2.2.1.44.1 sets it,
+ * or after its first occurrence.
+ */
 static bool recurrencepattern_to_rrule(const ical_component *tzcom,
     time_t start_whole, const APPOINTMENT_RECUR_PAT &apr, ical_rrule *irrule)
 {
@@ -158,11 +166,11 @@ static bool recurrencepattern_to_rrule(const ical_component *tzcom,
 	switch (rpat.patterntype) {
 	case rptMinute:
 		line.append_value("FREQ", "DAILY");
-		line.append_value("INTERVAL", fmt::format("{}", rpat.period / 1440));
+		line.append_value("INTERVAL", fmt::format("{}", std::max(rpat.period / 1440, 1U)));
 		break;
 	case rptWeek: {
 		line.append_value("FREQ", "WEEKLY");
-		line.append_value("INTERVAL", fmt::format("{}", rpat.period));
+		line.append_value("INTERVAL", fmt::format("{}", std::max(rpat.period, 1U)));
 		auto &val = line.append_value("BYDAY");
 		for (unsigned int wd = 0; wd < 7; ++wd)
 			if (rpat.pts.weekrecur & (1 << wd))
@@ -176,7 +184,7 @@ static bool recurrencepattern_to_rrule(const ical_component *tzcom,
 		line.append_value("FREQ", monthly ? "MONTHLY" : "YEARLY");
 		if (!monthly)
 			interval /= 12;
-		line.append_value("INTERVAL", fmt::format("{}", interval));
+		line.append_value("INTERVAL", fmt::format("{}", std::max(interval, 1U)));
 		line.append_value("BYMONTHDAY", fmt::format("{}",
 			rpat.pts.dayofmonth == 31 ? -1 : rpat.pts.dayofmonth));//test what happens if making recurrence with day30/31 (rather than lastday)
 		if (monthly)
@@ -192,7 +200,7 @@ static bool recurrencepattern_to_rrule(const ical_component *tzcom,
 		line.append_value("FREQ", monthly ? "MONTHLY" : "YEARLY");
 		if (!monthly)
 			interval /= 12;
-		line.append_value("INTERVAL", fmt::format("{}", interval));
+		line.append_value("INTERVAL", fmt::format("{}", std::max(interval, 1U)));
 		auto &pts = rpat.pts;
 		auto &val = line.append_value("BYDAY");
 		for (unsigned int wd = 0; wd < 7; ++wd)
@@ -209,12 +217,17 @@ static bool recurrencepattern_to_rrule(const ical_component *tzcom,
 	default:
 		return false;
 	}
-	if (rpat.endtype == IDC_RCEV_PAT_ERB_AFTERNOCCUR) {
+	bool by_count = rpat.endtype == IDC_RCEV_PAT_ERB_AFTERNOCCUR;
+	if (by_count && rpat.occurrencecount > 0) {
 		line.append_value("COUNT", fmt::format("{}", rpat.occurrencecount));
-	} else if (rpat.endtype == IDC_RCEV_PAT_ERB_END) {
+	} else if (rpat.endtype == IDC_RCEV_PAT_ERB_END || by_count) {
 		auto ut = rop_util_rtime_to_unix(rpat.enddate + apr.starttimeoffset);
-		ical_utc_to_datetime(tzcom, ut, &itime);
-		line.append_value("UNTIL", itime.fmt());
+		if (by_count && ut < start_whole) {
+			line.append_value("COUNT", "1");
+		} else {
+			ical_utc_to_datetime(tzcom, ut, &itime);
+			line.append_value("UNTIL", itime.fmt());
+		}
 	}
 	if (rpat.patterntype == rptWeek) {
 		auto wd = weekday_to_str(rpat.firstdow);
@@ -225,7 +238,9 @@ static bool recurrencepattern_to_rrule(const ical_component *tzcom,
 	auto err = ical_parse_rrule(tzcom, start_whole, &line.value_list, irrule);
 	if (err == nullptr)
 		return true;
-	mlog(LV_ERR, "%s: RRULE parse: %s", __func__, err);
+	mlog(LV_ERR, "%s: RRULE parse: %s (pattern %u, period %u, end type %xh, count %u)",
+		__func__, err, rpat.patterntype, rpat.period, rpat.endtype,
+		rpat.occurrencecount);
 	return false;
 }
 

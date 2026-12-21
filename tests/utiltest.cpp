@@ -1066,6 +1066,50 @@ static int t_fb_recur()
 	return EXIT_SUCCESS;
 }
 
+/* Blobs whose period or count would give INTERVAL=0 or COUNT=0 */
+static int t_fb_recur_degenerate()
+{
+	/* Daily 08:00 to 09:00 UTC from 2026-11-02 */
+	static constexpr time_t day = 86400, nov2 = 1793577600, h8 = nov2 + 8 * 3600;
+	APPOINTMENT_RECUR_PAT apr;
+	auto &rp = apr.recur_pat;
+	rp.recurfrequency = IDC_RCEV_PAT_ORB_DAILY;
+	rp.patterntype = rptMinute;
+	rp.period = 60;
+	rp.endtype = IDC_RCEV_PAT_ERB_NOEND;
+	rp.startdate = rop_util_unix_to_rtime(nov2);
+	apr.starttimeoffset = 480;
+	apr.endtimeoffset = 540;
+	auto v = fb_starts(apr, h8, nov2, nov2 + 3 * day);
+	if (v != std::vector<time_t>{h8, h8 + day, h8 + 2 * day}) {
+		printf("fb_recur: daily period below a day mishandled\n");
+		return EXIT_FAILURE;
+	}
+
+	/* Weekly on Mondays with period 0, 3 occurrences, count lost */
+	rp.recurfrequency = IDC_RCEV_PAT_ORB_WEEKLY;
+	rp.patterntype = rptWeek;
+	rp.period = 0;
+	rp.pts.weekrecur = 1 << 1;
+	rp.firstdow = 1;
+	rp.endtype = IDC_RCEV_PAT_ERB_AFTERNOCCUR;
+	rp.occurrencecount = 0;
+	rp.enddate = rop_util_unix_to_rtime(nov2 + 14 * day);
+	v = fb_starts(apr, h8, nov2, nov2 + 42 * day);
+	if (v != std::vector<time_t>{h8, h8 + 7 * day, h8 + 14 * day}) {
+		printf("fb_recur: count of 0 not ended at EndDate\n");
+		return EXIT_FAILURE;
+	}
+	/* No usable EndDate either: keep the first occurrence */
+	rp.enddate = 0;
+	v = fb_starts(apr, h8, nov2, nov2 + 42 * day);
+	if (v != std::vector<time_t>{h8}) {
+		printf("fb_recur: count of 0 without EndDate mishandled\n");
+		return EXIT_FAILURE;
+	}
+	return EXIT_SUCCESS;
+}
+
 static int t_fb_merged()
 {
 	/* Six slots of 30 minutes; any other state covers working elsewhere */
@@ -1689,7 +1733,7 @@ static int runner()
 		t_cmp_binary, t_cmp_guid, t_cmp_svreid, t_cmp_icaltime,
 		t_wildcard, t_utf8_prefix, t_eidcvt, t_cvidx, t_fwd_notif_rcpt, t_bin2cstr, t_log_escape,
 		t_string, t_midstr, t_unfold, t_time, t_tzdef, t_floating_dt, t_essdn, t_fb_recur,
-		t_fb_merged, t_yearly_period, t_yearly_export,
+		t_fb_recur_degenerate, t_fb_merged, t_yearly_period, t_yearly_export,
 		t_utf8_fold, t_res_content_words, t_res_content_unicode,
 		t_res_mvprop, t_srchkey_words, t_array_growth, t_rfc822_years, t_stream_skip,
 		t_xml_attrs,

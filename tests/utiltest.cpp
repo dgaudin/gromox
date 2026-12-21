@@ -1066,6 +1066,30 @@ static int t_fb_recur()
 	return EXIT_SUCCESS;
 }
 
+/* Exception pairs stay together, whatever their ExtendedException times */
+static int t_sort_exceptions()
+{
+	APPOINTMENT_RECUR_PAT apr;
+	static constexpr uint32_t starts[] = {300, 100, 200};
+	static constexpr const char *tags[] = {"C", "A", "B"};
+	for (size_t i = 0; i < std::size(starts); ++i) {
+		auto &ei = apr.pexceptioninfo.emplace_back();
+		ei.startdatetime = ei.originalstartdate = starts[i];
+		ei.location = tags[i];
+		auto &ee = apr.pextendedexception.emplace_back();
+		/* As read back from a blob: no times without a subject or location */
+		ee.location = tags[i];
+	}
+	apr.sort_exceptions();
+	for (size_t i = 0; i < std::size(starts); ++i)
+		if (apr.pexceptioninfo[i].location != apr.pextendedexception[i].location ||
+		    apr.pexceptioninfo[i].startdatetime != 100 * (i + 1)) {
+			printf("sort_exceptions: pair %zu split\n", i);
+			return EXIT_FAILURE;
+		}
+	return EXIT_SUCCESS;
+}
+
 /* Blobs whose period or count would give INTERVAL=0 or COUNT=0 */
 static int t_fb_recur_degenerate()
 {
@@ -1733,7 +1757,7 @@ static int runner()
 		t_cmp_binary, t_cmp_guid, t_cmp_svreid, t_cmp_icaltime,
 		t_wildcard, t_utf8_prefix, t_eidcvt, t_cvidx, t_fwd_notif_rcpt, t_bin2cstr, t_log_escape,
 		t_string, t_midstr, t_unfold, t_time, t_tzdef, t_floating_dt, t_essdn, t_fb_recur,
-		t_fb_recur_degenerate, t_fb_merged, t_yearly_period, t_yearly_export,
+		t_fb_recur_degenerate, t_sort_exceptions, t_fb_merged, t_yearly_period, t_yearly_export,
 		t_utf8_fold, t_res_content_words, t_res_content_unicode,
 		t_res_mvprop, t_srchkey_words, t_array_growth, t_rfc822_years, t_stream_skip,
 		t_xml_attrs,

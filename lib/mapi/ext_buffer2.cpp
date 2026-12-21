@@ -493,10 +493,37 @@ void RECURRENCE_PATTERN::sort_mods()
 	std::sort(pmodifiedinstancedates.begin(), pmodifiedinstancedates.end());
 }
 
+/**
+ * Sort the exceptions by start. The ExceptionInfo and ExtendedException
+ * lists pair up by index, and an ExtendedException carries its times only
+ * when its ExceptionInfo overrides the subject or the location (MS-OXOCAL
+ * v22.1 §2.2.1.44.4), so a blob read back has zeros there for the others.
+ * Sort the pairs by the ExceptionInfo start, keeping them together.
+ */
 void APPOINTMENT_RECUR_PAT::sort_exceptions()
 {
-	std::sort(pexceptioninfo.begin(), pexceptioninfo.end());
-	std::sort(pextendedexception.begin(), pextendedexception.end());
+	auto n = pexceptioninfo.size();
+	if (n != pextendedexception.size()) {
+		std::sort(pexceptioninfo.begin(), pexceptioninfo.end());
+		std::sort(pextendedexception.begin(), pextendedexception.end());
+		return;
+	}
+	std::vector<size_t> order(n);
+	for (size_t i = 0; i < n; ++i)
+		order[i] = i;
+	std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+		return pexceptioninfo[a] < pexceptioninfo[b];
+	});
+	std::vector<EXCEPTIONINFO> ei;
+	std::vector<EXTENDEDEXCEPTION> ee;
+	ei.reserve(n);
+	ee.reserve(n);
+	for (auto i : order) {
+		ei.emplace_back(std::move(pexceptioninfo[i]));
+		ee.emplace_back(std::move(pextendedexception[i]));
+	}
+	pexceptioninfo = std::move(ei);
+	pextendedexception = std::move(ee);
 }
 
 static inline bool same_day(uint32_t a, uint32_t b)

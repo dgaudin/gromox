@@ -37,6 +37,7 @@
 #include <gromox/usercvt.hpp>
 #include <gromox/util.hpp>
 #include "exceptions.hpp"
+#include "oof.hpp"
 #include "ops.hpp"
 #include "search.hpp"
 
@@ -2807,6 +2808,120 @@ mGetUserOofSettingsResponse execute(mGetUserOofSettingsRequest &&request, const 
 
 	//Finalize response
 	data.ResponseMessage.success();
+	return data;
+}
+
+/**
+ * Whether two addresses belong to the same organization, like delivery
+ * decides it for its out-of-office replies: -1 if one has no domain.
+ */
+static int oof_same_org(const char *a, const char *b)
+{
+	a = strchr(a, '@');
+	b = strchr(b, '@');
+	if (a == nullptr || b == nullptr)
+		return -1;
+	++a;
+	++b;
+	return strcasecmp(a, b) == 0 ? 1 : mysql_adaptor_check_same_org2(a, b);
+}
+
+/**
+ * Fill the out-of-office tip of the local mailbox @rcpt for @sender. Leave
+ * it disabled for an address that is no local mailbox, or on any failure.
+ */
+static void oof_mail_tip(const context &ctx, const std::string &sender,
+    const std::string &rcpt, tOutOfOfficeMailTip &tip)
+{
+	tip.OofState = "Disabled";
+	tip.OofReply.emplace(std::string{});
+	auto same_org = oof_same_org(sender.c_str(), rcpt.c_str());
+	if (same_org < 0)
+		return;
+	sql_meta_result mres;
+	if (mysql_adaptor_meta(rcpt.c_str(), WANTPRIV_METAONLY, mres) != 0 ||
+	    mres.maildir.empty())
+		return;
+	static constexpr proptag_t oof_tags[] = {
+		PR_EC_OUTOFOFFICE, PR_EC_ALLOW_EXTERNAL, PR_EC_EXTERNAL_AUDIENCE,
+		PR_EC_OUTOFOFFICE_FROM, PR_EC_OUTOFOFFICE_UNTIL,
+		PR_EC_OUTOFOFFICE_MSG, PR_EC_EXTERNAL_REPLY,
+	};
+	TPROPVAL_ARRAY props{};
+	if (!ctx.be().exmdb.autoreply_getprop(mres.maildir.c_str(), CP_UTF8,
+	    {oof_tags, std::size(oof_tags)}, &props))
+		return;
+	oof_settings s;
+	auto v32 = props.get<const uint32_t>(PR_EC_OUTOFOFFICE);
+	s.state = v32 != nullptr ? *v32 : 0;
+	auto from  = props.get<const mapitime_t>(PR_EC_OUTOFOFFICE_FROM);
+	auto until = props.get<const mapitime_t>(PR_EC_OUTOFOFFICE_UNTIL);
+	if (from != nullptr)
+		s.from = rop_util_nttime_to_unix(*from);
+	if (until != nullptr)
+		s.until = rop_util_nttime_to_unix(*until);
+	s.same_org = same_org > 0;
+	auto v8 = props.get<const uint8_t>(PR_EC_ALLOW_EXTERNAL);
+	s.allow_external = v8 != nullptr && *v8 != 0;
+	v8 = props.get<const uint8_t>(PR_EC_EXTERNAL_AUDIENCE);
+	s.known_only = v8 != nullptr && *v8 != 0;
+	if (!s.same_org && s.allow_external && s.known_only) {
+		BOOL found = false;
+		s.sender_known = ctx.be().exmdb.check_contact_address(mres.maildir.c_str(),
+		                 sender.c_str(), &found) && found;
+	}
+	auto t = oof_mail_tip(s, time(nullptr));
+	if (t.state == oof_tip_state::disabled)
+		return;
+	if (t.state == oof_tip_state::enabled) {
+		tip.OofState = "Enabled";
+	} else {
+		tip.OofState = "Scheduled";
+		auto &d = tip.Duration.emplace();
+		d.StartTime = rop_util_nttime_to_unix2(*from);
+		d.EndTime   = rop_util_nttime_to_unix2(*until);
+	}
+	auto reply = props.get<const char>(t.external ? PR_EC_EXTERNAL_REPLY : PR_EC_OUTOFOFFICE_MSG);
+	tip.OofReply.emplace(std::string(znul(reply)));
+}
+
+/**
+ * @brief      Process GetMailTipsRequest
+ *
+ * Gives the out-of-office state and reply of each recipient that is a
+ * local mailbox, as the sender would get it; other mail tips are not
+ * provided.
+ */
+mGetMailTipsResponse execute(mGetMailTipsRequest &&request, const context &ctx)
+{
+	std::string sender = ctx.auth_info().username;
+	try {
+		ctx.normalize(request.SendingAs);
+		if (request.SendingAs.addressable())
+			sender = *request.SendingAs.EmailAddress;
+	} catch (const DispatchError &) {
+		/* answer for the authenticated user */
+	}
+
+	mGetMailTipsResponse data;
+	data.ResponseMessages.reserve(request.Recipients.size());
+	for (auto &recipient : request.Recipients) {
+		auto &msg = data.ResponseMessages.emplace_back();
+		auto &tips = msg.MailTips.emplace();
+		std::string rcpt;
+		try {
+			ctx.normalize(recipient);
+			if (recipient.addressable())
+				rcpt = *recipient.EmailAddress;
+		} catch (const DispatchError &) {
+			/* not an address of ours: no tip */
+		}
+		tips.RecipientAddress = std::move(recipient);
+		tips.RecipientAddress.Name.emplace("");
+		oof_mail_tip(ctx, sender, rcpt, tips.OutOfOffice.emplace());
+		msg.success();
+	}
+	data.success();
 	return data;
 }
 

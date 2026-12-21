@@ -1038,39 +1038,10 @@ void process(mUpdateInboxRulesRequest &&request, XMLElement *response, const EWS
 	execute(std::move(request), ctx).serialize(response);
 }
 
-/**
- * @brief      Process GetMailTipsRequest
- *
- * Provides the functionality of GetMailTips
- *
- * In its current state it does nothing more than echoing back the recipient list.
- *
- * @todo       This function lacks most of its functionality and is practically worthless.
- *
- * @param      request   Request data
- * @param      response  XMLElement to store response in
- * @param      ctx       Request context
- */
-void process(mGetMailTipsRequest &&request, XMLElement *response, const EWSContext&)
+void process(mGetMailTipsRequest &&request, XMLElement *response, const EWSContext &ctx)
 {
 	response->SetName("m:GetMailTipsResponse");
-
-	mGetMailTipsResponse data;
-	data.ResponseMessages.reserve(request.Recipients.size());
-
-	for (auto &recipient : request.Recipients) {
-		mMailTipsResponseMessageType& mailTipsResponseMessage = data.ResponseMessages.emplace_back();
-		tMailTips& mailTips = mailTipsResponseMessage.MailTips.emplace();
-		mailTips.RecipientAddress = std::move(recipient);
-		mailTips.RecipientAddress.Name.emplace("");
-		auto &oof = mailTips.OutOfOffice.emplace();
-		oof.OofState = "Disabled";
-		oof.OofReply.emplace(std::string{});
-		mailTipsResponseMessage.success();
-	}
-
-	data.success();
-	data.serialize(response);
+	execute(std::move(request), ctx).serialize(response);
 }
 
 void process(mGetServerTimeZonesRequest &&request, XMLElement *response, const EWSContext &ctx)

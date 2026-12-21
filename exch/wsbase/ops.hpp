@@ -110,6 +110,7 @@ E(GetAttachment);
 E(GetFolder);
 E(GetInboxRules);
 E(GetItem);
+E(GetMailTips);
 E(GetSearchSuggestions);
 E(GetServerTimeZones);
 E(GetUserAvailability);

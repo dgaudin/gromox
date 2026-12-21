@@ -725,6 +725,7 @@ E(3648, "Id is malformed");
 E(3649, "failed to list the folders to search");
 E(3650, "MaxPreviewLength must not be negative");
 inline std::string E3651(const char *m) { return fmt::format("E-3651: invalid query string: {}", m); }
+inline std::string E3691(const char *v) { return fmt::format("E-3691: invalid calendar:CalendarItemType '{}'", v); }
 E(3652, "changing folder permissions requires owner rights");
 E(3653, "invalid FractionalPageView: Denominator must be positive and Numerator non-negative");
 E(3654, "NumberOfOccurrences must be positive");
@@ -763,6 +764,7 @@ E(3686, "insufficient permissions to send the item out of its folder");
 E(3687, "CalendarView range is wider than allowed (ews_max_calendar_view_span)");
 E(3688, "CalendarView needs both StartDate and EndDate");
 E(3689, "CalendarView would expand more than 65536 occurrences in one request");
+E(3690, "calendar:CalendarItemType can only be compared for equality");
 
 #undef E
 }

@@ -3477,6 +3477,7 @@ class GX_EXPORT tRestriction {
 
 	static void build_andor(RESTRICTION &, const tinyxml2::XMLElement *, const sGetNameId &, const sGetEssdn &);
 	static void build_compare(RESTRICTION &, const tinyxml2::XMLElement *, relop, const sGetNameId &);
+	static bool build_item_type(RESTRICTION &, const tinyxml2::XMLElement *, relop, const sGetNameId &);
 	static void build_contains(RESTRICTION &, const tinyxml2::XMLElement *, const sGetNameId &);
 	static void build_excludes(RESTRICTION &, const tinyxml2::XMLElement *, const sGetNameId &);
 	static void build_exists(RESTRICTION &, const tinyxml2::XMLElement *, const sGetNameId &);

@@ -7,11 +7,13 @@
  * Updates fields, restrictions and extended properties that are read from, or
  * written to, XML elements.
  */
+#include <algorithm>
 #include <cstring>
 #include <exception>
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 #include <tinyxml2.h>
 #include <libHX/string.h>
 #include <gromox/ext_buffer.hpp>
@@ -584,9 +586,102 @@ void tRestriction::build_andor(RESTRICTION &dst, const tinyxml2::XMLElement *src
 		deserialize(*res++, child, getId, getEssdn);
 }
 
+/**
+ * @brief      Compare calendar:CalendarItemType with a constant
+ *
+ * CalendarItemType is no property of its own: tCalendarItem derives it from
+ * the recurrence blob, PidLidExceptionReplaceTime and PidLidRecurring.
+ * Translate the comparison by the same rules, as the field otherwise maps to
+ * the recurrence blob and its value would be taken for base64.
+ *
+ * @return     Whether @src compares CalendarItemType with a constant
+ */
+bool tRestriction::build_item_type(RESTRICTION &dst,
+    const tinyxml2::XMLElement *src, relop op, const sGetNameId &getId)
+{
+	auto uri = src->FirstChildElement("FieldURI");
+	auto field = uri != nullptr ? uri->Attribute("FieldURI") : nullptr;
+	if (field == nullptr || strcmp(field, "calendar:CalendarItemType") != 0)
+		return false;
+	auto cmptarget = src->FirstChildElement("FieldURIOrConstant");
+	auto constant = cmptarget != nullptr ?
+	                cmptarget->FirstChildElement("Constant") : nullptr;
+	auto value = constant != nullptr ? constant->Attribute("Value") : nullptr;
+	if (value == nullptr)
+		return false;
+	if (op != relop::eq && op != relop::ne)
+		throw EWSError::InvalidRestriction(E3690);
+	Enum::CalendarItemTypeType type;
+	try {
+		type = Enum::CalendarItemTypeType(value);
+	} catch (const EnumError &) {
+		throw EWSError::InvalidRestriction(E3691(value));
+	}
+	auto recur = PROP_TAG(PT_BINARY, getId(NtAppointmentRecur));
+	auto exrt  = PROP_TAG(PT_SYSTIME, getId(NtExceptionReplaceTime));
+	auto rflag = PROP_TAG(PT_BOOLEAN, getId(NtRecurring));
+	auto exist = [](RESTRICTION &r, proptag_t tag, bool present) {
+		RESTRICTION e;
+		e.rt = mapi_rtype::exist;
+		e.exist = EWSContext::construct<RESTRICTION_EXIST>();
+		e.exist->proptag = tag;
+		if (present) {
+			r = e;
+			return;
+		}
+		r.rt = mapi_rtype::r_not;
+		r.xnot = EWSContext::construct<RESTRICTION_NOT>();
+		r.xnot->res = e;
+	};
+	std::vector<RESTRICTION> terms;
+	if (type == Enum::RecurringMaster) {
+		exist(terms.emplace_back(), recur, true);
+	} else {
+		exist(terms.emplace_back(), recur, false);
+		exist(terms.emplace_back(), exrt, type == Enum::Exception);
+	}
+	if (type == Enum::Occurrence || type == Enum::Single) {
+		auto &r = terms.emplace_back();
+		r.rt = mapi_rtype::property;
+		r.prop = EWSContext::construct<RESTRICTION_PROPERTY>();
+		r.prop->relop = type == Enum::Occurrence ? relop::eq : relop::ne;
+		r.prop->proptag = rflag;
+		auto on = EWSContext::alloc<uint8_t>();
+		*on = 1;
+		r.prop->propval = TAGGED_PROPVAL{rflag, on};
+		if (type == Enum::Single) {
+			/* PidLidRecurring may well be absent from a single item */
+			RESTRICTION ne = r, none;
+			exist(none, rflag, false);
+			r.rt = mapi_rtype::r_or;
+			r.andor = EWSContext::construct<RESTRICTION_AND_OR>();
+			r.andor->count = 2;
+			r.andor->pres = EWSContext::alloc<RESTRICTION>(2);
+			r.andor->pres[0] = none;
+			r.andor->pres[1] = ne;
+		}
+	}
+	RESTRICTION all;
+	all.rt = mapi_rtype::r_and;
+	all.andor = EWSContext::construct<RESTRICTION_AND_OR>();
+	all.andor->count = terms.size();
+	all.andor->pres = EWSContext::alloc<RESTRICTION>(terms.size());
+	std::copy(terms.begin(), terms.end(), all.andor->pres);
+	if (op == relop::eq) {
+		dst = all;
+		return true;
+	}
+	dst.rt = mapi_rtype::r_not;
+	dst.xnot = EWSContext::construct<RESTRICTION_NOT>();
+	dst.xnot->res = all;
+	return true;
+}
+
 void tRestriction::build_compare(RESTRICTION &dst,
     const tinyxml2::XMLElement *src, relop op, const sGetNameId &getId)
 {
+	if (build_item_type(dst, src, op, getId))
+		return;
 	auto tag = getTag(src, getId);
 	const tinyxml2::XMLElement *cmptarget = src->FirstChildElement("FieldURIOrConstant");
 	if (!cmptarget)

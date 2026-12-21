@@ -61,3 +61,10 @@ le spec effectivement utilisé sur cette branche.
   `ff7e5f614782ec9bb9ab5179546881e4e824a38d73da6e37f2646e10559ea906`.
   RPM `gromox-3.15-2.dgaudin.el10.x86_64.rpm` sha256
   `4b082b9565c69b07189ce8c2b8b4b63c21fcd9c766485a02bbcee49fe1e45d06`. `%check` : 17/17.
+- 3.15-3.dgaudin (2026-12-21) : seule la ligne `Release` change (3.dgaudin). Sources :
+  `git archive` de `31908a9be` (branche `fixes-3.15-3`, correctifs des défauts vus avec
+  Quatrelle : réponse à une seule occurrence, GetMailTips, ImAddress2/3, récurrences à
+  intervalle ou compte nul), archive sha256
+  `ee71ee355a055dd4bd8a59b38cbe70bc0c3163d63a49ec660139ee00f90b8489`.
+  RPM `gromox-3.15-3.dgaudin.el10.x86_64.rpm` sha256
+  `5a1bbfbe542a28bd05c677cbe8921e1dab3430215b1806c507c2bbd1d24cdcf1`. `%check` : 18/18.

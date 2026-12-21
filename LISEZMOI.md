@@ -55,3 +55,9 @@ le spec effectivement utilisé sur cette branche.
   sha256 `d17d4ec7adde1f9b55d9130d1b88487fd1a26bec73fbb4e30502520cc176d006`.
   RPM `gromox-3.15-1.dgaudin.el10.x86_64.rpm` sha256
   `e86cc98c621c727d7fe88c3411896d79921d80baf2419481deab4b835d410742`. `%check` : 17/17.
+- 3.15-2.dgaudin (2026-12-21) : seule la ligne `Release` change (2.dgaudin). Sources :
+  `git archive` de `2741960df` (`master`, avec les corrections issues de la relecture
+  de la fusion 3.15), archive sha256
+  `ff7e5f614782ec9bb9ab5179546881e4e824a38d73da6e37f2646e10559ea906`.
+  RPM `gromox-3.15-2.dgaudin.el10.x86_64.rpm` sha256
+  `4b082b9565c69b07189ce8c2b8b4b63c21fcd9c766485a02bbcee49fe1e45d06`. `%check` : 17/17.

@@ -68,3 +68,10 @@ le spec effectivement utilisé sur cette branche.
   `ee71ee355a055dd4bd8a59b38cbe70bc0c3163d63a49ec660139ee00f90b8489`.
   RPM `gromox-3.15-3.dgaudin.el10.x86_64.rpm` sha256
   `5a1bbfbe542a28bd05c677cbe8921e1dab3430215b1806c507c2bbd1d24cdcf1`. `%check` : 18/18.
+- 3.15-4.dgaudin (2026-12-21) : seule la ligne `Release` change (4.dgaudin). Sources :
+  `git archive` de `d7a12c32c` (`master`, branche `fixes-3.15-4` : réponses par
+  occurrence visibles dans EWS, plafond de GetMailTips, séries finissant avant leur
+  début ou à l'ouest d'UTC, restriction sur CalendarItemType), archive sha256
+  `8489639f90dff13b1086052ea3b23e0060c7d28994161c700f9f030259a469a2`.
+  RPM `gromox-3.15-4.dgaudin.el10.x86_64.rpm` sha256
+  `018d721587d60d2eb40b7dc0bca604d8731b440e49b646f1125fb283e26a5c05`. `%check` : 18/18.

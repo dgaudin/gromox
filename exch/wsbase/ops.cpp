@@ -2894,11 +2894,17 @@ static void oof_mail_tip(const context &ctx, const std::string &sender,
  */
 mGetMailTipsResponse execute(mGetMailTipsRequest &&request, const context &ctx)
 {
+	/*
+	 * The reply depends on who asks: take SendingAs only if the user
+	 * may send as that address, as for sending itself.
+	 */
 	std::string sender = ctx.auth_info().username;
 	try {
 		ctx.normalize(request.SendingAs);
-		if (request.SendingAs.addressable())
+		if (request.SendingAs.addressable()) {
+			ctx.validate_sendas_perms(*request.SendingAs.EmailAddress);
 			sender = *request.SendingAs.EmailAddress;
+		}
 	} catch (const DispatchError &) {
 		/* answer for the authenticated user */
 	}

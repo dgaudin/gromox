@@ -12,7 +12,8 @@ namespace gromox::wsbase {
  * Out-of-office settings of a mailbox, as autoreply_getprop gives them,
  * and what is known of the sender asking about it.
  *
- * @state:        PR_EC_OUTOFOFFICE: 0 off, 1 on, 2 on between @from and @until
+ * @state:        PR_EC_OUTOFOFFICE: 0 off, 1 on, 2 (or more) on between
+ *                @from and @until, like autoreply_make_oofstate reads it
  * @from/@until:  PR_EC_OUTOFOFFICE_FROM/UNTIL in Unix time
  * @same_org:     the sender is in the organization of the mailbox
  * @allow_external: PR_EC_ALLOW_EXTERNAL
@@ -43,7 +44,7 @@ inline oof_tip oof_mail_tip(const oof_settings &s, time_t now)
 	oof_tip t;
 	if (s.state == 1)
 		t.state = oof_tip_state::enabled;
-	else if (s.state == 2 && s.from && s.until && *s.from <= now && now < *s.until)
+	else if (s.state >= 2 && s.from && s.until && *s.from <= now && now < *s.until)
 		t.state = oof_tip_state::scheduled;
 	else
 		return t;

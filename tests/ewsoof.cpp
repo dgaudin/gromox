@@ -31,8 +31,11 @@ static int t_state()
 	CHECK(oof_mail_tip(s, now).state == S::disabled);
 	s.until.reset();
 	CHECK(oof_mail_tip(s, now).state == S::disabled);
+	/* Delivery reads any state above 1 as scheduled */
 	s.state = 3;
 	CHECK(oof_mail_tip(s, now).state == S::disabled);
+	s.until = now + hour;
+	CHECK(oof_mail_tip(s, now).state == S::scheduled);
 	return EXIT_SUCCESS;
 }
 

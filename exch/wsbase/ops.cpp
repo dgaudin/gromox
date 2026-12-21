@@ -2909,6 +2909,12 @@ mGetMailTipsResponse execute(mGetMailTipsRequest &&request, const context &ctx)
 		/* answer for the authenticated user */
 	}
 
+	/*
+	 * Each tip costs a directory and a store lookup. Like Exchange,
+	 * advertise 100 recipients per request (GetServiceConfiguration) and
+	 * answer those beyond as before, without looking them up.
+	 */
+	size_t lookups = 0;
 	mGetMailTipsResponse data;
 	data.ResponseMessages.reserve(request.Recipients.size());
 	for (auto &recipient : request.Recipients) {
@@ -2924,6 +2930,8 @@ mGetMailTipsResponse execute(mGetMailTipsRequest &&request, const context &ctx)
 		}
 		tips.RecipientAddress = std::move(recipient);
 		tips.RecipientAddress.Name.emplace("");
+		if (lookups++ >= static_cast<size_t>(tMailTipsServiceConfiguration::max_recipients))
+			rcpt.clear();
 		oof_mail_tip(ctx, sender, rcpt, tips.OutOfOffice.emplace());
 		msg.success();
 	}

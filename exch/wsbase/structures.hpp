@@ -3329,7 +3329,8 @@ struct GX_EXPORT tMailTipsServiceConfiguration {
 	void serialize(tinyxml2::XMLElement *) const;
 
 	std::vector<tSmtpDomain> InternalDomains;
-	int32_t MaxRecipientsPerGetMailTipsRequest = INT32_MAX;
+	static constexpr int32_t max_recipients = 100;
+	int32_t MaxRecipientsPerGetMailTipsRequest = max_recipients;
 	int32_t MaxMessageSize = INT32_MAX;
 	int32_t LargeAudienceThreshold = INT32_MAX;
 	int32_t LargeAudienceCap = INT32_MAX;

@@ -1265,7 +1265,7 @@ struct GX_EXPORT tIndexedFieldURI {
 	using UIKey = std::pair<std::string, std::string>;
 	//Types.xsd:988
 	static std::array<std::pair<UIKey, proptag_t>, 29> tagMap;
-	static std::array<std::pair<UIKey, std::pair<PROPERTY_NAME, proptype_t>>, 27> nameMap;
+	static std::array<std::pair<UIKey, std::pair<PROPERTY_NAME, proptype_t>>, 26> nameMap;
 };
 
 /**

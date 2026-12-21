@@ -3494,8 +3494,62 @@ static ec_error_t mr_do_request(rxparam &par, std::span<const propid_t> propids,
 }
 
 /**
+ * Set the track status of @responder in the recipient table @rcpts.
+ * Returns whether the responder is among the recipients.
+ */
+static bool mr_set_trackstatus(TARRAY_SET *rcpts, const char *responder,
+    uint32_t status, uint64_t nt_time)
+{
+	if (rcpts == nullptr)
+		return false;
+	for (auto &rcpt : *rcpts) {
+		auto smtp = rcpt.get<const char>(PR_SMTP_ADDRESS);
+		if (smtp == nullptr) {
+			auto atype = rcpt.get<const char>(PR_ADDRTYPE);
+			if (atype != nullptr && strcasecmp(atype, "SMTP") == 0)
+				smtp = rcpt.get<const char>(PR_EMAIL_ADDRESS);
+		}
+		if (smtp == nullptr || strcasecmp(smtp, responder) != 0)
+			continue;
+		rcpt.set(PR_RECIPIENT_TRACKSTATUS, &status);
+		rcpt.set(PR_RECIPIENT_TRACKSTATUS_TIME, &nt_time);
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Record the answer of @responder on the calendar item @cal_mid itself.
+ */
+static ec_error_t mr_track_item(rxparam &par, eid_t cal_fid, eid_t cal_mid,
+    const char *responder, uint32_t status, uint64_t nt_time)
+{
+	MESSAGE_CONTENT *cal_raw = nullptr;
+	if (!exmdb_client->read_message(par.cur.dirc(), nullptr, CP_ACP,
+	    cal_mid, &cal_raw) || cal_raw == nullptr)
+		return ecSuccess;
+	message_content_ptr cal_ctnt(cal_raw->dup());
+	if (cal_ctnt == nullptr)
+		return ecServerOOM;
+	if (!mr_set_trackstatus(cal_ctnt->children.prcpts, responder, status, nt_time)) {
+		mlog(LV_DEBUG, "mr_do_response: recipient %s not found on calendar item", responder);
+		return ecSuccess;
+	}
+	return mr_rewrite_cal_item(par, cal_fid, cal_mid, *cal_ctnt);
+}
+
+static ec_error_t mr_track_occurrence(rxparam &, std::span<const propid_t>,
+	eid_t cal_fid, eid_t cal_mid, uint32_t basedate, const char *responder,
+	uint32_t status, uint64_t nt_time);
+
+/**
  * Process an incoming meeting response (Resp.Pos/Tent/Neg) by updating the
  * matching recipient's track status on the organizer's calendar item.
+ *
+ * A response to one occurrence of a series carries the instance date in its
+ * GlobalObjectId. It goes to a standalone item entered for that instance,
+ * else to the exception of the series for it, which is made if there is
+ * none yet. The series keeps the responder's answer to the whole series.
  */
 static ec_error_t mr_do_response(rxparam &par, std::span<const propid_t> propids)
 {
@@ -3525,76 +3579,48 @@ static ec_error_t mr_do_response(rxparam &par, std::span<const propid_t> propids
 		return ecSuccess;
 	}
 
-	/* Look up calendar item by CleanGlobalObjectId */
+	/* Look up calendar items by CleanGlobalObjectId */
 	auto cgoid_tag = PROP_TAG(PT_BINARY, propids[l_cleangoid]);
+	auto goid_tag  = PROP_TAG(PT_BINARY, propids[l_goid]);
+	auto seq_tag   = PROP_TAG(PT_LONG, propids[l_appt_seq]);
 	auto cgoid = rsp_prop.get<const BINARY>(cgoid_tag);
 	if (cgoid == nullptr || cgoid->cb == 0) {
 		mlog(LV_WARN, "mr_do_response: no CleanGlobalObjectId on response");
 		return ecSuccess;
 	}
-
 	eid_t cal_fid(1, PRIVATE_FID_CALENDAR);
-	const RESTRICTION_PROPERTY rprop = {RELOP_EQ, cgoid_tag, {cgoid_tag, deconst(cgoid)}};
-	const RESTRICTION rst = {RES_PROPERTY, {deconst(&rprop)}};
-	uint32_t table_id = 0, row_count = 0;
-	if (!exmdb_client->load_content_table(par.cur.dirc(), CP_ACP,
-	    cal_fid, nullptr, TABLE_FLAG_NONOTIFICATIONS,
-	    &rst, nullptr, &table_id, &row_count))
-		return ecRpcFailed;
-	auto cl_tbl = HX::make_scope_exit([&]() {
-		exmdb_client->unload_table(par.cur.dirc(), table_id);
-	});
-	if (row_count == 0) {
+	std::vector<mr_calitem> items;
+	auto err = mr_find_cal_items(par, cgoid_tag, cgoid, seq_tag, goid_tag, items);
+	if (err != ecSuccess)
+		return err;
+	if (items.empty()) {
 		mlog(LV_DEBUG, "mr_do_response: no matching calendar item for response from %s", responder);
 		return ecSuccess;
 	}
-	static constexpr proptag_t mid_tag = PidTagMid;
-	TARRAY_SET rows{};
-	if (!exmdb_client->query_table(par.cur.dirc(), nullptr, CP_ACP,
-	    table_id, {&mid_tag, 1}, 0, 1, &rows))
-		return ecRpcFailed;
-	if (rows.count == 0 || rows.pparray[0] == nullptr)
-		return ecSuccess;
-	auto cal_mid_p = rows.pparray[0]->get<const uint64_t>(PidTagMid);
-	if (cal_mid_p == nullptr)
-		return ecSuccess;
-	auto cal_mid = *cal_mid_p;
+	/* The series or single meeting, not a standalone occurrence item */
+	auto master = std::find_if(items.cbegin(), items.cend(),
+	              [](const mr_calitem &e) { return !e.dated; });
+	auto nt_time = rop_util_current_nttime();
+	auto goid = rsp_prop.get<const BINARY>(goid_tag);
+	auto basedate = mr_goid_instancedate(goid);
+	if (basedate == 0)
+		return mr_track_item(par, cal_fid, master != items.cend() ?
+		       master->mid : items.front().mid, responder,
+		       track_status, nt_time);
 
-	/* Read the calendar item and duplicate it so we own the memory */
-	MESSAGE_CONTENT *cal_raw = nullptr;
-	if (!exmdb_client->read_message(par.cur.dirc(), nullptr, CP_ACP,
-	    cal_mid, &cal_raw) || cal_raw == nullptr)
-		return ecSuccess;
-	message_content_ptr cal_ctnt(cal_raw->dup());
-	if (cal_ctnt == nullptr)
-		return ecServerOOM;
-
-	/* Find matching recipient by SMTP address and update track status */
-	bool updated = false;
-	if (cal_ctnt->children.prcpts != nullptr) {
-		auto nt_time = rop_util_current_nttime();
-		for (auto &rcpt : *cal_ctnt->children.prcpts) {
-			auto smtp = rcpt.get<const char>(PR_SMTP_ADDRESS);
-			if (smtp == nullptr) {
-				auto atype = rcpt.get<const char>(PR_ADDRTYPE);
-				if (atype != nullptr && strcasecmp(atype, "SMTP") == 0)
-					smtp = rcpt.get<const char>(PR_EMAIL_ADDRESS);
-			}
-			if (smtp == nullptr || strcasecmp(smtp, responder) != 0)
-				continue;
-			rcpt.set(PR_RECIPIENT_TRACKSTATUS, &track_status);
-			rcpt.set(PR_RECIPIENT_TRACKSTATUS_TIME, &nt_time);
-			updated = true;
-			break;
-		}
-	}
-	if (!updated) {
-		mlog(LV_DEBUG, "mr_do_response: recipient %s not found on calendar item", responder);
+	std::vector<mr_calitem> own;
+	err = mr_find_cal_items(par, goid_tag, goid, seq_tag, goid_tag, own);
+	if (err != ecSuccess)
+		return err;
+	if (!own.empty())
+		return mr_track_item(par, cal_fid, own.front().mid, responder,
+		       track_status, nt_time);
+	if (master == items.cend()) {
+		mlog(LV_DEBUG, "mr_do_response: no series for the occurrence response from %s", responder);
 		return ecSuccess;
 	}
-
-	/* Write back the modified calendar item */
-	return mr_rewrite_cal_item(par, cal_fid, cal_mid, *cal_ctnt);
+	return mr_track_occurrence(par, propids, cal_fid, master->mid, basedate,
+	       responder, track_status, nt_time);
 }
 
 static std::string mr_cancel_subject(const char *pfx, const char *subj);
@@ -3786,9 +3812,10 @@ static ec_error_t mr_cancel_embedded(message_content &emb,
 
 /**
  * Build the Exception Attachment object of MS-OXOCAL v22.1 §3.1.4.6.2 for
- * an instance that has none yet, with the embedded message already flagged
- * cancelled. The instance is described by its local-as-UTC rtimes
- * @lstart/@lend and its UTC equivalents @ustart/@uend.
+ * an instance that has none yet, with the embedded message flagged
+ * cancelled when there is a subject prefix @pfx. The instance is described
+ * by its local-as-UTC rtimes @lstart/@lend and its UTC equivalents
+ * @ustart/@uend.
  */
 static ec_error_t mr_make_exception(const message_content &master,
     std::span<const propid_t> propids, std::span<const propid_t> xids,
@@ -3829,9 +3856,11 @@ static ec_error_t mr_make_exception(const message_content &master,
 	    (err = props.set(cend_tag, &uend)) != ecSuccess ||
 	    (err = props.set(exrt_tag, &ustart)) != ecSuccess)
 		return err;
-	err = mr_cancel_embedded(*emb, propids, ns.c_str(), pfx);
-	if (err != ecSuccess)
-		return err;
+	if (pfx != nullptr) {
+		err = mr_cancel_embedded(*emb, propids, ns.c_str(), pfx);
+		if (err != ecSuccess)
+			return err;
+	}
 
 	attachment_content_ptr at(attachment_content_init());
 	if (at == nullptr)
@@ -3842,7 +3871,7 @@ static ec_error_t mr_make_exception(const message_content &master,
 	uint64_t xstart = rop_util_rtime_to_nttime(lstart);
 	uint64_t xend   = rop_util_rtime_to_nttime(lend);
 	BINARY v_enc{};
-	auto dispname = mr_cancel_subject(pfx, ns.c_str());
+	auto dispname = pfx != nullptr ? mr_cancel_subject(pfx, ns.c_str()) : ns;
 	if ((err = ap.set(PR_ATTACH_METHOD, &v_method)) != ecSuccess ||
 	    (err = ap.set(PR_ATTACHMENT_FLAGS, &v_afl)) != ecSuccess ||
 	    (err = ap.set(PR_ATTACHMENT_HIDDEN, &v_true)) != ecSuccess ||
@@ -3905,6 +3934,195 @@ static uint32_t mr_occ_basedate(const TPROPVAL_ARRAY &rq, proptag_t xrt_tag,
 	    lstart - mr_series_offset(props, propids, apr, lstart) != t)
 		return basedate;
 	return day;
+}
+
+/**
+ * Whether the series @apr has an occurrence that is neither deleted nor an
+ * exception on the day of the local-as-UTC rtime @basedate.
+ */
+static bool mr_series_has_instance(const APPOINTMENT_RECUR_PAT &apr, uint32_t basedate)
+{
+	time_t day = rop_util_rtime_to_unix(basedate / 1440 * 1440);
+	time_t first = rop_util_rtime_to_unix(apr.recur_pat.startdate + apr.starttimeoffset);
+	std::vector<fb_instance> ev;
+	/* All in local time, read as UTC, like the blob */
+	if (!fb_recur_times(nullptr, first, apr, day, day + 86400, ev))
+		return false;
+	return std::any_of(ev.cbegin(), ev.cend(), [&](const fb_instance &e) {
+		return e.orig_start == 0 && e.start_time / 86400 == day / 86400;
+	});
+}
+
+/**
+ * Record the answer of @responder to one occurrence of the organizer's
+ * series @cal_mid in the exception for that occurrence, as the EXC Calendar
+ * Attendant does. An occurrence without an exception gets one, with the
+ * recipients of the series. The series itself does not change.
+ */
+static ec_error_t mr_track_occurrence(rxparam &par, std::span<const propid_t> propids,
+    eid_t cal_fid, eid_t cal_mid, uint32_t basedate, const char *responder,
+    uint32_t status, uint64_t nt_time) try
+{
+	message_content *cal_raw = nullptr;
+	if (!exmdb_client->read_message(par.cur.dirc(), nullptr, CP_ACP,
+	    cal_mid, &cal_raw) || cal_raw == nullptr)
+		return ecSuccess;
+	message_content_ptr cal_ctnt(cal_raw->dup());
+	if (cal_ctnt == nullptr)
+		return ecServerOOM;
+	auto &props = cal_ctnt->proplist;
+	auto recur_tag = PROP_TAG(PT_BINARY, propids[l_apptrecur]);
+	auto recur_bin = props.get<const BINARY>(recur_tag);
+	if (recur_bin == nullptr) {
+		mlog(LV_DEBUG, "mr_do_response: %s:m%llu: occurrence response from %s "
+			"for an item that is no series", par.cur.dirc(),
+			LLU{cal_mid.gcv()}, responder);
+		return ecSuccess;
+	}
+	EXT_PULL ep;
+	ep.init(recur_bin->pv, recur_bin->cb, nullptr, 0);
+	APPOINTMENT_RECUR_PAT apr{};
+	if (ep.g_apptrecpat(&apr) != pack_result::success ||
+	    apr.pexceptioninfo.size() != apr.pextendedexception.size()) {
+		mlog(LV_WARN, "mr_do_response: %s:m%llu: unparsable recurrence blob",
+			par.cur.dirc(), LLU{cal_mid.gcv()});
+		return ecSuccess;
+	}
+	const PROPERTY_NAME xnames[] = {
+		{MNID_ID, PSETID_Appointment, PidLidExceptionReplaceTime},
+		{MNID_ID, PSETID_Common, PidLidCommonStart},
+		{MNID_ID, PSETID_Common, PidLidCommonEnd},
+	};
+	PROPID_ARRAY xids;
+	if (!exmdb_client->get_named_propids(par.cur.dirc(), TRUE, xnames, &xids) ||
+	    xids.size() != std::size(xnames))
+		return ecRpcFailed;
+	for (auto id : xids)
+		if (id == 0)
+			return ecError;
+	auto exrt_tag = PROP_TAG(PT_SYSTIME, xids[0]);
+	basedate = mr_occ_basedate(par.ctnt->proplist, exrt_tag, props,
+	           propids, apr, basedate) / 1440 * 1440;
+
+	auto &rp = apr.recur_pat;
+	auto day_eq = [](uint32_t a, uint32_t b) { return a / 1440 == b / 1440; };
+	auto exi = ct_index_if(apr.pexceptioninfo,
+	           [&](const EXCEPTIONINFO &e) { return day_eq(e.originalstartdate, basedate); });
+	uint32_t lorig = basedate + apr.starttimeoffset;
+	int64_t uorig = static_cast<int64_t>(lorig) -
+	                mr_series_offset(props, propids, apr, lorig);
+
+	if (exi < apr.pexceptioninfo.size()) {
+		/*
+		 * Find the embedded message by PidLidExceptionReplaceTime of
+		 * MS-OXOCAL v22.1 §3.1.5.1, the one nearest the original
+		 * start and within half a day of it.
+		 */
+		int64_t best_d = 721;
+		message_content *emb = nullptr;
+		if (cal_ctnt->children.pattachments != nullptr)
+			for (auto &at : *cal_ctnt->children.pattachments) {
+				if (at.pembedded == nullptr)
+					continue;
+				auto t = at.pembedded->proplist.get<const uint64_t>(exrt_tag);
+				if (t == nullptr)
+					continue;
+				int64_t d = std::abs(static_cast<int64_t>(rop_util_nttime_to_rtime(*t)) - uorig);
+				if (d < best_d) {
+					best_d = d;
+					emb = at.pembedded;
+				}
+			}
+		if (emb == nullptr) {
+			mlog(LV_WARN, "mr_do_response: %s:m%llu: no embedded message "
+				"for the exception, response from %s not recorded",
+				par.cur.dirc(), LLU{cal_mid.gcv()}, responder);
+			return ecSuccess;
+		}
+		/* An exception without recipients has those of the series */
+		auto mrcpts = cal_ctnt->children.prcpts;
+		if ((emb->children.prcpts == nullptr || emb->children.prcpts->count == 0) &&
+		    mrcpts != nullptr && mrcpts->count > 0) {
+			auto rc = mrcpts->dup();
+			if (rc == nullptr)
+				return ecServerOOM;
+			emb->set_rcpts_internal(rc);
+		}
+		if (!mr_set_trackstatus(emb->children.prcpts, responder, status, nt_time)) {
+			mlog(LV_DEBUG, "mr_do_response: recipient %s not found on the exception", responder);
+			return ecSuccess;
+		}
+		return mr_rewrite_cal_item(par, cal_fid, cal_mid, *cal_ctnt);
+	}
+
+	/*
+	 * The GlobalObjectId may name the day before or after the instance
+	 * (cf. mr_goid_instancedate), and a response without
+	 * PidLidExceptionReplaceTime keeps it. Do not make an exception for
+	 * a day without an occurrence.
+	 */
+	if (!mr_series_has_instance(apr, basedate)) {
+		mlog(LV_DEBUG, "mr_do_response: %s:m%llu: no occurrence on day %u "
+			"for the response from %s", par.cur.dirc(),
+			LLU{cal_mid.gcv()}, basedate / 1440, responder);
+		return ecSuccess;
+	}
+	uint32_t lstart = lorig, lend = basedate + apr.endtimeoffset;
+	uint64_t ustart = rop_util_rtime_to_nttime(uorig);
+	uint64_t uend   = rop_util_rtime_to_nttime(static_cast<int64_t>(lend) -
+	                  mr_series_offset(props, propids, apr, lend));
+	attachment_content *at = nullptr;
+	auto err = mr_make_exception(*cal_ctnt, propids, xids, lstart, lend,
+	           ustart, uend, nullptr, at);
+	if (err != ecSuccess)
+		return err;
+	attachment_content_ptr atp(at);
+	if (!mr_set_trackstatus(at->pembedded->children.prcpts, responder, status, nt_time)) {
+		mlog(LV_DEBUG, "mr_do_response: recipient %s not found on the series", responder);
+		return ecSuccess;
+	}
+	if (cal_ctnt->children.pattachments == nullptr) {
+		auto al = attachment_list_init();
+		if (al == nullptr)
+			return ecServerOOM;
+		cal_ctnt->set_attachments_internal(al);
+	}
+	if (!cal_ctnt->children.pattachments->append_internal(atp.get()))
+		return ecServerOOM;
+	atp.release();
+	if (!rp.contains_del(basedate)) {
+		rp.pdeletedinstancedates.emplace_back(basedate);
+		rp.sort_dels();
+	}
+	if (!rp.contains_mod(basedate)) {
+		rp.pmodifiedinstancedates.emplace_back(basedate);
+		rp.sort_mods();
+	}
+	auto &ei = apr.pexceptioninfo.emplace_back();
+	ei.startdatetime     = lstart;
+	ei.enddatetime       = lend;
+	/* MS-OXOCAL v22.1 §2.2.1.44.2: the original start, not its day */
+	ei.originalstartdate = lorig;
+	auto &ee = apr.pextendedexception.emplace_back();
+	ee.startdatetime     = lstart;
+	ee.enddatetime       = lend;
+	ee.originalstartdate = lorig;
+	ee.changehighlight.size = sizeof(uint32_t);
+	apr.sort_exceptions();
+
+	EXT_PUSH epu;
+	if (!epu.init(nullptr, 0, EXT_FLAG_UTF16) ||
+	    epu.p_apptrecpat(apr) != pack_result::success)
+		return ecError;
+	BINARY new_bin;
+	new_bin.cb = epu.m_offset;
+	new_bin.pv = epu.m_udata;
+	err = props.set(recur_tag, &new_bin);
+	if (err != ecSuccess)
+		return err;
+	return mr_rewrite_cal_item(par, cal_fid, cal_mid, *cal_ctnt);
+} catch (const std::bad_alloc &) {
+	return ecServerOOM;
 }
 
 /**

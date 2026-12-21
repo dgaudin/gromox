@@ -2920,7 +2920,9 @@ void context::loadSpecial(const std::string &dir, uint64_t fid, uint64_t mid,
 /**
  * @brief     Fill the attendee lists of a calendar item from its recipients
  *
- * Fills the lists that @special asks for, leaving out the organizer.
+ * Fills the lists that @special asks for, leaving out the organizer and
+ * the attendees removed from an exception, whose rows the exception keeps
+ * with recipExceptionalDeleted in PidTagRecipientFlags (MS-OXOCAL).
  */
 static void fill_attendees(tCalendarItem &calItem, const TARRAY_SET &rcpts,
     uint64_t special)
@@ -2930,7 +2932,8 @@ static void fill_attendees(tCalendarItem &calItem, const TARRAY_SET &rcpts,
 		if (!recipientType)
 			continue;
 		auto flags = rcpt.get<const uint32_t>(PR_RECIPIENT_FLAGS);
-		if (flags != nullptr && (*flags & recipOrganizer))
+		if (flags != nullptr &&
+		    (*flags & (recipOrganizer | recipExceptionalDeleted)))
 			continue;
 		switch (*recipientType) {
 		case MAPI_TO:

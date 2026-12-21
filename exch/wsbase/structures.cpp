@@ -3579,6 +3579,10 @@ void tContact::update(const sShape& shape)
 		PostalAddressIndex.emplace(*postidx);
 	if ((str = shape.get<const char>(NtImAddress1)))
 		defaulted(ImAddresses).emplace_back(str, Enum::ImAddress1);
+	if ((str = shape.get<const char>(NtImAddress2)))
+		defaulted(ImAddresses).emplace_back(str, Enum::ImAddress2);
+	if ((str = shape.get<const char>(NtImAddress3)))
+		defaulted(ImAddresses).emplace_back(str, Enum::ImAddress3);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -4609,6 +4613,8 @@ decltype(tIndexedFieldURI::nameMap) tIndexedFieldURI::nameMap = {{
 	{{"contacts:EmailAddress", "EmailAddress2"}, {NtEmailAddress2, PT_UNICODE}},
 	{{"contacts:EmailAddress", "EmailAddress3"}, {NtEmailAddress3, PT_UNICODE}},
 	{{"contacts:ImAddress", "ImAddress1"}, {NtImAddress1, PT_UNICODE}},
+	{{"contacts:ImAddress", "ImAddress2"}, {NtImAddress2, PT_UNICODE}},
+	{{"contacts:ImAddress", "ImAddress3"}, {NtImAddress3, PT_UNICODE}},
 	{{"contacts:PhysicalAddress:City", "Business"}, {NtBusinessAddressCity, PT_UNICODE}},
 	{{"contacts:PhysicalAddress:City", "Business"}, {NtBusinessAddress, PT_UNICODE}},
 	{{"contacts:PhysicalAddress:City", "Home"}, {NtHomeAddress, PT_UNICODE}},
@@ -4998,6 +5004,8 @@ decltype(tItemResponseShape::namedTagsDefault) tItemResponseShape::namedTagsDefa
 	{&NtEmailAddressType2, PT_UNICODE},
 	{&NtEmailAddressType3, PT_UNICODE},
 	{&NtImAddress1, PT_UNICODE},
+	{&NtImAddress2, PT_UNICODE},
+	{&NtImAddress3, PT_UNICODE},
 	{&NtYomiFirstName, PT_UNICODE},
 	{&NtYomiLastName, PT_UNICODE},
 	{&NtYomiCompanyName, PT_UNICODE},

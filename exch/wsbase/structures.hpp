@@ -1265,7 +1265,7 @@ struct GX_EXPORT tIndexedFieldURI {
 	using UIKey = std::pair<std::string, std::string>;
 	//Types.xsd:988
 	static std::array<std::pair<UIKey, proptag_t>, 29> tagMap;
-	static std::array<std::pair<UIKey, std::pair<PROPERTY_NAME, proptype_t>>, 25> nameMap;
+	static std::array<std::pair<UIKey, std::pair<PROPERTY_NAME, proptype_t>>, 27> nameMap;
 };
 
 /**
@@ -2661,7 +2661,7 @@ struct GX_EXPORT tItemResponseShape {
 		PR_MESSAGE_DELIVERY_TIME, PR_LAST_MODIFICATION_TIME,
 		PR_LAST_MODIFIER_NAME, PR_IN_REPLY_TO_ID,
 		PR_READ_RECEIPT_REQUESTED};
-	static const std::array<std::pair<const PROPERTY_NAME *, proptype_t>, 42> namedTagsDefault;
+	static const std::array<std::pair<const PROPERTY_NAME *, proptype_t>, 44> namedTagsDefault;
 	static const std::array<std::pair<const PROPERTY_NAME *, proptype_t>, 13> namedTagsAllProperties;
 };
 

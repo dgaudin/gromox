@@ -40,6 +40,9 @@ static const PROPERTY_NAME NtFileAs = {MNID_ID, PSETID_Address, PidLidFileAs};
 static const PROPERTY_NAME NtFileUnderId = {MNID_ID, PSETID_Address, PidLidFileUnderId};
 static const PROPERTY_NAME NtHomeAddress = {MNID_ID, PSETID_Address, PidLidHomeAddress};
 static const PROPERTY_NAME NtImAddress1 = {MNID_ID, PSETID_Address, PidLidInstantMessagingAddress};
+/* MS-OXOCNTC has one IM address. ActiveSync keeps the others here, see grommunio-sync. */
+static const PROPERTY_NAME NtImAddress2 = {MNID_STRING, PSETID_AirSync, 0, deconst("IMAddress2")};
+static const PROPERTY_NAME NtImAddress3 = {MNID_STRING, PSETID_AirSync, 0, deconst("IMAddress3")};
 static const PROPERTY_NAME NtMailingAddress = {MNID_ID, PSETID_Address, PidLidMailingAdress};
 static const PROPERTY_NAME NtOtherAddress = {MNID_ID, PSETID_Address, PidLidOtherAddress};
 static const PROPERTY_NAME NtPostalAddressIndex = {MNID_ID, PSETID_Address, PidLidPostalAddressIndex};

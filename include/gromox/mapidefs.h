@@ -1749,7 +1749,7 @@ extern GX_EXPORT const FLATUID
 	IID_IExchangeImportContentsChanges, IID_IExchangeImportHierarchyChanges;
 extern GX_EXPORT const char EncodedGlobalId_hex[];
 extern GX_EXPORT const GUID
-	GUID_NULL, PSETID_Address, PSETID_Appointment,
+	GUID_NULL, PSETID_Address, PSETID_AirSync, PSETID_Appointment,
 	PSETID_BusinessCardView, PSETID_CalendarAssistant, PSETID_Common,
 	PSETID_Gromox, PSETID_KC, PSETID_Log, PSETID_Meeting,
 	PSETID_Note, PSETID_Remote,

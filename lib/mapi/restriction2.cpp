@@ -794,6 +794,7 @@ std::string guid2name(const FLATUID le)
 	FN(IID_IExchangeImportHierarchyChanges);
 	GN(GUID_NULL);
 	GN(PSETID_Address);
+	GN(PSETID_AirSync);
 	GN(PSETID_Appointment);
 	GN(PSETID_BusinessCardView);
 	GN(PSETID_CalendarAssistant);

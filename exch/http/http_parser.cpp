@@ -458,7 +458,21 @@ VCONN_REF http_parser::get_vconnection(const char *host,
 
 void VCONN_REF::put()
 {
+	if (pvconnection == nullptr)
+		return;
+	auto &vc = *pvconnection;
+	bool unused = vc.pcontext_in == nullptr && vc.pcontext_out == nullptr;
 	m_hold.reset();
+	if (unused) {
+		/* A channel may have attached while no lock was held. */
+		auto &hash = g_parser->g_vconnection_hash;
+		std::lock_guard vc_hold(g_parser->g_vconnection_lock);
+		std::lock_guard hold(vc.lock);
+		auto it = hash.find(vc.hash_key);
+		if (it != hash.end() && it->second == pvconnection &&
+		    vc.pcontext_in == nullptr && vc.pcontext_out == nullptr)
+			hash.erase(it);
+	}
 	pvconnection.reset();
 }
 
@@ -627,9 +641,9 @@ tproc_status http_parser::http_end(http_context *ctx)
 		auto conn = get_vconnection(ctx->host,
 			    ctx->port, chan->connection_cookie);
 		if (conn != nullptr) {
-			if (ctx->channel_type == hchannel_type::in &&
-			    conn->pcontext_in == ctx) {
-				conn->pcontext_in = nullptr;
+			if (ctx->channel_type == hchannel_type::in) {
+				if (conn->pcontext_in == ctx)
+					conn->pcontext_in = nullptr;
 				/*
 				 * If this context died during a recycle handshake, it
 				 * may (also) be published as the designated successor.
@@ -639,9 +653,9 @@ tproc_status http_parser::http_end(http_context *ctx)
 				if (conn->pcontext_insucc == ctx)
 					conn->pcontext_insucc = nullptr;
 			}
-			if (ctx->channel_type == hchannel_type::out &&
-			    conn->pcontext_out == ctx) {
-				conn->pcontext_out = nullptr;
+			if (ctx->channel_type == hchannel_type::out) {
+				if (conn->pcontext_out == ctx)
+					conn->pcontext_out = nullptr;
 				if (conn->pcontext_outsucc == ctx)
 					conn->pcontext_outsucc = nullptr;
 			}
@@ -1920,8 +1934,9 @@ tproc_status http_parser::wrrep_nobuf(http_context *pcontext)
 		}
 		auto pnode = double_list_get_head(&chan->pdu_list);
 		if (NULL == pnode) {
-			pvconnection.put();
+			/* PDU producers set wrrep with the lock held */
 			pcontext->sched_stat = hsched_stat::wait;
+			pvconnection.put();
 			return tproc_status::idle;
 		}
 		pcontext->write_buff = static_cast<BLOB_NODE *>(pnode->pdata)->blob.pb;
@@ -2342,6 +2357,16 @@ tproc_status http_parser::rdbody(http_context *pcontext)
 					"virtual connection error in hash table");
 				return tproc_status::runoff;
 			}
+			if (pvconnection->pcontext_insucc == pcontext &&
+			    pvconnection->pcontext_in != nullptr) {
+				/*
+				 * As per MS-RPCH v22 3.2.3.5.5.1, a successor
+				 * is plugged until IN_R2/A5 came in on the
+				 * predecessor.
+				 */
+				pvconnection.put();
+				return tproc_status::idle;
+			}
 			if (pvconnection->pcontext_in != pcontext ||
 			    NULL == pvconnection->pprocessor) {
 				pvconnection.put();
@@ -2447,7 +2472,10 @@ tproc_status http_parser::rdbody(http_context *pcontext)
 		}
 		auto och = pvconnection->pcontext_out->chan_out();
 		if (och->b_obsolete) {
-			auto hch = ctx.pchannel.get();
+			/* The next OUT channel takes over from pcontext_in. */
+			auto hch = pvconnection->pcontext_in != nullptr ?
+			           pvconnection->pcontext_in->pchannel.get() :
+			           ctx.pchannel.get();
 			pcall->move_pdus(hch->pdu_list);
 			pvconnection.put();
 			delete pcall;
@@ -2802,6 +2830,7 @@ BOOL http_context::try_create_vconnection() try
 	auto hash_key = conn_cookie + ":"s + std::to_string(port) + ":" + host;
 	HX_strlower(hash_key.data());
 	auto nc = std::make_shared<virtual_connection>();
+	nc->hash_key = hash_key;
 	nc->pprocessor = pdu_processor::create(host, port);
 	if (nc->pprocessor == nullptr) {
 		pcontext->log(LV_DEBUG,
@@ -2911,17 +2940,26 @@ BOOL http_context::activate_inrecycling(const char *successor_cookie)
 	auto &hch = pchannel;
 	auto pvconnection = g_parser->get_vconnection(pcontext->host,
 	                    pcontext->port, hch->connection_cookie);
+	/*
+	 * Per MS-RPCH v22 §2.2.4.22, IN_R2/A5 arrives on the
+	 * preceding instance.
+	 */
 	if (pvconnection == nullptr ||
-	    pvconnection->pcontext_insucc != pcontext ||
+	    pvconnection->pcontext_in != pcontext ||
+	    pvconnection->pcontext_insucc == nullptr ||
 	    strcmp(successor_cookie, pvconnection->pcontext_insucc->pchannel->channel_cookie) != 0)
 		return false;
-	if (NULL != pvconnection->pcontext_in) {
-		auto pchannel_in = pvconnection->pcontext_in->pchannel.get();
-		pchannel_in->channel_stat = hchannel_stat::recycled;
-	}
-	pvconnection->pcontext_in = pcontext;
-	hch->channel_stat = hchannel_stat::opened;
+	auto succ = pvconnection->pcontext_insucc->pchannel.get();
+	DOUBLE_LIST_NODE *pnode;
+
+	/* Responses are parked here while the OUT channel is obsolete. */
+	while ((pnode = double_list_pop_front(&hch->pdu_list)) != nullptr)
+		double_list_append_as_tail(&succ->pdu_list, pnode);
+	hch->channel_stat = hchannel_stat::recycled;
+	pvconnection->pcontext_in = pvconnection->pcontext_insucc;
 	pvconnection->pcontext_insucc = NULL;
+	/* There may be a request waiting */
+	contexts_pool_signal(pvconnection->pcontext_in);
 	return TRUE;
 }
 
@@ -2933,8 +2971,10 @@ BOOL http_context::activate_outrecycling(const char *successor_cookie)
 	auto &hch = pchannel;
 	auto pvconnection = g_parser->get_vconnection(pcontext->host,
 	                    pcontext->port, hch->connection_cookie);
+	/* A successor IN channel can be ahead of IN_R2/A5 on the old one. */
 	if (pvconnection == nullptr ||
-	    pvconnection->pcontext_in != pcontext ||
+	    (pvconnection->pcontext_in != pcontext &&
+	    pvconnection->pcontext_insucc != pcontext) ||
 	    pvconnection->pcontext_out == nullptr ||
 	    pvconnection->pcontext_outsucc == nullptr ||
 	    strcmp(successor_cookie, pvconnection->pcontext_outsucc->pchannel->channel_cookie) != 0)
@@ -2961,7 +3001,9 @@ void http_context::set_keep_alive(time_duration keepalive)
 	auto &hch = pchannel;
 	auto pvconnection = g_parser->get_vconnection(pcontext->host,
 	                    pcontext->port, hch->connection_cookie);
-	if (pvconnection == nullptr || pvconnection->pcontext_in != pcontext)
+	if (pvconnection == nullptr ||
+	    (pvconnection->pcontext_in != pcontext &&
+	    pvconnection->pcontext_insucc != pcontext))
 		return;
 	auto &pchannel_in = pchannel;
 	pchannel_in->client_keepalive = keepalive;

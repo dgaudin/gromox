@@ -45,7 +45,7 @@ struct __attribute__((packed)) TZRULE {
 	TZREG tzreg;
 };
 
-int do_zone2(std::string &blob, DYNAMIC_TIME_ZONE_INFORMATION &dtz)
+static int do_zone2(std::string &blob, DYNAMIC_TIME_ZONE_INFORMATION &dtz)
 {
 	using C = const char *;
 	DWORD first_year = 0, last_year = 0;
@@ -109,7 +109,7 @@ int do_zone2(std::string &blob, DYNAMIC_TIME_ZONE_INFORMATION &dtz)
 	return 0;
 }
 
-int do_zone(DYNAMIC_TIME_ZONE_INFORMATION &dtz)
+static int do_zone(DYNAMIC_TIME_ZONE_INFORMATION &dtz)
 {
 	const auto &wname = dtz.TimeZoneKeyName;
 	auto need = WideCharToMultiByte(CP_UTF8, 0, wname, wcslen(wname),
@@ -150,12 +150,13 @@ int do_zone(DYNAMIC_TIME_ZONE_INFORMATION &dtz)
 
 static void print_version()
 {
-	DWORD value = 0, size = sizeof(value);
+	DWORD dwvalue = 0, size = sizeof(dwvalue);
 	auto ret = RegGetValueW(HKEY_LOCAL_MACHINE,
 	           L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
-	           L"TzVersion", RRF_RT_REG_DWORD, nullptr, &value, &size);
+	           L"TzVersion", RRF_RT_REG_DWORD, nullptr, &dwvalue, &size);
 	if (ret != ERROR_SUCCESS)
 		return;
+	unsigned int value = dwvalue;
 	fprintf(stderr, "Version %u.%u\n", value >> 16, value & 0xFFFF);
 }
 

@@ -57,6 +57,7 @@ struct virtual_connection {
 
 	std::mutex lock;
 	bool locked = false;
+	std::string hash_key;
 	std::unique_ptr<pdu_processor> pprocessor;
 	http_context *pcontext_in = nullptr, *pcontext_insucc = nullptr;
 	http_context *pcontext_out = nullptr, *pcontext_outsucc = nullptr;
@@ -119,7 +120,7 @@ struct http_context final : public schedule_context {
 	GENERIC_CONNECTION connection;
 	http_request request;
 	uint64_t total_length = 0, bytes_rw = 0;
-	hsched_stat sched_stat = hsched_stat::initssl;
+	std::atomic<hsched_stat> sched_stat{hsched_stat::initssl};
 	/*
 	 * Set by hpm_processor_wakeup_context() to record a wakeup that may
 	 * have raced with this context entering hsched_stat::wait (a window in

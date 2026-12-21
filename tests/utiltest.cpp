@@ -1131,6 +1131,14 @@ static int t_fb_recur_degenerate()
 		printf("fb_recur: count of 0 without EndDate mishandled\n");
 		return EXIT_FAILURE;
 	}
+	/* An EndDate before the start (E-2830) */
+	rp.endtype = IDC_RCEV_PAT_ERB_END;
+	rp.occurrencecount = 10;
+	v = fb_starts(apr, h8, nov2, nov2 + 42 * day);
+	if (v != std::vector<time_t>{h8}) {
+		printf("fb_recur: EndDate before the start mishandled\n");
+		return EXIT_FAILURE;
+	}
 	return EXIT_SUCCESS;
 }
 

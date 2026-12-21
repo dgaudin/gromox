@@ -153,8 +153,9 @@ static std::optional<ical_component> tz_to_vtimezone(int year,
  * series that ends after a number of occurrences. ical_parse_rrule refuses
  * INTERVAL and COUNT below 1, and the series would then be missing from
  * free/busy and from the expanded views. Take the shortest interval, and
- * end such a series at its EndDate as MS-OXOCAL v22.1 §2.2.1.44.1 sets it,
- * or after its first occurrence.
+ * end such a series at its EndDate as MS-OXOCAL v22.1 §2.2.1.44.1 sets it.
+ * A series whose EndDate is missing or precedes its start, which
+ * ical_parse_rrule would refuse as E-2830, keeps its first occurrence.
  */
 static bool recurrencepattern_to_rrule(const ical_component *tzcom,
     time_t start_whole, const APPOINTMENT_RECUR_PAT &apr, ical_rrule *irrule)
@@ -222,7 +223,7 @@ static bool recurrencepattern_to_rrule(const ical_component *tzcom,
 		line.append_value("COUNT", fmt::format("{}", rpat.occurrencecount));
 	} else if (rpat.endtype == IDC_RCEV_PAT_ERB_END || by_count) {
 		auto ut = rop_util_rtime_to_unix(rpat.enddate + apr.starttimeoffset);
-		if (by_count && ut < start_whole) {
+		if (ut < start_whole) {
 			line.append_value("COUNT", "1");
 		} else {
 			ical_utc_to_datetime(tzcom, ut, &itime);

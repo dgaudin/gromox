@@ -2,7 +2,7 @@
 
 Name:           gromox
 Version:        3.15
-Release:        4.dgaudin%{?dist}
+Release:        5.dgaudin%{?dist}
 Summary:        Groupware server backend with RPC, IMAP,POP3, PHP-MAPI support
 License:        AGPL-3.0-or-later AND GPL-2.0-only AND GPL-3.0-or-later
 Group:          Productivity/Networking/Email/Servers

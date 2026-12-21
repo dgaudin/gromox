@@ -75,3 +75,10 @@ le spec effectivement utilisé sur cette branche.
   `8489639f90dff13b1086052ea3b23e0060c7d28994161c700f9f030259a469a2`.
   RPM `gromox-3.15-4.dgaudin.el10.x86_64.rpm` sha256
   `018d721587d60d2eb40b7dc0bca604d8731b440e49b646f1125fb283e26a5c05`. `%check` : 18/18.
+- 3.15-5.dgaudin (2026-12-21) : seule la ligne `Release` change (5.dgaudin). Sources :
+  `git archive` de `04d10c864` (fusion de gromox-3.15-66 dans le fork, branche
+  `merge-3.15-66` ; `master` est à `724d65093`, qui n'y ajoute que deux commentaires
+  de copyright), archive sha256
+  `a131c1e8d4a62aef084d2ead428b320729390e712936197527e5cd428bdb3898`.
+  RPM `gromox-3.15-5.dgaudin.el10.x86_64.rpm` sha256
+  `19d03b50c4997f48c0df4d0d00062e87360f4eced3b0b71f63125725a5a809a0`. `%check` : 18/18.

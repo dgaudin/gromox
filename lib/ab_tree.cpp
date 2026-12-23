@@ -16,6 +16,7 @@
 #include <gromox/util.hpp>
 #include <gromox/process.hpp>
 #include <gromox/svc_loader.hpp>
+#include <gromox/workqueue.hpp>
 
 namespace gromox::ab_tree
 {
@@ -105,57 +106,38 @@ ab::const_base_ref ab::get(int32_t base_id)
 	return std::const_pointer_cast<const ab_base>(base);
 }
 
-/**
- * @brief      Register address book consumer
- *
- * @return     true if successful, false on error
- */
 bool ab::run() try
 {
 	if (running++)
 		return true;
-	worker = std::thread(&ab::work, this);
+	global_workqueue.insert_task("clean_expired_ab", m_cache_interval,
+		[](std::any &self1) STATIC_IN_CXX23 {
+			std::any_cast<ab *>(self1)->clean_expired();
+		}, this);
 	return true;
 } catch (...) {
 	running = 0;
 	return false;
 }
 
-/**
- * @brief      Unregister address book consumer
- */
 void ab::stop()
 {
 	if (--running)
 		return;
-	worker_signal.notify_all();
-	worker.join();
+	global_workqueue.delete_task("clean_expired_ab");
 }
 
-/**
- * @brief      Worker thread
- *
- * Cleans up expired address books
- */
-void ab::work()
+void ab::clean_expired()
 {
-	std::mutex notify_lock;
-	std::unique_lock notify_guard(notify_lock);
-	while (running) {
-		std::vector<std::shared_ptr<ab_base>> defer_list;
-		{
-			std::unique_lock lock_guard(m_lock);
-			for (auto iter = m_base_hash.begin(); iter != m_base_hash.end(); ) {
-				if (iter->second->age() >= m_cache_interval) {
-					defer_list.emplace_back(std::move(iter->second));
-					iter = m_base_hash.erase(iter);
-				} else {
-					++iter;
-				}
-			}
+	std::vector<std::shared_ptr<ab_base>> defer_list;
+	std::unique_lock lock_guard(m_lock);
+	for (auto iter = m_base_hash.begin(); iter != m_base_hash.end(); ) {
+		if (iter->second->age() >= m_cache_interval) {
+			defer_list.emplace_back(std::move(iter->second));
+			iter = m_base_hash.erase(iter);
+		} else {
+			++iter;
 		}
-		if (defer_list.empty())
-			worker_signal.wait_for(notify_guard, m_cache_interval, [&]() { return !running; });
 	}
 }
 

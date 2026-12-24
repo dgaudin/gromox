@@ -125,17 +125,18 @@ heap_reaper::heap_reaper(unsigned int sec)
 #ifdef __GLIBC__
 	if (sec == 0)
 		return;
-	auto ret = global_workqueue.insert_task("heap_reaper",
-	           std::chrono::seconds(sec), [](std::any &) STATIC_IN_CXX23 { malloc_trim(0); });
-	if (ret != 0)
-		mlog(LV_WARN, "cannot start heap reaper task: %s", strerror(ret));
+	m_task = global_workqueue.insert_task("heap_reaper",
+	         []() STATIC_IN_CXX23 { malloc_trim(0); },
+	         std::chrono::seconds(sec), std::chrono::seconds(sec));
+	if (m_task < 0)
+		mlog(LV_WARN, "cannot start heap reaper task: %s", strerror(-m_task));
 #endif
 }
 
 heap_reaper::~heap_reaper()
 {
 #ifdef __GLIBC__
-	global_workqueue.delete_task("heap_reaper");
+	global_workqueue.delete_task(m_task);
 #endif
 }
 
@@ -807,14 +808,36 @@ int socketpass_worker::start_raw(const char *prog, char **argv)
 int socketpass_worker::start(const char *prog, char **argv)
 {
 	if (running())
-		return 0;
+		return m_channel >= 0 ? 0 : -ETIMEDOUT;
 	stop();
 	return start_raw(prog, argv);
 }
 
 int socketpass_worker::restart(const char *prog, char **argv)
 {
-	stop();
+	/*
+	 * A broken control channel does not guarantee that the old store
+	 * process has exited. Never start a second owner while it is alive.
+	 */
+	if (m_channel >= 0) {
+		close(m_channel);
+		m_channel = -1;
+	}
+	if (m_pid > 0) {
+		kill(m_pid, SIGTERM);
+		const auto deadline = tp_now() + std::chrono::seconds(2);
+		for (;;) {
+			auto pid = waitpid(m_pid, nullptr, WNOHANG);
+			if (pid == m_pid || (pid < 0 && errno == ECHILD))
+				break;
+			if (pid < 0 && errno != EINTR)
+				return -errno;
+			if (tp_now() >= deadline)
+				return -ETIMEDOUT;
+			usleep(10000);
+		}
+		m_pid = -1;
+	}
 	return start_raw(prog, argv);
 }
 
@@ -861,8 +884,12 @@ bool socketpass_worker::running()
 	auto pid = waitpid(m_pid, &status, WNOHANG);
 	if (pid == 0)
 		return true;
-	if (pid < 0)
-		return false; /* no child */
+	if (pid < 0) {
+		if (errno != ECHILD)
+			return true; /* never spawn twice on a transient wait error */
+		m_pid = -1;
+		return false;
+	}
 	/* just reaped */
 	if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
 		mlog(LV_NOTICE, "socketpass worker %d terminated with exit status %d",
@@ -983,181 +1010,279 @@ errno_t socketpass_receive(int channel, std::string &pkt, int &client_fd) try
 	return ENOMEM;
 }
 
-static thread_local const workqueue *g_wq_thread; /* queue run by this thread */
+/*
+ * reap_locked should only be called when !m_worker_active. The worker then no
+ * longer needs m_mutex, so joining while holding the lock cannot deadlock.
+ */
+void workqueue::reap_locked()
+{
+	if (!m_joinable || m_worker_active)
+		return;
+	pthread_join(m_thrid, nullptr);
+	m_joinable = false;
+}
 
 workqueue::~workqueue()
 {
-	if (this == &global_workqueue && !m_tasklist.empty())
-		mlog(LV_WARN, "%s: global_wq ought to be empty at global destruction, but it's not: \"%s\"",
-			__func__, m_tasklist.front().name.c_str());
-	stop();
+	decltype(m_tasklist) doomed;
+	std::unique_lock<std::mutex> lk(m_mutex);
+	doomed.swap(m_tasklist);
+	m_schedule.clear();
+	m_worker_cv.notify_one();
+	/* Wait for an in-progress run to finish and the worker to exit. */
+	m_done_cv.wait(lk, [this]() { return !m_worker_active; });
+	reap_locked();
 }
 
-void workqueue::stop()
+void workqueue::run()
 {
-	std::unique_lock lk(m_thrlock);
-	if (pthread_equal(m_thrid, {}))
-		return;
-	m_stop = true;
-	if (pthread_equal(m_thrid, pthread_self()))
-		return;
-	m_cv.notify_one();
-	auto err = pthread_join(m_thrid, nullptr);
-	if (err != 0)
-		mlog(LV_ERR, "pthread_join(gl_workqueue %p): %s", this, strerror(err));
-	m_thrid = {};
-}
-
-void workqueue::mainloop()
-{
-	g_wq_thread = this;
-	while (!m_stop) {
-		/* Wait until the right time */
-		std::unique_lock lk(m_tasklock);
-		if (m_tasklist.empty()) {
-			m_cv.wait(lk, [this]() { return m_stop || m_tasklist.size() > 0; });
-		} else {
-			auto ut = m_tasklist.front().start_time;
-			m_cv.wait_until(lk, ut);
-		}
-
-		if (m_stop)
-			break;
-		if (m_tasklist.empty())
-			continue; /* Task got deleted while we slept */
-		auto now = tp_now();
-		auto tsk = m_tasklist.begin();
-		if (now < tsk->start_time)
-			continue; /* Not ready to run */
-
-		/*
-		 * The iterator is going invalid with lk.unlock. Move important
-		 * parts to the local scope. The task object must stay in the
-		 * list though, so the duplicate name check still works.
-		 */
-		auto func   = std::move(tsk->func);
-		auto obj    = std::move(tsk->obj);
-		auto period = tsk->period;
-		auto name   = tsk->name;
-		if (!func) {
-			/* an empty std::function would throw/crash on the call below */
-			mlog(LV_ERR, "%s: wq task %s has no callable, dropping it",
-				__func__, name.c_str());
-			std::erase_if(m_tasklist, task_name_eq(name));
+	std::unique_lock<std::mutex> lk(m_mutex);
+	/*
+	 * The thread exits once nothing is scheduled anymore (finished
+	 * one-shot tasks may remain allocated). insert_task_2 restarts it.
+	 */
+	while (!m_schedule.empty()) {
+		auto [when, id] = *m_schedule.begin();
+		if (tp_now() < when) {
+			/* re-evaluate on wakeup / insert / delete */
+			m_worker_cv.wait_until(lk, when);
 			continue;
 		}
 
-		/* Execute this task now */
-		m_running = name;
+		m_schedule.erase(m_schedule.begin());
+		/* keeps fn alive if deleted */
+		std::shared_ptr<wq_task> t = m_tasklist.at(id);
+		m_running_id = id;
+
 		lk.unlock();
 		try {
-			func(obj);
-		} catch (const std::bad_any_cast &) {
-			mlog(LV_ERR, "%s: Uncaught std::bad_any_cast in wq task %s",
-				__func__, name.c_str());
+			t->func();
 		} catch (...) {
-#ifdef __GNUC__
-			auto ti = __cxxabiv1::__cxa_current_exception_type();
-			mlog(LV_ERR, "%s: Uncaught exception %s in task %s",
-				__func__, ti->name(), name.c_str());
-#else
-			mlog(LV_ERR, "%s: Uncaught exception in task %s",
-				__func__, name.c_str());
-#endif
+			/*
+			 * Do not let exceptions escape a pthread;
+			 * it would terminate() the process.
+			 */
 		}
-		auto next_time = tp_now() + period;
 		lk.lock();
-		m_running.reset();
-		m_done_cv.notify_all();
-		if (period == time_duration{}) {
-			/* That was a run-once task */
-			std::erase_if(m_tasklist, task_name_eq(name));
-			continue;
-		}
-		/*
-		 * The position of the task object in the vector may have
-		 * changed, so re-obtain the iterator.
-		 */
-		tsk = std::find_if(m_tasklist.begin(), m_tasklist.end(), task_name_eq(name));
-		if (tsk == m_tasklist.end())
-			continue;
 
-		/* New insertion point for the next scheduled running time. */
-		auto ip = std::upper_bound(m_tasklist.begin(),
-		          m_tasklist.end(), next_time,
-		          [](time_point p, const wq_task &t) STATIC_IN_CXX23 { return p < t.start_time; });
-		if (tsk < ip) {
-			tsk = std::rotate(tsk, tsk + 1, ip);
+		auto it = m_tasklist.find(id);
+		const bool alive = it != m_tasklist.end() && it->second == t;
+		if (alive && t->period != time_duration::zero()) {
+			/* Periodic tasks: The next run is one period after this run finished. */
+			t->next = tp_now() + t->period;
+			try {
+				m_schedule.emplace(t->next, id);
+			} catch (const std::bad_alloc &) {
+				/* Task stays allocated but disarmed. */
+			}
+		} else if (alive) {
+			/*
+			 * One-shot task is done. The task (and its ID) remains
+			 * allocated until delete_task(); it is only left out
+			 * of the schedule.
+			 */
 		} else {
-			std::rotate(ip, tsk, tsk + 1);
-			tsk = ip;
+			/*
+			 * Deleted while running. Destroy the closure outside
+			 * the lock, before announcing that the run has finished.
+			 */
+			lk.unlock();
+			t.reset();
+			lk.lock();
 		}
-		tsk->start_time = std::move(next_time);
-		tsk->func = std::move(func);
-		tsk->obj = std::move(obj);
+		m_running_id = 0;
+		m_done_cv.notify_all();
+	}
+	m_worker_active = false;
+	m_done_cv.notify_all();
+}
+
+void *workqueue::trampoline(void *self)
+{
+	static_cast<workqueue *>(self)->run();
+	return nullptr;
+}
+
+errno_t workqueue::start_locked()
+{
+	int err = pthread_create(&m_thrid, nullptr, &workqueue::trampoline, this);
+	if (err)
+		return err;
+	m_joinable = true;
+	m_worker_active = true;
+	return 0;
+}
+
+workqueue::taskid_t workqueue::alloc_id_locked()
+{
+	if (m_tasklist.size() >= static_cast<size_t>(LONG_MAX - 1))
+		return -ENOSPC;
+	for (;;) {
+		auto id = m_next_id;
+		m_next_id = m_next_id == LONG_MAX ? 1 : m_next_id + 1;
+		if (id != m_running_id && m_tasklist.find(id) == m_tasklist.end())
+			return id;
 	}
 }
 
-errno_t workqueue::launch_ondemand()
+workqueue::taskid_t workqueue::insert_task_2(std::string_view name, func_t fn,
+    time_duration period, time_duration initial_delay)
 {
-	std::unique_lock lk(m_thrlock);
-	if (!pthread_equal(m_thrid, {}))
-		return 0; /* already running */
+	std::shared_ptr<wq_task> t;
+	try {
+		t = std::make_shared<wq_task>(wq_task{std::move(fn), period, {}, std::string(name)});
+	} catch (const std::bad_alloc &) {
+		return -ENOMEM;
+	}
 
-	auto raw_entry = [](void *arg) STATIC_IN_CXX23 -> void * {
-		pthread_setname_np(pthread_self(), "gl_workqueue");
-		static_cast<workqueue *>(arg)->mainloop();
-		return nullptr;
-	};
-	auto err = pthread_create(&m_thrid, nullptr, raw_entry, this);
-	if (err == 0)
-		return 0;
-	mlog(LV_ERR, "workqueue::launch: pthread_create: %s", strerror(err));
-	return err;
-}
+	std::lock_guard<std::mutex> lk(m_mutex);
+	auto id = alloc_id_locked();
+	if (id < 0)
+		return id;
+	/*
+	 * Durations are not range-checked. Callers are trusted to pass values
+	 * for which addition will not overflow.
+	 */
+	t->next = tp_now() + initial_delay;
+	try {
+		m_tasklist.emplace(id, t);
+		m_schedule.emplace(t->next, id);
+	} catch (const std::bad_alloc &) {
+		m_tasklist.erase(id);
+		return -ENOMEM;
+	}
 
-bool workqueue::task_exists(std::string_view name) const
-{
-	return std::any_of(m_tasklist.cbegin(), m_tasklist.cend(), task_name_eq(name));
+	if (m_worker_active) {
+		m_worker_cv.notify_one();
+		return id;
+	}
+	reap_locked();
+	auto err = start_locked();
+	if (!err)
+		return id;
+	m_schedule.erase({t->next, id});
+	m_tasklist.erase(id);
+	return -static_cast<int>(err);
 }
 
 /**
- * Remove a task from the queue. If the task's function is currently
- * executing, wait for it to return, so that the caller can safely tear down
- * whatever the function uses. Consequently, the caller must not hold any lock
- * that the task function may try to acquire.
+ * Insert a new periodic task.
+ * @delay:  Initial delay before the first run.
+ * @period: Idle interval between runs, after the first run. Must be >0.
  *
- * When called from within a task function (i.e. on the workqueue thread),
- * no waiting takes place, as that would deadlock.
+ * Returns a unique task id (> 0), or a negative errno value:
+ * %-EINVAL: fn is empty, period is <= 0, or initial_delay is < 0
+ * %-ENOMEM: allocation failed
+ * %-ENOSPC: no free task id left
+ * %-EAGAIN: etc. when pthread_create() failed
  */
-void workqueue::delete_task(std::string_view name)
+workqueue::taskid_t workqueue::insert_task(std::string_view name, func_t fn,
+    time_duration period, time_duration initial_delay)
 {
-	std::unique_lock lk(m_tasklock);
-	std::erase_if(m_tasklist, task_name_eq(name));
-	m_cv.notify_one();
-	if (g_wq_thread != this)
-		m_done_cv.wait(lk, [&]() { return m_running != name; });
+	/*
+	 * Requiring period >0 catches accidental truncations (e.g.
+	 * duration_cast<seconds>(500ms)).
+	 */
+	if (!fn || period <= period.zero() ||
+	    initial_delay < initial_delay.zero())
+		return -EINVAL;
+	return insert_task_2(name, std::move(fn), period, initial_delay);
 }
 
-errno_t workqueue::insert_task(std::string_view name,
-    std::chrono::nanoseconds period, void (*func)(std::any &), std::any &&obj)
+/**
+ * Insert a run-once task.
+ * @delay:  Initial delay before the first run.
+ *
+ * After the task has run, it is taken off the schedule, but not deleted: the
+ * ID remains valid (and will not be handed out to another task) until the
+ * caller invokes delete_task() on it, like a file descriptor remains valid
+ * until close(). Deleting it before it has run cancels it; deleting it while
+ * it runs waits for it.
+ *
+ * Returns a unique task id (> 0) or a negative errno value, as for
+ * insert_task() (-EINVAL: fn is empty or delay is < 0).
+ */
+workqueue::taskid_t workqueue::insert_oneshot_task(std::string_view name,
+    func_t fn, time_duration delay)
 {
-	auto start_time = tp_now();
+	if (!fn || delay < delay.zero())
+		return -EINVAL;
+	return insert_task_2(name, std::move(fn), time_duration::zero(), delay);
+}
 
-	{
-		std::unique_lock lk(m_tasklock);
-		if (task_exists(name))
-			return EEXIST;
-		auto here = std::upper_bound(m_tasklist.begin(), m_tasklist.end(),
-		            start_time,
-		            [](time_point tp, const struct wq_task &task) STATIC_IN_CXX23 {
-		            	return tp < task.start_time;
-		            });	
-		m_tasklist.emplace(here, start_time, period, std::move(obj),
-			func, std::string(name));
-		m_cv.notify_one();
+/**
+ * Returns 0 on success, -ENOENT if no task with this id exists.
+ */
+int workqueue::delete_task(taskid_t id)
+{
+	std::shared_ptr<wq_task> victim;
+	std::unique_lock<std::mutex> lk(m_mutex);
+	auto it = m_tasklist.find(id);
+	if (it == m_tasklist.end())
+		return -ENOENT;
+	victim = std::move(it->second);
+	m_schedule.erase({victim->next, id}); /* no-op if it is currently running */
+	m_tasklist.erase(it);
+	m_worker_cv.notify_one();
+
+	if (m_joinable && pthread_equal(m_thrid, pthread_self()))
+		/* delete_task called from within a handler */
+		return 0;
+
+	/* Make sure the task is not running anymore when we return. */
+	m_done_cv.wait(lk, [&]() { return m_running_id != id; });
+
+	/* Nothing scheduled anymore. Wait for the worker to exit and join it. */
+	if (!m_schedule.empty())
+		return 0;
+	m_done_cv.wait(lk, [this]() {
+		return !m_worker_active || !m_schedule.empty();
+	});
+	reap_locked();
+	return 0;
+}
+
+/**
+ * Sets the next execution time of a task, without blocking.
+ *
+ * @delay: Time before the next execution, relative to now.
+ *
+ * Calling resched_task has intentionally no effect for a task currently
+ * executing, since at the end of the handler's execution, next_time will be
+ * recomputed anyway.
+ *
+ * Returns 0 on success, -ENOENT if no task with this id exists, -EINVAL if
+ * delay is < 0.
+ */
+int workqueue::resched_task(taskid_t id, clock::duration delay)
+{
+	if (delay < delay.zero())
+		return -EINVAL;
+
+	std::lock_guard<std::mutex> lk(m_mutex);
+	auto it = m_tasklist.find(id);
+	if (it == m_tasklist.end())
+		return -ENOENT;
+
+	wq_task &t = *it->second;
+	const auto next = clock::now() + delay;
+	if (id == m_running_id) { // hmm
+		t.next = next;
+		return 0;
 	}
-	return launch_ondemand();
+
+	/* Move the existing m_schedule node, this helps avoid bad_alloc. */
+	auto node = m_schedule.extract({t.next, id});
+	if (node.empty())
+		return 0; /* not scheduled (finished one-shot): no effect */
+	auto wake = m_running_id == 0 &&
+	            (m_schedule.empty() || next < m_schedule.begin()->first);
+	t.next = next;
+	node.value().first = next;
+	m_schedule.insert(std::move(node));
+	if (wake)
+		m_worker_cv.notify_one();
+	return 0;
 }
 
 /**

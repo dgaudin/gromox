@@ -44,6 +44,7 @@
 #include <gromox/svc_common.h>
 #include <gromox/svc_loader.hpp>
 #include <gromox/util.hpp>
+#include <gromox/workqueue.hpp>
 #include "sql2.hpp"
 #define JOIN_WITH_DISPLAYTYPE "LEFT JOIN user_properties AS dt ON u.id=dt.user_id AND dt.proptag=956628995 " /* PR_DISPLAY_TYPE_EX */
 
@@ -640,7 +641,7 @@ errno_t mysql_plugin::get_dir_info(const char *dir, sql_dir_info &info) try
 
 mysql_plugin::~mysql_plugin()
 {
-	global_workqueue.delete_task("sqlpool_reap");
+	global_workqueue.delete_task(m_reap_task);
 }
 
 /**
@@ -654,16 +655,15 @@ mysql_plugin::~mysql_plugin()
  */
 int mysql_plugin::run()
 {
-	auto ret = gromox::global_workqueue.insert_task("sqlpool_reap",
-	           std::chrono::minutes(1), [](std::any &self1) STATIC_IN_CXX23 {
-	           	auto self = std::any_cast<mysql_plugin *>(self1);
-	           	auto ttl = self->g_parm.pool_idle_timeout;
-	           	if (ttl <= 0)
-	           		return;
-	           	self->g_sqlconn_pool.drop_idle(std::chrono::seconds(ttl));
-	           }, this);
-	if (ret != 0) {
-		mlog(LV_ERR, "%s: sqlpool_reap start: %s", __func__, strerror(ret));
+	m_reap_task = global_workqueue.insert_task("sqlpool_reap", [this]() {
+	              	auto ttl = g_parm.pool_idle_timeout;
+	              	if (ttl <= 0)
+	              		return;
+	              	g_sqlconn_pool.drop_idle(std::chrono::seconds(ttl));
+	              }, std::chrono::minutes(1), std::chrono::minutes(1));
+	if (m_reap_task < 0) {
+		mlog(LV_ERR, "%s: sqlpool_reap start: %s",
+			__func__, strerror(-m_reap_task));
 		return -1;
 	}
 	if (g_parm.schema_upgrade == SSU_NOT_ME)

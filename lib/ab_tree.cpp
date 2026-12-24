@@ -110,10 +110,9 @@ bool ab::run() try
 {
 	if (running++)
 		return true;
-	global_workqueue.insert_task("clean_expired_ab", m_cache_interval,
-		[](std::any &self1) STATIC_IN_CXX23 {
-			std::any_cast<ab *>(self1)->clean_expired();
-		}, this);
+	m_clean_task = global_workqueue.insert_task("clean_expired_ab",
+	               [this]() { clean_expired(); },
+	               m_cache_interval, m_cache_interval);
 	return true;
 } catch (...) {
 	running = 0;
@@ -124,7 +123,8 @@ void ab::stop()
 {
 	if (--running)
 		return;
-	global_workqueue.delete_task("clean_expired_ab");
+	global_workqueue.delete_task(m_clean_task);
+	m_clean_task = 0;
 }
 
 void ab::clean_expired()

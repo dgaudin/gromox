@@ -67,6 +67,7 @@ class srv_conn {
 	wrapfd m_fd;
 	exmdb_client_impl::locator *m_locator = nullptr;
 	srv_ident m_ident;
+	time_point m_idle_since{};
 };
 
 class srv_entry;
@@ -150,7 +151,8 @@ struct async_listener {
 class srv_entry {
 	public:
 	srv_conn_ref extract_one_connection();
-	bool drop_one_connection();
+	void drop_one_connection();
+	void drop_stale_connections(time_point now);
 	bool purgable() const;
 	void launch_notify_listener(exmdb_client_remote *, const char *dir);
 
@@ -179,10 +181,7 @@ namespace exmdb_client_impl {
  * @nts_lock:     protects name_to_srv
  * @maker_lock:   exclusion to wanting to increase m_active
  * @m_active:     current global connections
- * @m_maxconn:    maximum global connections
- * @m_free_lock:  protects m_free_gen, leaf lock
- * @m_free_cv:    signalled when a connection goes back to a pool or closes
- * @m_free_gen:   bumped on every such event
+ * @m_maxconn:    global connections up to which idle ones are kept
  */
 class locator {
 	public:
@@ -192,20 +191,16 @@ class locator {
 	void stop_async_listeners();
 	size_t bump_active_count() { return ++m_active; }
 	size_t drop_active_count();
-	void notify_conn_freed();
+	bool over_limit() const { return m_active > m_maxconn; }
 
 	private:
 	srv_ident try_emplace_dir(const char *, bool sharable = false);
 	std::shared_ptr<srv_entry> try_emplace_server(const srv_ident &);
-	bool clean_some_connection(const srv_ident &dontclean);
+	void clean_some_connection(const srv_ident &dontclean);
 	void cleanup_dts();
 	void cleanup_nts();
 
 	std::atomic<size_t> m_active{0};
-	/* Declared before the pools, whose connections notify on teardown */
-	std::mutex m_free_lock;
-	std::condition_variable m_free_cv;
-	uint64_t m_free_gen = 0;
 	size_t m_maxconn = 0;
 	exmdb_client_remote *m_client = nullptr;
 	std::map<srv_ident, std::shared_ptr<srv_entry>> name_to_srv;
@@ -219,8 +214,6 @@ class locator {
 	static constexpr std::chrono::seconds dts_purge_time{120};
 	/* time after a failed exchange until the next homeserver lookup */
 	static constexpr std::chrono::seconds dts_retry_time{5};
-	/* how long a caller waits for a free connection when at m_maxconn */
-	static constexpr std::chrono::seconds conn_wait_time{5};
 };
 
 }
@@ -570,18 +563,13 @@ void srv_conn_ref::putback()
 		return;
 	}
 	auto srv = m_pool.lock();
-	if (srv == nullptr) {
+	if (srv == nullptr || conn.m_locator->over_limit()) {
 		m_hold.clear();
 		return;
 	}
-	auto loc = conn.m_locator;
-	{
-		std::lock_guard conn_guard(srv->conn_lock);
-		srv->conn_list.splice(srv->conn_list.end(), m_hold,
-			m_hold.begin());
-	}
-	if (loc != nullptr)
-		loc->notify_conn_freed();
+	conn.m_idle_since = tp_now();
+	std::lock_guard conn_guard(srv->conn_lock);
+	srv->conn_list.splice(srv->conn_list.end(), m_hold, m_hold.begin());
 }
 
 void srv_conn_ref::splice_one_from_back(std::list<srv_conn> &pool)
@@ -590,21 +578,17 @@ void srv_conn_ref::splice_one_from_back(std::list<srv_conn> &pool)
 }
 
 /**
- * Drops any one connection (preferably the oldest).
+ * Drops the connection that was idle for the longest time, if there is one.
  * The caller is in charge of acquiring srv_entry.conn_lock
  * (because they generally want to do more operations in a chain).
- *
- * Returns a bool indicating whether some cleanup happened.
  */
-bool srv_entry::drop_one_connection()
+void srv_entry::drop_one_connection()
 {
 	if (conn_list.empty())
-		return false;
-	/* Pick an old one (in the front) */
+		return;
 	mlog(LV_DEBUG, "exmdb_client: reducing keepalives, closing [%s]:%hu (fd %d)",
 		ident.host.c_str(), ident.port, conn_list.front().m_fd.get());
 	conn_list.pop_front();
-	return true;
 }
 
 /**
@@ -618,6 +602,18 @@ bool srv_entry::purgable() const
 	return conn_list.empty() && (m_async == nullptr || m_async->gone());
 }
 
+/**
+ * Drops the connections which the server has closed for being idle, or is just
+ * about to. A request sent at that moment would be lost.
+ * The caller is in charge of acquiring srv_entry.conn_lock.
+ */
+void srv_entry::drop_stale_connections(time_point now)
+{
+	auto limit = now - std::chrono::seconds(SOCKET_TIMEOUT - 1);
+	while (!conn_list.empty() && conn_list.front().m_idle_since <= limit)
+		conn_list.pop_front();
+}
+
 static bool sock_is_idle(int fd)
 {
 	struct pollfd pfd = {fd, POLLIN};
@@ -629,6 +625,7 @@ srv_conn_ref srv_entry::extract_one_connection()
 {
 	srv_conn_ref fc;
 	std::lock_guard hold(conn_lock);
+	drop_stale_connections(tp_now());
 	while (conn_list.size() > 0) {
 		/* Try reusing the most recent one (in the back) */
 		/* Server may have closed the connection due to our idling, though. */
@@ -686,8 +683,9 @@ void locator::cleanup_dts()
 }
 
 /**
- * Erase name_to_srv entries with no pooled connections and no running async
- * listener. The caller must hold nts_lock. Throttled.
+ * Drop stale connections, and erase name_to_srv entries with no pooled
+ * connections and no running async listener. The caller must hold nts_lock.
+ * Throttled.
  */
 void locator::cleanup_nts()
 {
@@ -695,9 +693,11 @@ void locator::cleanup_nts()
 	if (now - m_last_nts_purge < dts_purge_time)
 		return;
 	m_last_nts_purge = now;
-	std::erase_if(name_to_srv, [](const decltype(name_to_srv)::value_type &entry) STATIC_IN_CXX23 {
+	std::erase_if(name_to_srv, [now](const decltype(name_to_srv)::value_type &entry) {
 		std::lock_guard hold2(entry.second->conn_lock);
-		return entry.second->purgable();
+		entry.second->drop_stale_connections(now);
+		/* get_connection may be connecting for it right now */
+		return entry.second.use_count() == 1 && entry.second->purgable();
 	});
 }
 
@@ -769,21 +769,12 @@ void locator::expire_dir(const char *dir, const srv_ident &ident,
 std::shared_ptr<srv_entry> locator::try_emplace_server(const srv_ident &ident)
 {
 	std::lock_guard hold(nts_lock);
+	cleanup_nts();
 	auto it = name_to_srv.find(ident);
 	if (it != name_to_srv.end())
 		return it->second;
-	cleanup_nts();
 	auto [iter, added] = name_to_srv.emplace(ident, std::make_shared<srv_entry>(ident));
 	return iter->second;
-}
-
-void locator::notify_conn_freed()
-{
-	{
-		std::lock_guard hold(m_free_lock);
-		++m_free_gen;
-	}
-	m_free_cv.notify_all();
 }
 
 size_t locator::drop_active_count()
@@ -793,10 +784,8 @@ size_t locator::drop_active_count()
 		if (h_old == 0)
 			return 0;
 		auto h_new = h_old - 1;
-		if (m_active.compare_exchange_weak(h_old, h_new)) {
-			notify_conn_freed();
+		if (m_active.compare_exchange_weak(h_old, h_new))
 			return h_new;
-		}
 	}
 }
 
@@ -804,48 +793,34 @@ size_t locator::drop_active_count()
  * @dk:	the srv_entry for which we want to make a connection (dontkill)
  *
  * Evaluate whether the connection limits have been reached, and if so,
- * remove one connection (ideally the oldest one, but that is not guaranteed).
+ * remove all stale connections, or else the one that was idle for the longest
+ * time among all mailboxes. There may be none, if all of them are in use.
  *
  * The caller should have taken maker_lock before calling this function, to
  * guarantee that no other thread snatches a connection while this thread tries
  * to make room.
- *
- * Returns true if there is room / room has been made for a new connection.
  */
-bool locator::clean_some_connection(const srv_ident &dk)
+void locator::clean_some_connection(const srv_ident &dk)
 {
 	if (m_active < m_maxconn)
-		return true;
+		return;
 
 	std::lock_guard hold(nts_lock);
-	for (auto iter = name_to_srv.begin(); iter != name_to_srv.end(); ) {
-		if (iter->first == dk) {
-			++iter;
+	auto now = tp_now(), oldest_since = time_point::max();
+	srv_entry *oldest = nullptr;
+	for (auto &[ident, srv] : name_to_srv) {
+		std::lock_guard hold2(srv->conn_lock);
+		srv->drop_stale_connections(now);
+		if (srv->conn_list.empty() || ident == dk ||
+		    srv->conn_list.front().m_idle_since >= oldest_since)
 			continue;
-		}
-		auto &srv = *iter->second;
-		bool dropped, purgable;
-		{
-			std::lock_guard hold2(srv.conn_lock);
-			dropped  = srv.drop_one_connection();
-			purgable = srv.purgable();
-			// (obviously need to release conn_lock before killing off srv)
-		}
-		if (dropped) {
-			if (purgable)
-				name_to_srv.erase(iter);
-			return true;
-		}
-		/*
-		 * Keep on clearing name_to_srv entries (only) for as long as
-		 * no reusable fd was found.
-		 */
-		if (purgable)
-			iter = name_to_srv.erase(iter);
-		else
-			++iter;
+		oldest = srv.get();
+		oldest_since = srv->conn_list.front().m_idle_since;
 	}
-	return false; /* found no connection for teardown */
+	if (m_active < m_maxconn || oldest == nullptr)
+		return;
+	std::lock_guard hold2(oldest->conn_lock);
+	oldest->drop_one_connection();
 }
 
 /**
@@ -864,44 +839,20 @@ srv_conn_ref locator::get_connection(const char *dir) try
 	auto srv = try_emplace_server(ident);
 	if (srv == nullptr)
 		return {};
-	auto deadline = tp_now() + conn_wait_time;
-	srv_conn_ref cref;
-	while (true) {
-		uint64_t seen;
-		{
-			std::lock_guard hold(m_free_lock);
-			seen = m_free_gen;
-		}
-		cref = srv->extract_one_connection();
-		if (cref != nullptr) {
-			cref.m_pool = srv;
-			return cref;
-		}
-		{
-			/*
-			 * Reserve the slot under the lock, but do the connect
-			 * and handshake I/O outside of it.
-			 */
-			std::lock_guard maker_hold(maker_lock);
-			if (clean_some_connection(ident)) {
-				bump_active_count();
-				break;
-			}
-		}
+	auto cref = srv->extract_one_connection();
+	if (cref != nullptr) {
+		cref.m_pool = srv;
+		return cref;
+	}
+	{
 		/*
-		 * All connections are busy. Wait for one to come back
-		 * rather than failing the RPC.
+		 * Reserve the slot under the lock, but do the connect and
+		 * handshake I/O outside of it.
 		 */
-		bool freed = false;
-		if (tp_now() < deadline) {
-			std::unique_lock free_hold(m_free_lock);
-			freed = m_free_cv.wait_until(free_hold, deadline,
-			        [&] { return m_free_gen != seen; });
-		}
-		if (!freed) {
-			mlog(LV_ERR, "exmdb_client: reached global maximum connections (max:%zu)", m_maxconn);
-			return {};
-		}
+		std::lock_guard maker_hold(maker_lock);
+		clean_some_connection(ident);
+		/* May go past the limit, putback() then closes the surplus */
+		bump_active_count();
 	}
 	auto cl_slot = HX::make_scope_exit([this]() { drop_active_count(); });
 	cref = srv_conn_ref{make_exmdb_connection(ident, dir, false, m_client), srv, this};

@@ -83,6 +83,7 @@ class directory_list : public std::vector<dir_node> {
 
 static int g_context_num;
 static gromox::atomic_bool g_httpcache_stop;
+static workqueue::taskid_t g_httpcache_task; /* workqueue task id */
 static std::mutex g_hash_lock;
 static directory_list g_directory_list;
 static std::unordered_map<std::string, std::shared_ptr<cache_item>> g_cache_hash;
@@ -118,7 +119,7 @@ static bool stat4_eq(const struct stat &a, const struct stat &b)
 	       a.st_mtime == b.st_mtime && a.st_size == b.st_size;
 }
 
-static void mod_cache_scanwork(std::any &)
+static void mod_cache_scanwork()
 {
 	std::lock_guard hhold(g_hash_lock);
 	std::erase_if(g_cache_hash, [](const decltype(g_cache_hash)::value_type &iter) STATIC_IN_CXX23 {
@@ -173,10 +174,12 @@ int mod_cache_run() try
 		return ret;
 	g_context_list = std::make_unique<cache_context[]>(g_context_num);
 	g_httpcache_stop = false;
-	ret = global_workqueue.insert_task("mod_cache",
-	      std::chrono::minutes(10), mod_cache_scanwork);
-	if (ret != 0) {
-		mlog(LV_ERR, "%s: start side thread: %s", __func__, strerror(ret));
+	g_httpcache_task = global_workqueue.insert_task("mod_cache",
+	                   mod_cache_scanwork, std::chrono::minutes(10),
+	                   std::chrono::minutes(10));
+	if (g_httpcache_task < 0) {
+		mlog(LV_ERR, "%s: start side thread: %s",
+			__func__, strerror(-g_httpcache_task));
 		g_httpcache_stop = true;
 		return -4;
 	}
@@ -190,7 +193,8 @@ void mod_cache_stop()
 {
 	if (!g_httpcache_stop)
 		g_httpcache_stop = true;
-	global_workqueue.delete_task("mod_cache");
+	global_workqueue.delete_task(g_httpcache_task);
+	g_httpcache_task = {};
 	g_directory_list.clear();
 	g_context_list.reset();
 	std::unique_lock lock(g_hash_lock);

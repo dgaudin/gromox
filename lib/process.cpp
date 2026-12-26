@@ -1158,7 +1158,7 @@ workqueue::taskid_t workqueue::insert_task_2(std::string_view name, func_t fn,
 	}
 	reap_locked();
 	auto err = start_locked();
-	if (!err)
+	if (err == 0)
 		return id;
 	m_schedule.erase({t->next, id});
 	m_tasklist.erase(id);
@@ -1232,8 +1232,12 @@ int workqueue::delete_task(taskid_t id)
 	/* Make sure the task is not running anymore when we return. */
 	m_done_cv.wait(lk, [&]() { return m_running_id != id; });
 
-	/* Nothing scheduled anymore. Wait for the worker to exit and join it. */
-	if (!m_schedule.empty())
+	/*
+	 * Nothing scheduled anymore. Wait for the worker to exit, except when
+	 * it is busy running some other task. That task may block
+	 * indefinitely. The early join is merely opportunistic anyway.
+	 */
+	if (!m_schedule.empty() || m_running_id != 0)
 		return 0;
 	m_done_cv.wait(lk, [this]() {
 		return !m_worker_active || !m_schedule.empty();

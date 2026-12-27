@@ -875,11 +875,11 @@ void process(mFindItemRequest &&request, XMLElement *response, const EWSContext 
 
 	for (const sFolderId &folderId : request.ParentFolderIds) try {
 		if (viewIncomplete)
-			throw EWSError::SchemaValidation(E3688);
+			throw EWSError::SchemaValidation(E3888);
 		if (viewTooWide)
-			throw EWSError::CalendarViewRangeTooBig(E3687);
+			throw EWSError::CalendarViewRangeTooBig(E3887);
 		if (calView && calExpanded >= find_query::max_cal_occurrences)
-			throw EWSError::ExceededFindCountLimit(E3689);
+			throw EWSError::ExceededFindCountLimit(E3889);
 		q.folder = ctx.resolveFolder(folderId);
 		mFindItemResponseMessage msg;
 		auto &root = msg.RootFolder.emplace();
@@ -1642,7 +1642,7 @@ static std::vector<uint64_t> reminderFolders(const EWSContext &ctx,
 	uint32_t tid = 0, count = 0;
 	if (!exmdb.load_hierarchy_table(dir.c_str(), ipm, nullptr,
 	    TABLE_FLAG_DEPTH, nullptr, &tid, &count))
-		throw EWSError::ItemPropertyRequestFailed(E3662);
+		throw EWSError::ItemPropertyRequestFailed(E3862);
 	auto cl_tbl = HX::make_scope_exit([&]() {
 		exmdb.unload_table(dir.c_str(), tid);
 	});
@@ -1651,7 +1651,7 @@ static std::vector<uint64_t> reminderFolders(const EWSContext &ctx,
 	TARRAY_SET rows{};
 	if (count > 0 && !exmdb.query_table(dir.c_str(), nullptr, CP_UTF8,
 	    tid, {cols, std::size(cols)}, 0, count, &rows))
-		throw EWSError::ItemPropertyRequestFailed(E3662);
+		throw EWSError::ItemPropertyRequestFailed(E3862);
 	std::unordered_set<uint64_t> skip;
 	for (auto f : {PRIVATE_FID_DELETED_ITEMS, PRIVATE_FID_JUNK,
 	     PRIVATE_FID_DRAFT, PRIVATE_FID_OUTBOX, PRIVATE_FID_CONFLICTS,
@@ -1758,7 +1758,7 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 	try {
 		std::string kind = request.ReminderType.value_or("All");
 		if (kind != "All" && kind != "Current" && kind != "Old")
-			throw EWSError::InvalidRequest(E3667);
+			throw EWSError::InvalidRequest(E3867);
 		const std::string dir = ctx.auth_info().maildir;
 		auto tag = [&](const PROPERTY_NAME &n, uint16_t type) {
 			return PROP_TAG(type, ctx.getNamedPropId(dir, n));
@@ -1787,7 +1787,7 @@ void process(mGetRemindersRequest &&request, XMLElement *response,
 		res.prop = isSet;
 		auto &exmdb = ctx.plugin().exmdb;
 		auto failed = [] {
-			return EWSError::ItemPropertyRequestFailed(E3662);
+			return EWSError::ItemPropertyRequestFailed(E3862);
 		};
 		auto fids = reminderFolders(ctx, dir);
 		const proptag_t cols[] = {PR_ENTRYID, PR_CHANGE_KEY, PR_SUBJECT,
@@ -1958,7 +1958,7 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 			ctx.validate(dir, meid);
 			auto rights = ctx.permissions(dir, folder.folderId);
 			if (!(rights & frightsEditAny))
-				throw EWSError::AccessDenied(E3663);
+				throw EWSError::AccessDenied(E3863);
 			ctx.assertCanReadPrivate(dir, folder, rights, mid);
 			auto tag = [&](const PROPERTY_NAME &n, uint16_t type) {
 				auto pid = ctx.getNamedPropId(dir, n, true);
@@ -1985,7 +1985,7 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 			if (kind == "Snooze") {
 				const auto &when = action.NewReminderTime;
 				if (!when)
-					throw EWSError::InvalidRequest(E3664);
+					throw EWSError::InvalidRequest(E3864);
 				setSignal(when->toNT());
 				setFlag(1);
 			} else if (kind == "Dismiss") {
@@ -2038,7 +2038,7 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 					setFlag(0);
 				}
 			} else {
-				throw EWSError::InvalidRequest(E3665);
+				throw EWSError::InvalidRequest(E3865);
 			}
 			if (!unchanged) {
 				ctx.updated(dir, meid, shape);
@@ -2047,7 +2047,7 @@ void process(mPerformReminderActionRequest &&request, XMLElement *response,
 				if (!exmdb.set_message_properties(dir.c_str(),
 				    ctx.effectiveUser(folder), CP_ACP, mid,
 				    &propArray, &problems))
-					throw EWSError::ItemSave(E3666);
+					throw EWSError::ItemSave(E3866);
 			}
 			/* Done: report it even if its change key cannot be read */
 			auto &done = data.UpdatedItemIds.emplace_back(action.ItemId);
@@ -2095,14 +2095,14 @@ void process(mMarkAllItemsAsReadRequest &&request, XMLElement *response,
 		std::string dir = ctx.getDir(folder);
 		auto rights = ctx.permissions(dir, folder.folderId);
 		if (!(rights & frightsEditAny))
-			throw EWSError::AccessDenied(E3659);
+			throw EWSError::AccessDenied(E3859);
 		bool seePrivate = ctx.seesPrivateItems(dir, folder, rights);
 		const char *username = ctx.effectiveUser(folder);
 		uint32_t tableId = 0, rowCount = 0;
 		if (!exmdb.load_content_table(dir.c_str(), CP_ACP,
 		    folder.folderId, username, TABLE_FLAG_NONOTIFICATIONS,
 		    nullptr, nullptr, &tableId, &rowCount))
-			throw EWSError::ItemPropertyRequestFailed(E3660);
+			throw EWSError::ItemPropertyRequestFailed(E3860);
 		auto cl_tbl = HX::make_scope_exit([&]() {
 			exmdb.unload_table(dir.c_str(), tableId);
 		});
@@ -2111,7 +2111,7 @@ void process(mMarkAllItemsAsReadRequest &&request, XMLElement *response,
 		static constexpr uint32_t chunk = 1000;
 		std::vector<uint64_t> todo;
 		auto failed = [] {
-			return EWSError::ItemPropertyRequestFailed(E3660);
+			return EWSError::ItemPropertyRequestFailed(E3860);
 		};
 		auto consider = [&](const TPROPVAL_ARRAY &row) {
 			auto mid = row.get<const uint64_t>(PidTagMid);
@@ -2139,7 +2139,7 @@ void process(mMarkAllItemsAsReadRequest &&request, XMLElement *response,
 			uint64_t read_cn;
 			if (!exmdb.set_message_read_state(dir.c_str(), username,
 			    mid, want, &read_cn))
-				throw EWSError::ItemSave(E3661);
+				throw EWSError::ItemSave(E3861);
 			if (want && !request.SuppressReadReceipts)
 				ctx.notifyReadReceipt(dir, mid);
 		}
@@ -2195,7 +2195,7 @@ void process(mMarkAsJunkRequest &&request, XMLElement *response, const EWSContex
 		if (request.MoveItem) {
 			/* Moving takes the item out of its folder, like DeleteItem */
 			if (!(rights & frightsDeleteAny))
-				throw EWSError::AccessDenied(E3684);
+				throw EWSError::AccessDenied(E3884);
 			sFolderSpec dstFolder = ctx.resolveFolder(tDistinguishedFolderId(
 				request.IsJunk ? Enum::junkemail : Enum::inbox));
 			dstFolder.target = sourceFolder.target;
@@ -3215,7 +3215,7 @@ void process(mUpdateItemRequest &&request, XMLElement *response, const EWSContex
 		             (*request.MessageDisposition == Enum::SendOnly ||
 		             *request.MessageDisposition == Enum::SendAndSaveCopy);
 		if (sends && !(rights & frightsDeleteAny))
-			throw EWSError::AccessDenied(E3686);
+			throw EWSError::AccessDenied(E3886);
 		ctx.assertCanReadPrivate(dir, parentFolder, rights, mid.messageId());
 		/* The update goes out in the owner's name, check before writing */
 		bool orgCopy = request.SendMeetingInvitationsOrCancellations &&

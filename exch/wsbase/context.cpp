@@ -978,7 +978,7 @@ static size_t countSearchFolders(const context &ctx, const std::string &dir)
 	uint32_t tid = 0, count = 0;
 	if (!exmdb.load_hierarchy_table(dir.c_str(), eid_t(1, PRIVATE_FID_ROOT),
 	    nullptr, TABLE_FLAG_DEPTH, nullptr, &tid, &count))
-		throw mb_error::FolderSave(E3673);
+		throw mb_error::FolderSave(E3873);
 	auto cl_tbl = HX::make_scope_exit([&]() {
 		exmdb.unload_table(dir.c_str(), tid);
 	});
@@ -986,7 +986,7 @@ static size_t countSearchFolders(const context &ctx, const std::string &dir)
 	TARRAY_SET rows{};
 	if (count > 0 && !exmdb.query_table(dir.c_str(), nullptr, CP_UTF8,
 	    tid, {cols, std::size(cols)}, 0, count, &rows))
-		throw mb_error::FolderSave(E3673);
+		throw mb_error::FolderSave(E3873);
 	size_t n = 0;
 	for (const auto &row : rows) {
 		auto type = row.get<const uint32_t>(PR_FOLDER_TYPE);
@@ -1027,31 +1027,31 @@ static sSearchCriteria searchCriteria(const context &ctx,
 	static constexpr size_t max_search_folders = 64;
 	auto &exmdb = ctx.be().exmdb;
 	if (parent.location != sFolderSpec::PRIVATE)
-		throw mb_error::InvalidRequest(E3668);
+		throw mb_error::InvalidRequest(E3868);
 	if (!ctx.actsAsOwner(dir))
-		throw mb_error::AccessDenied(E3669);
+		throw mb_error::AccessDenied(E3869);
 	if (sp.BaseFolderIds.empty())
-		throw mb_error::InvalidRequest(E3670);
+		throw mb_error::InvalidRequest(E3870);
 	sSearchCriteria sc;
 	for (const auto &id : sp.BaseFolderIds) {
 		sFolderSpec base = ctx.resolveFolder(id);
 		if (base.location != sFolderSpec::PRIVATE ||
 		    ctx.getDir(base) != dir)
-			throw mb_error::InvalidRequest(E3671);
+			throw mb_error::InvalidRequest(E3871);
 		/* exmdb would drop a missing base folder without a word */
 		BOOL found = false, inside = false;
 		if (!exmdb.is_folder_present(dir.c_str(), base.folderId,
 		    &found) || !exmdb.is_descendant_folder(dir.c_str(),
 		    base.folderId, parent.folderId, &inside))
-			throw mb_error::FolderSave(E3673);
+			throw mb_error::FolderSave(E3873);
 		if (!found)
-			throw mb_error::FolderNotFound(E3676);
+			throw mb_error::FolderNotFound(E3876);
 		if (inside)
-			throw mb_error::InvalidRequest(E3674);
+			throw mb_error::InvalidRequest(E3874);
 		sc.bases.emplace_back(base.folderId);
 	}
 	if (countSearchFolders(ctx, dir) >= max_search_folders)
-		throw mb_error::FolderSave(E3675);
+		throw mb_error::FolderSave(E3875);
 	/* The criteria persist, so names unknown to the store get an id */
 	auto getId = [&](const PROPERTY_NAME &name) {
 		return ctx.getNamedPropId(dir, name, true);
@@ -1068,7 +1068,7 @@ static sSearchCriteria searchCriteria(const context &ctx,
 	if (build_search != nullptr)
 		sc.res = build_search(arg, getId, getEssdn);
 	if (sc.res == nullptr)
-		throw mb_error::InvalidRestriction(E3672);
+		throw mb_error::InvalidRestriction(E3872);
 	bool deep = sp.Traversal && *sp.Traversal == Enum::Deep;
 	sc.flags = RESTART_SEARCH |
 	           (deep ? RECURSIVE_SEARCH : SHALLOW_SEARCH);
@@ -1174,7 +1174,7 @@ sFolder context::create(const std::string &dir, const sFolderSpec &parent,
 			mlog(LV_ERR, "[%s] search folder %llxh in %s is left "
 				"without criteria", m_be.tag,
 				LLU{created.folderId}, dir.c_str());
-		throw mb_error::FolderSave(E3673);
+		throw mb_error::FolderSave(E3873);
 	}
 
 	sShape retshape = sShape(tFolderResponseShape());
@@ -2293,7 +2293,7 @@ context::getEvents(const tSubscriptionId &subscriptionId,
 		 */
 		uint64_t seq = subscriptionId.watermark_seq(*watermark);
 		if (seq < mgr->sent_seq || seq - mgr->sent_seq > sent.size())
-			throw mb_error::InvalidWatermark(E3657);
+			throw mb_error::InvalidWatermark(E3857);
 		auto acked = sent.begin();
 		std::advance(acked, seq - mgr->sent_seq);
 		sent.erase(sent.begin(), acked);
@@ -4919,13 +4919,13 @@ void context::applyRecurrence(const std::string &dir, uint64_t mid,
 		auto ed = std::get<tEndDateRecurrenceRange>(rr).EndDate;
 		auto enddate = clock::to_time_t(ed);
 		if (enddate < startdate)
-			throw mb_error::CalendarEndDateIsEarlierThanStartDate(E3655);
+			throw mb_error::CalendarEndDateIsEarlierThanStartDate(E3855);
 		apr.recur_pat.enddate = rop_util_unix_to_rtime(enddate);
 	} else if (std::holds_alternative<tNumberedRecurrenceRange>(rr)) {
 		apr.recur_pat.endtype = IDC_RCEV_PAT_ERB_AFTERNOCCUR;
 		auto count = std::get<tNumberedRecurrenceRange>(rr).NumberOfOccurrences;
 		if (count < 1)
-			throw mb_error::CalendarInvalidRecurrence(E3654);
+			throw mb_error::CalendarInvalidRecurrence(E3854);
 		apr.recur_pat.occurrencecount = count;
 		calc_enddate(apr.recur_pat, &startdate_tm);
 	} else {
@@ -7207,7 +7207,7 @@ message_content_ptr context::toContent(const std::string &dir,
 {
 	/* base64_decode yields nothing for invalid input */
 	if (mimeContent.empty())
-		throw mb_error::MimeContentInvalidBase64String(E3682);
+		throw mb_error::MimeContentInvalidBase64String(E3882);
 	MAIL mail;
 	if (!mail.refonly_parse(mimeContent.data(), mimeContent.size()))
 		throw mb_error::ItemCorrupt(E3123);
@@ -7693,13 +7693,13 @@ void context::toContent(const std::string &dir, tCalendarItem &item,
 			auto ed = std::get<tEndDateRecurrenceRange>(rr).EndDate;
 			auto enddate = clock::to_time_t(ed);
 			if (enddate < startdate)
-				throw mb_error::CalendarEndDateIsEarlierThanStartDate(E3655);
+				throw mb_error::CalendarEndDateIsEarlierThanStartDate(E3855);
 			apr.recur_pat.enddate = rop_util_unix_to_rtime(enddate);
 		} else if (std::holds_alternative<tNumberedRecurrenceRange>(rr)) {
 			apr.recur_pat.endtype = IDC_RCEV_PAT_ERB_AFTERNOCCUR;
 			auto count = std::get<tNumberedRecurrenceRange>(rr).NumberOfOccurrences;
 			if (count < 1)
-				throw mb_error::CalendarInvalidRecurrence(E3654);
+				throw mb_error::CalendarInvalidRecurrence(E3854);
 			apr.recur_pat.occurrencecount = count;
 			calc_enddate(apr.recur_pat, &startdate_tm);
 		} else {
@@ -8719,7 +8719,7 @@ tSubscriptionId context::subscribe(const tPushSubscriptionRequest &) const
 	 * gromox-http has no client to post the notifications to the URL.
 	 * Refuse instead of accepting a subscription that never delivers.
 	 */
-	throw mb_error::InvalidSubscriptionRequest(E3658);
+	throw mb_error::InvalidSubscriptionRequest(E3858);
 }
 
 /**

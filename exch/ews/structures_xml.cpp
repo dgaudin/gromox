@@ -610,12 +610,12 @@ bool tRestriction::build_item_type(RESTRICTION &dst,
 	if (value == nullptr)
 		return false;
 	if (op != relop::eq && op != relop::ne)
-		throw EWSError::InvalidRestriction(E3690);
+		throw EWSError::InvalidRestriction(E3890);
 	Enum::CalendarItemTypeType type;
 	try {
 		type = Enum::CalendarItemTypeType(value);
 	} catch (const EnumError &) {
-		throw EWSError::InvalidRestriction(E3691(value));
+		throw EWSError::InvalidRestriction(E3891(value));
 	}
 	auto recur = PROP_TAG(PT_BINARY, getId(NtAppointmentRecur));
 	auto exrt  = PROP_TAG(PT_SYSTIME, getId(NtExceptionReplaceTime));

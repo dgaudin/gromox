@@ -655,7 +655,7 @@ sAttachmentId::sAttachmentId(const void* data, uint64_t size)
 	TRY(ext_pull.g_msg_eid(this), E3146, "ErrorInvalidAttachmentId");
 	TRY(ext_pull.g_uint32(&attachment_num), E3147,"ErrorInvalidAttachmentId");
 	if (!isMessage())
-		throw mb_error::InvalidAttachmentId(E3679);
+		throw mb_error::InvalidAttachmentId(E3879);
 }
 
 /**
@@ -1200,7 +1200,7 @@ sOccurrenceId::sOccurrenceId(const void* data, uint64_t size)
 	TRY(ext_pull.g_msg_eid(this), E3206, "ErrorInvalidOccurrenceId");
 	TRY(ext_pull.g_uint32(&basedate), E3207, "ErrorInvalidOccurrenceId");
 	if (!isMessage())
-		throw mb_error::InvalidId(E3679);
+		throw mb_error::InvalidId(E3879);
 	/* Ids from ModifiedOccurrences used to carry the start time */
 	basedate -= basedate % 1440;
 }
@@ -1330,7 +1330,7 @@ void sMessageEntryId::init(const void* data, uint64_t size)
 	ext_pull.init(data, size, context::alloc, 0);
 	TRY(ext_pull.g_msg_eid(this), E3149, "ErrorInvalidId");
 	if (!isMessage())
-		throw mb_error::InvalidId(E3679);
+		throw mb_error::InvalidId(E3879);
 }
 
 /**
@@ -2249,7 +2249,7 @@ void sSyncState::init(const std::string& data64)
 	std::string data(data64.size(), '\0');
 	size_t len = 0;
 	if (base64nl_decode_sized(data64, data.data(), data.size(), &len) < 0)
-		throw mb_error::InvalidSyncStateData(E3680);
+		throw mb_error::InvalidSyncStateData(E3880);
 	data.resize(len);
 
 	seen.clear();
@@ -2262,7 +2262,7 @@ void sSyncState::init(const std::string& data64)
 		throw mb_error::InvalidSyncStateData(E3052);
 	ext_pull.init(data.data(), data.size(), context::alloc, EXT_FLAG_WCOUNT);
 	if (ext_pull.g_tpropval_a(&propvals) != pack_result::ok)
-		throw mb_error::InvalidSyncStateData(E3681);
+		throw mb_error::InvalidSyncStateData(E3881);
 	for (const auto &pv : propvals) {
 		switch (pv.proptag) {
 		case MetaTagIdsetGiven1:
@@ -2564,7 +2564,7 @@ uint64_t tSubscriptionId::watermark_seq(const std::string &wm) const
 {
 	auto blob = base64_decode(wm);
 	if (blob.size() != 12)
-		throw mb_error::InvalidWatermark(E3657);
+		throw mb_error::InvalidWatermark(E3857);
 	auto byte = [&](unsigned int i) {
 		return static_cast<uint64_t>(static_cast<uint8_t>(blob[i]));
 	};
@@ -2574,7 +2574,7 @@ uint64_t tSubscriptionId::watermark_seq(const std::string &wm) const
 	for (unsigned int i = 0; i < 8; ++i)
 		seq |= byte(4 + i) << (8 * i);
 	if (key != tsub_rawkey)
-		throw mb_error::InvalidWatermark(E3657);
+		throw mb_error::InvalidWatermark(E3857);
 	return seq;
 }
 

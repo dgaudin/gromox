@@ -1786,7 +1786,7 @@ find_result find_items(const context &ctx, const find_query &q,
 	auto checkCal = [&]() {
 		calSeen = calItems.size();
 		if (calBase + calSeen > find_query::max_cal_occurrences)
-			throw mb_error::ExceededFindCountLimit(E3689);
+			throw mb_error::ExceededFindCountLimit(E3889);
 	};
 	for (auto row : rows) {
 		if (calView)
@@ -1929,7 +1929,7 @@ mGetFolderResponse execute(mGetFolderRequest &&request, const context &ctx)
 	data.ResponseMessages.reserve(request.FolderIds.size());
 	for (auto &folderId : request.FolderIds) try {
 		if (max_get != 0 && gotten++ >= max_get)
-			throw mb_error::ServerBusy(E3678);
+			throw mb_error::ServerBusy(E3878);
 		sFolderSpec folder;
 		folder = ctx.resolveFolder(folderId);
 		if (!folder.target)
@@ -2645,7 +2645,7 @@ mGetUserAvailabilityResponse execute(mGetUserAvailabilityRequest &&request, cons
 	/* Every mailbox costs a free/busy query, Exchange stops at 100 */
 	static constexpr size_t max_mailboxes = 100;
 	if (request.MailboxDataArray.size() > max_mailboxes)
-		throw mb_error::InvalidRequest(E3677);
+		throw mb_error::InvalidRequest(E3877);
 	if (!request.FreeBusyViewOptions && !request.SuggestionsViewOptions)
 		throw mb_error::InvalidFreeBusyViewType(E3013);
 	if (!request.TimeZone && ctx.tz_context())
@@ -2992,7 +2992,7 @@ sMoveCopyFolderResponse execute(const mBaseMoveCopyFolder &request, const contex
 			throw mb_error::AccessDenied(E3167);
 		sFolderSpec folder = ctx.resolveFolder(folderId);
 		if (!request.copy && folder.isDistinguished())
-			throw mb_error::MoveDistinguishedFolder(E3656);
+			throw mb_error::MoveDistinguishedFolder(E3856);
 		if (folder.location != dstFolder.location ||
 		    ctx.getDir(folder) != dir)
 			/* Attempt to move to a different store */
@@ -3052,7 +3052,7 @@ sMoveCopyItemResponse execute(const mBaseMoveCopyItem &request, const context &c
 			throw mb_error::AccessDenied(E3185);
 		/* Moving takes the item out of its folder, like DeleteItem */
 		if (!request.copy && !(rights & frightsDeleteAny))
-			throw mb_error::AccessDenied(E3683);
+			throw mb_error::AccessDenied(E3883);
 		ctx.assertCanReadPrivate(dir, sourceFolder, rights, meid.messageId());
 		uint64_t newItemId = ctx.moveCopyItem(dir, meid, dstFolder.folderId, request.copy);
 		/* Load first: an error must not follow an already added response */
@@ -3454,7 +3454,7 @@ mSendItemResponse execute(mSendItemRequest &&request, const context &ctx)
 		bool stays = request.SaveItemToFolder &&
 		             (saveFid == 0 || saveFid == folder.folderId);
 		if (!(rights & (stays ? frightsEditAny : frightsDeleteAny)))
-			throw mb_error::AccessDenied(E3685);
+			throw mb_error::AccessDenied(E3885);
 		if (defer_send(ctx, dir, folder, *content)) {
 			ctx.submitDeferred(dir, meid, *rdcontent, request.SaveItemToFolder);
 			data.ResponseMessages.emplace_back().success();
@@ -3542,7 +3542,7 @@ sFolder update_folder(const context &ctx, const sFolderSpec &folder,
 	const auto &upd = shape.upd();
 	bool permission_change = upd.permissionSet || upd.calendarPermissionSet;
 	if (permission_change && !(ctx.permissions(dir, folder.folderId) & frightsOwner))
-		throw mb_error::AccessDenied(E3652);
+		throw mb_error::AccessDenied(E3852);
 	TPROPVAL_ARRAY props = shape.write();
 	PROPTAG_ARRAY tagsRm = shape.remove();
 	PROBLEM_ARRAY problems;

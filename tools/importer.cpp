@@ -47,7 +47,7 @@ using propididmap_t = std::unordered_map<uint16_t, uint16_t>;
 
 static const char *g_username, *g_anchor_folder_str;
 static gi_folder_map_t g_folder_map;
-static gi_name_map g_src_name_map;
+static gi_name_map_t g_src_name_map;
 static propididmap_t g_thru_name_map;
 static uint8_t g_splice;
 static uint64_t g_anchor_folder; /* GCV */
@@ -58,11 +58,6 @@ static unsigned int g_continuous_mode, g_mrautoproc, g_mlog_level = MLOG_DEFAULT
 static constexpr generic_module g_dfl_svc_plugins[] = {
 	{"libgxs_ruleproc.so", SVC_ruleproc},
 };
-
-static const char *strerror_eof(int e)
-{
-	return e != 0 ? strerror(e) : "EOF";
-}
 
 static constexpr HXoption g_options_table[] = {
 	{nullptr, 'B', HXTYPE_STRING, &g_anchor_folder_str, nullptr, nullptr, 0, "Placement position for unanchored messages", "NAME"},
@@ -95,70 +90,30 @@ static void filter_folder_map(gi_folder_map_t &fmap)
 			p.second.fid_to = eid_t(1, p.second.fid_to);
 }
 
-static void validate_magic(const char *magic)
+static int exm_read_base_maps(mt_reader &rdr)
 {
-	if (memcmp(magic, "GXMT", 4) != 0 || !HX_isdigit(magic[4]) ||
-	    !HX_isdigit(magic[5]) || !HX_isdigit(magic[6]) ||
-	    !HX_isdigit(magic[7]))
-		throw YError("PG-1127: Unrecognized input format. GXMT0005 file signature is missing.");
-	if (memcmp(&magic[4], "0005", 4) == 0)
-		return;
-	throw YError("PG-1127: Input is from an unsupported version. "
-		"Observed signature \"%.8s\", but only \"GXMT0005\" is understood.", magic);
-}
+	auto ern = rdr.read_base_maps(STDIN_FILENO);
+	if (ern == 0)
+		return EXIT_SUCCESS;
+	else if (ern < 0)
+		throw YError(std::move(rdr.errstr));
 
-static int exm_read_base_maps()
-{
-	errno = 0;
-	char magic[8];
-	auto ret = HXio_fullread(STDIN_FILENO, magic, std::size(magic));
-	if (ret == 0)
-		return 0;
-	if (ret < 0 || static_cast<size_t>(ret) != std::size(magic))
-		throw YError("PG-1126: %s", strerror_eof(errno));
-	validate_magic(magic);
-	ret = HXio_fullread(STDIN_FILENO, &g_splice, sizeof(g_splice));
-	if (ret < 0 || static_cast<size_t>(ret) != sizeof(g_splice))
-		throw YError("PG-1120: %s", strerror_eof(errno));
-	ret = HXio_fullread(STDIN_FILENO, &magic[0], 1);
-	if (ret < 0 || static_cast<size_t>(ret) != 1)
-		throw YError("PG-1124: %s", strerror_eof(errno));
-	if (g_splice && g_public_folder && magic[0] != 1)
+	g_splice = rdr.m_splice;
+	if (g_splice && g_public_folder && !rdr.m_public)
 		throw YError("PG-1125: Cannot satisfy splice request. The target is a public store, but input is from a private store."
 			" Remove the -s option from your kdb2mt/pff2mt command and retry.");
-	else if (g_splice && !g_public_folder && magic[0] != 0)
+	else if (g_splice && !g_public_folder && rdr.m_public)
 		throw YError("PG-1128: Cannot satisfy splice request. The target is a private store, but input is from a public store."
 			" Remove the -s option from your kdb2mt/pff2mt command and retry.");
 
-	uint64_t xsize = 0;
-	errno = 0;
-	ret = HXio_fullread(STDIN_FILENO, &xsize, sizeof(xsize));
-	if (ret < 0 || static_cast<size_t>(ret) != sizeof(xsize))
-		throw YError("PG-1001: %s", strerror_eof(errno));
-	xsize = le64_to_cpu(xsize);
-	auto buf = std::make_unique<char[]>(xsize);
-	errno = 0;
-	ret = HXio_fullread(STDIN_FILENO, buf.get(), xsize);
-	if (ret < 0 || static_cast<size_t>(ret) != xsize)
-		throw YError("PG-1002: %s", strerror_eof(errno));
-	gi_folder_map_read(buf.get(), xsize, g_folder_map);
-	gi_dump_folder_map(g_folder_map);
-	filter_folder_map(g_folder_map);
+	gi_dump_folder_map(rdr.m_folder_map);
+	filter_folder_map(rdr.m_folder_map);
 	if (g_show_props)
 		fprintf(stderr, "Folder map adjusted (for a %s store):\n", g_public_folder ? "public" : "private");
-	gi_dump_folder_map(g_folder_map);
-
-	errno = 0;
-	ret = HXio_fullread(STDIN_FILENO, &xsize, sizeof(xsize));
-	if (ret < 0 || static_cast<size_t>(ret) != sizeof(xsize))
-		throw YError("PG-1003: %s", strerror_eof(errno));
-	xsize = std::min(le64_to_cpu(xsize), static_cast<uint64_t>(UINT64_MAX));
-	buf = std::make_unique<char[]>(xsize);
-	ret = HXio_fullread(STDIN_FILENO, buf.get(), xsize);
-	if (ret < 0 || static_cast<size_t>(ret) != xsize)
-		throw YError("PG-1004: %s", strerror_eof(errno));
-	gi_name_map_read(buf.get(), xsize, g_src_name_map);
-	gi_dump_name_map(g_src_name_map);
+	gi_dump_folder_map(rdr.m_folder_map);
+	gi_dump_name_map(rdr.m_name_map);
+	g_folder_map = std::move(rdr.m_folder_map);
+	g_src_name_map = std::move(rdr.m_name_map);
 	return 1;
 }
 
@@ -590,10 +545,10 @@ static int exm_message(const ob_desc &obd, MESSAGE_CONTENT &ctnt,
 	return EXIT_SUCCESS;
 }
 
-static int exm_packet(const void *buf, size_t bufsize)
+static int exm_packet(std::string &&buf)
 {
 	EXT_PULL ep;
-	ep.init(buf, bufsize, zalloc, EXT_FLAG_WCOUNT);
+	ep.init(buf.data(), buf.size(), zalloc, EXT_FLAG_WCOUNT);
 	ob_desc obd;
 	uint32_t type = 0, parent_type = 0;
 	if (ep.g_uint32(&type) != pack_result::ok ||
@@ -644,8 +599,12 @@ static int exm_packet(const void *buf, size_t bufsize)
 		if (ep.g_str(&im_std) != pack_result::ok ||
 		    ep.g_str(&reserved) != pack_result::ok)
 			throw YError("PG-1113");
-		reserved = {};
-		return exm_message(obd, ctnt, im_std);
+		reserved.clear();
+		reserved.shrink_to_fit();
+		ep = {};
+		buf.clear();
+		buf.shrink_to_fit();
+		return exm_message(obd, ctnt, std::move(im_std));
 	}
 	throw YError("PG-1117: unknown obd.mapitype %u", static_cast<unsigned int>(obd.mapitype));
 }
@@ -706,24 +665,22 @@ int main(int argc, char **argv) try
 			return EXIT_FAILURE;
 		}
 	}
-	if (exm_read_base_maps() == 0)
+
+	mt_reader rdr;
+	int iret = exm_read_base_maps(rdr);
+	if (iret < 0)
+		return EXIT_FAILURE;
+	else if (iret == 0)
 		return EXIT_SUCCESS;
-	int iret = EXIT_SUCCESS;
+	iret = EXIT_SUCCESS;
 	while (true) {
-		uint64_t xsize = 0;
-		errno = 0;
-		auto ret = HXio_fullread(STDIN_FILENO, &xsize, sizeof(xsize));
+		std::string buf;
+		auto ret = rdr.read_atom(STDIN_FILENO, buf);
 		if (ret == 0)
 			break;
-		else if (ret < 0 || static_cast<size_t>(ret) != sizeof(xsize))
-			throw YError("PG-1005: %s", strerror_eof(errno));
-		xsize = std::min(le64_to_cpu(xsize), UINT64_MAX);
-		auto buf = std::make_unique<char[]>(xsize);
-		errno = 0;
-		ret = HXio_fullread(STDIN_FILENO, buf.get(), xsize);
-		if (ret < 0 || static_cast<size_t>(ret) != xsize)
-			throw YError("PG-1006: %s", strerror_eof(errno));
-		auto pkret = exm_packet(buf.get(), xsize);
+		else if (ret < 0)
+			throw YError(std::move(rdr.errstr));
+		auto pkret = exm_packet(std::move(buf));
 		if (pkret != EXIT_SUCCESS && !g_continuous_mode) {
 			iret = pkret;
 			break;

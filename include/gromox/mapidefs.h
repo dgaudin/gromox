@@ -990,6 +990,11 @@ struct GX_EXPORT freebusy_event {
 struct GUID;
 struct GX_EXPORT FLATUID {
 	operator GUID() const;
+	std::string repr(unsigned int type = 36) const;
+	void to_str(char *, size_t, unsigned int type = 36) const;
+	bool from_str(const char *);
+	int compare_4_12(const FLATUID &) const;
+	static FLATUID random_new();
 
 	uint8_t ab[16]{};
 	/*
@@ -1127,7 +1132,7 @@ struct GX_EXPORT property_name {
 	/* upper bound for formatting buffers "GUID=<36 chars>,NAME=<255 octets>\0" */
 	static constexpr size_t repr_maxsize = 5 + 36 + 1 + 5 + 255 + 1;
 
-	std::string repr(unsigned int base = 10) const;
+	std::string repr(unsigned int base = 10, bool symbolic_guids = false) const;
 	inline bool operator==(const property_name &o) const
 	{
 		return kind == o.kind && guid == o.guid &&

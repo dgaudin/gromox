@@ -14,6 +14,7 @@
 #include <libHX/io.h>
 #include <libHX/option.h>
 #include <libHX/scope.hpp>
+#include <libHX/string.h>
 #include <gromox/defs.h>
 #include <gromox/element_data.hpp>
 #include <gromox/ext_buffer.hpp>
@@ -78,10 +79,13 @@ static errno_t do_message(libolecf_item_t *, MESSAGE_CONTENT &, mapi_object_type
 
 static YError az_error(const char *prefix, const oxm_error_ptr &err)
 {
-	char buf[160];
-	buf[0] = '\0';
-	libolecf_error_sprint(err.get(), buf, std::size(buf));
-	return YError(std::string(prefix) + ": " + buf);
+	std::string buf;
+	buf.resize(160*4);
+	if (err != nullptr)
+		libolecf_error_backtrace_sprint(err.get(), buf.data(), buf.size());
+	HX_chomp(buf.data());
+	buf.resize(strlen(buf.data()));
+	return YError(std::string(prefix) + ": " + std::move(buf));
 }
 
 static binary_ptr slurp_stream(libolecf_item_t *stream)
@@ -303,7 +307,7 @@ static int pte_to_prop(const struct pte &pte, const char *cset,
 		/* Because of the union, the pointer for v_ui2, v_ui4, v_ui8 is the same. */
 		return ece2nerrno(proplist.set(pte.proptag, &pte.v_ui8));
 	case PT_BOOLEAN: {
-		BOOL w = !!pte.v_ui4;
+		uint8_t w = !!pte.v_ui4;
 		return ece2nerrno(proplist.set(pte.proptag, &w));
 	}
 	case PT_MV_STRING8:

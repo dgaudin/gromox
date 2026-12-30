@@ -1573,6 +1573,16 @@ void sShape::add(const tFolderChange &changes)
  */
 sShape::sShape(const tItemChange& changes)
 {
+	add(changes);
+}
+
+/**
+ * Add the tags of a changes list
+ *
+ * @changes: List of item changes
+ */
+void sShape::add(const tItemChange &changes)
+{
 	for (const auto &change : changes.Updates) {
 		if (std::holds_alternative<tSetItemField>(change))
 			std::get<tSetItemField>(change).fieldURI.tags(*this);
@@ -2963,15 +2973,14 @@ void tCalendarItem::setDatetimeFields(sShape& shape)
 
 	/* Only rewrite what the client set, not a deleted field */
 	/* Minutes to NT ticks in 64 bits: 32 are full after 214 seconds */
-	static constexpr int64_t ticks_per_minute = 600000000;
 	if (startTime.has_value()) {
-		auto start = context::construct<uint64_t>(*startTime + startOffset * ticks_per_minute);
+		auto start = context::construct<mapitime_t>(*startTime + startOffset * RTIME_FACTOR);
 		shape.write(NtCommonStart, TAGGED_PROPVAL{PT_SYSTIME, start});
 		shape.write(NtAppointmentStartWhole, TAGGED_PROPVAL{PT_SYSTIME, start});
 		shape.write(TAGGED_PROPVAL{PR_START_DATE, start});
 	}
 	if (endTime.has_value()) {
-		auto end = context::construct<uint64_t>(*endTime + endOffset * ticks_per_minute);
+		auto end = context::construct<mapitime_t>(*endTime + endOffset * RTIME_FACTOR);
 		shape.write(NtCommonEnd, TAGGED_PROPVAL{PT_SYSTIME, end});
 		shape.write(NtAppointmentEndWhole, TAGGED_PROPVAL{PT_SYSTIME, end});
 		shape.write(TAGGED_PROPVAL{PR_END_DATE, end});
@@ -3293,7 +3302,8 @@ tFreeBusyView::tFreeBusyView(const char *username, const char *dir,
 		time_t step = options.interval() * 60;
 		if (step <= 0 || end_time < start_time)
 			throw mb_error::InvalidMergedFreeBusyInterval(E3614);
-		MergedFreeBusy = fb_merged_view(fb_data, start_time, end_time, step);
+		MergedFreeBusy = fb_merged_view(fb_data, start_time, end_time,
+		                 step, options.elsewhere_digit);
 	}
 
 	/* Exchange omits an empty CalendarEventArray, and clients rely on it */
@@ -3983,7 +3993,8 @@ void tEmailAddressType::mkRecipient(TPROPVAL_ARRAY* rcpt, uint32_t type) const
 			throw mb_error::NotEnoughMemory(E3291);
 		return;
 	}
-	auto displayname = Name ? Name->c_str() : EmailAddress->c_str();
+	/* An empty name counts as none, as in the MIME import */
+	auto displayname = !blank(Name) ? Name->c_str() : EmailAddress->c_str();
 	if (rcpt->set(PR_DISPLAY_NAME, displayname) == ecServerOOM ||
 	    rcpt->set(PR_TRANSMITABLE_DISPLAY_NAME, displayname) == ecServerOOM ||
 	    rcpt->set(PR_ADDRTYPE, RoutingType ? RoutingType->c_str() : "SMTP") == ecServerOOM ||
@@ -5027,6 +5038,7 @@ void tItem::update(const sShape& shape)
 	const uint32_t* v32;
 	const TAGGED_PROPVAL* prop;
 	const char *str;
+	Redacted = shape.redacted();
 	fromProp(shape.get(PR_ASSOCIATED), IsAssociated);
 	if (auto body = mkBody(shape, sShape::FL_FIELD))
 		Body = std::move(body);
@@ -5155,6 +5167,11 @@ void tItem::update(const sShape& shape)
 			defaulted(Flag).DueDate.emplace(rop_util_nttime_to_unix2(*v64));
 		if ((v64 = shape.get<const uint64_t>(NtTaskStartDate)))
 			defaulted(Flag).StartDate.emplace(rop_util_nttime_to_unix2(*v64));
+		/* Loaded with the flag, see tItemResponseShape::tags */
+		if ((v64 = shape.get<const mapitime_t>(NtCommonStart, sShape::FL_ANY)))
+			defaulted(Flag).CommonStart.emplace(rop_util_nttime_to_unix2(*v64));
+		if ((v64 = shape.get<const mapitime_t>(NtCommonEnd, sShape::FL_ANY)))
+			defaulted(Flag).CommonEnd.emplace(rop_util_nttime_to_unix2(*v64));
 	} else if(shape.requested(PR_FLAG_STATUS)) {
 		defaulted(Flag).FlagStatus = Enum::NotFlagged;
 	}
@@ -5355,6 +5372,9 @@ void tItemResponseShape::tags(sShape& shape) const
 	shape.add(NtCommonStart, PT_SYSTIME);
 	/* IsOrganizer and the MyResponseType fallback need the state */
 	shape.add(NtAppointmentStateFlags, PT_LONG);
+	/* The UTC side of the dates of a flag, see tFlagType */
+	if (shape.requested(PR_FLAG_STATUS))
+		shape.add(NtCommonEnd, PT_SYSTIME);
 	if (shape.special & sShape::IsOrganizer)
 		shape.add(NtCalendarIsOrganizer, PT_BOOLEAN);
 }
@@ -5484,6 +5504,53 @@ void tMeetingMessage::update(const sShape& shape)
 		fromProp(shape.get(PR_LOCAL_COMMIT_TIME), DateTimeStamp);
 
 	fromProp(shape.get(NtCalendarIsOrganizer), IsOrganizer);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+
+void sMeetingReplyCommon::update(const sShape &shape)
+{
+	fromProp(shape.get(NtLocation), Location);
+	fromProp(shape.get(NtAppointmentSubType), IsAllDayEvent);
+	if (!IsAllDayEvent && shape.requested(shape.tag(NtAppointmentSubType)))
+		IsAllDayEvent.emplace(false);
+
+	/* Handle this like a request. Messages without the common times have the "…whole" property. */
+	const uint64_t *u64;
+	if ((u64 = shape.get<uint64_t>(NtCommonStart)) ||
+	    (u64 = shape.get<uint64_t>(NtAppointmentStartWhole)))
+		Start.emplace(rop_util_nttime_to_unix2(*u64));
+	if ((u64 = shape.get<uint64_t>(NtCommonEnd)) ||
+	    (u64 = shape.get<uint64_t>(NtAppointmentEndWhole)))
+		End.emplace(rop_util_nttime_to_unix2(*u64));
+
+	auto recur = shape.get<BINARY>(NtAppointmentRecur);
+	auto flag = shape.get(NtRecurring);
+	bool member = flag != nullptr && (PROP_TYPE(flag->proptag) == PT_BOOLEAN ?
+	              *static_cast<const uint8_t *>(flag->pvalue) != 0 :
+	              PROP_TYPE(flag->proptag) == PT_LONG &&
+	              *static_cast<const uint32_t *>(flag->pvalue) != 0);
+	Enum::CalendarItemTypeType type = Enum::Single;
+
+	if (recur != nullptr)
+		type = Enum::RecurringMaster;
+	else if (shape.get(NtExceptionReplaceTime) != nullptr)
+		type = Enum::Exception;
+	else if (member)
+		type = Enum::Occurrence;
+	CalendarItemType.emplace(type);
+}
+
+tMeetingResponseMessage::tMeetingResponseMessage(const sShape &shape) :
+	tMeetingMessage(shape)
+{
+	sMeetingReplyCommon::update(shape);
+}
+
+tMeetingCancellationMessage::tMeetingCancellationMessage(const sShape &shape) :
+	tMeetingMessage(shape)
+{
+	sMeetingReplyCommon::update(shape);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

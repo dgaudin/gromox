@@ -751,9 +751,14 @@ std::string PROPERTY_NAME::repr(unsigned int base, bool symbolic_names) const
 	std::string txt;
 	if (symbolic_names)
 		txt = guid2name(guid);
-	if (txt.empty())
-		txt = guid.repr(36);
-	txt.insert(0, "GUID=");
+	if (txt.empty()) {
+		txt.resize(5+36+1);
+		memcpy(&txt[0], "GUID=", 5);
+		guid.to_str(&txt[5], std::size(txt) - 5, 36);
+		txt.resize(5+36);
+	} else {
+		txt.insert(0, "GUID=");
+	}
 	if (kind == MNID_ID) {
 		if (base == 16)
 			txt += fmt::format(",LID={:x}h", lid);

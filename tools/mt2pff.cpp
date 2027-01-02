@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <utility>
 #include <libHX/endian.h>
+#include <libHX/endian_float.h>
 #include <libHX/io.h>
 #include <libHX/option.h>
 #include <libHX/scope.hpp>
@@ -165,23 +166,23 @@ std::string wpff_value::ser_single(proptype_t type, const void *value)
 		break;
 	case PT_FLOAT: {
 		out.resize(sizeof(float));
-		cpu_to_le32p(&out[0], *static_cast<const float *>(value));
+		float_cpu_to_le32p(&out[0], *static_cast<const float *>(value));
 		break;
 	}
 	case PT_DOUBLE:
 	case PT_APPTIME:
 		out.resize(sizeof(double));
-		cpu_to_le32p(&out[0], *static_cast<const double *>(value));
+		float_cpu_to_le64p(&out[0], *static_cast<const double *>(value));
 		break;
 	case PT_CURRENCY:
 	case PT_I8:
 	case PT_SYSTIME:
 		out.resize(sizeof(uint64_t));
-		cpu_to_le32p(&out[0], *static_cast<const uint64_t *>(value));
+		cpu_to_le64p(&out[0], *static_cast<const uint64_t *>(value));
 		break;
 	case PT_BOOLEAN:
 		out.resize(sizeof(uint8_t));
-		cpu_to_le32p(&out[0], !!*static_cast<const uint8_t *>(value));
+		out[0] = !!*static_cast<const uint8_t *>(value);
 		break;
 	case PT_CLSID: {
 		FLATUID f = *static_cast<const GUID *>(value);
